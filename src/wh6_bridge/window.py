@@ -1,0 +1,86 @@
+"""Window discovery and safe activation helpers for WH6 simulation terminals."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import win32api
+import win32con
+import win32gui
+import win32process
+
+from wh6_bridge.guard import WH6SafetyError, read_window_text, verify_simulation_process
+
+
+def find_account_window(pid: int) -> int | None:
+    """Locate the WH6 '账户大窗口' (#32770) belonging to `pid`."""
+    candidates: list[int] = []
+
+    def _enum_cb(hwnd: int, _: Any) -> None:
+        if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+            return
+        if not win32gui.IsWindowVisible(hwnd):
+            return
+        if win32gui.GetClassName(hwnd) != '#32770':
+            return
+        text = read_window_text(hwnd)
+        if '模拟' in text and '账户' in text:
+            candidates.append(hwnd)
+
+    win32gui.EnumWindows(_enum_cb, None)
+    return candidates[0] if candidates else None
+
+
+def restore_and_focus(hwnd: int) -> None:
+    """Restore if minimized and bring the verified window to foreground."""
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    fg = win32gui.GetForegroundWindow()
+    if fg == hwnd:
+        return
+    fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+    cur_tid = win32api.GetCurrentThreadId()
+    attached = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            win32process.AttachThreadInput(cur_tid, fg_tid, True)
+            attached = True
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+    except win32gui.error:
+        pass
+    finally:
+        if attached:
+            try:
+                win32process.AttachThreadInput(cur_tid, fg_tid, False)
+            except win32gui.error:
+                pass
+
+
+def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = False, timeout: float = 2.0) -> int:
+    """Return the account window HWND, optionally opening it via Ctrl+~ on the verified sim main window."""
+    info = verify_simulation_process(pid)
+    hwnd = find_account_window(info.pid)
+    if hwnd is not None:
+        return hwnd
+    if not open_if_missing:
+        raise WH6SafetyError(f'WH6 模拟进程 {info.pid} 未打开“账户大窗口”')
+
+    restore_and_focus(info.main_hwnd)
+    time.sleep(0.25)
+    scan_ctrl = win32api.MapVirtualKey(win32con.VK_CONTROL, 0)
+    scan_tilde = win32api.MapVirtualKey(0xC0, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, 0, 0)
+    win32api.keybd_event(0xC0, scan_tilde, 0, 0)
+    time.sleep(0.05)
+    win32api.keybd_event(0xC0, scan_tilde, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, win32con.KEYEVENTF_KEYUP, 0)
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        hwnd = find_account_window(info.pid)
+        if hwnd is not None:
+            return hwnd
+        time.sleep(0.1)
+    raise WH6SafetyError(f'发送 Ctrl+~ 后在 {timeout}s 内未检测到“账户大窗口”')
