@@ -1,4 +1,4 @@
-"""OT-CJ-1 canonical JSON and bounded OTIP 1.0 byte-stream frames."""
+﻿"""OT-CJ-1 canonical JSON and bounded OTIP 1.0 byte-stream frames."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import struct
 from typing import Any
 
-from online_trader.errors import TraderError
+from strategy_core.errors import TraderError
 
 HEADER = struct.Struct("<4sHHI")
 MAGIC = b"OTIP"

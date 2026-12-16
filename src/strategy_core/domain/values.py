@@ -1,9 +1,9 @@
-"""Exact, bounded domain values; no float or implicit zero/default conversions."""
+﻿"""Exact, bounded domain values; no float or implicit zero/default conversions."""
 
 from decimal import Decimal, localcontext
 import re
 
-from online_trader.errors import TraderError
+from strategy_core.errors import TraderError
 
 MAX_QUANTITY = 2_147_483_647
 MAX_SEQUENCE = 9_223_372_036_854_775_807

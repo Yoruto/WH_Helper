@@ -1,8 +1,8 @@
-"""D10 nominal stop state for one contract and cabinet trading day."""
+﻿"""D10 nominal stop state for one contract and cabinet trading day."""
 
 from decimal import Decimal, localcontext
 
-from online_trader.domain.values import decimal_text
+from strategy_core.domain.values import decimal_text
 
 
 MONTH_STOP_REASON = "本月连续停机停开"

@@ -1,9 +1,9 @@
-"""Ordinary-session decisions for the DSV round contract."""
+﻿"""Ordinary-session decisions for the DSV round contract."""
 
 from datetime import datetime, timedelta, timezone
-from online_trader.dsv_core.entry_rules import continuation_direction, geometry_limit, hysteresis_ready, opening_jump_block, trigger_prices
-from online_trader.dsv_core.protection_rules import half_close_target, trailing_floor
-from online_trader.dsv_core.sizing_rules import auto_lots, margin_lots
+from strategy_core.dsv.entry_rules import continuation_direction, geometry_limit, hysteresis_ready, opening_jump_block, trigger_prices
+from strategy_core.dsv.protection_rules import half_close_target, trailing_floor
+from strategy_core.dsv.sizing_rules import auto_lots, margin_lots
 
 _BEIJING = timezone(timedelta(hours=8))
 

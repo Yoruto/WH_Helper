@@ -4,13 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wh-helper"
-version = "0.1.0"
-description = "Standalone DSV strategy core + WH6 desktop inspector & execution bridge"
+version = "0.2.0"
+description = "Bridge-pluggable DSV strategy core, terminal adapters, and lightweight workbench"
 requires-python = ">=3.11"
-dependencies = [
+dependencies = []
+
+[project.optional-dependencies]
+wh6 = [
     "uiautomation>=2.0.20",
+    "comtypes>=1.2.0",
+    "pywin32>=306",
     "psutil>=5.9.8",
     "pillow>=10.0.0",
+]
+workbench = [
+    "PySide6>=6.6.0",
+]
+all = [
+    "wh-helper[wh6,workbench]",
 ]
 
 [tool.setuptools.packages.find]

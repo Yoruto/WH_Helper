@@ -1,4 +1,4 @@
-"""Dedicated read-only CTP MdApi worker subprocess (no trading permissions).
+﻿"""Dedicated read-only CTP MdApi worker subprocess (no trading permissions).
 
 This worker strictly handles market-data subscription only:
 - Imports only ``thostmduserapi`` (never imports ``thosttraderapi`` or creates a CTP TraderApi).
@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
-from online_trader.gateway.ctp_market import _IPC_PROTOCOL_VERSION, probe_ctp_md_binding
+from strategy_core.market.ctp_market import _IPC_PROTOCOL_VERSION, probe_ctp_md_binding
 
 
 _BEIJING = timezone(timedelta(hours=8))

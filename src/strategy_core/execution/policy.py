@@ -1,4 +1,4 @@
-"""Static DSV pricing and SDK repricing rules for explicit offline facts.
+﻿"""Static DSV pricing and SDK repricing rules for explicit offline facts.
 
 No clock, transport, SDK or matching engine is used. A returned action is a
 proposal: the owner still commits its intent, checks current facts and sends it.
@@ -6,10 +6,10 @@ proposal: the owner still commits its intent, checks current facts and sends it.
 
 from decimal import Decimal, localcontext
 
-from online_trader.contracts.codec import canonical_bytes
-from online_trader.domain.values import decimal_text, decimal_value, quantity
-from online_trader.dsv_core.price_rules import scheduled_close_mode, strategy_price
-from online_trader.errors import TraderError
+from strategy_core.domain.codec import canonical_bytes
+from strategy_core.domain.values import decimal_text, decimal_value, quantity
+from strategy_core.dsv.price_rules import scheduled_close_mode, strategy_price
+from strategy_core.errors import TraderError
 
 
 _SIDES = {"BUY", "SELL"}

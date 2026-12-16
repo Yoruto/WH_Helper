@@ -1,6 +1,6 @@
-"""D05 lot calculations for normalized DSV business inputs."""
+﻿"""D05 lot calculations for normalized DSV business inputs."""
 
-from online_trader.domain.values import MAX_QUANTITY
+from strategy_core.domain.values import MAX_QUANTITY
 
 
 def margin_lots(budget: float, per_lot: float) -> int:

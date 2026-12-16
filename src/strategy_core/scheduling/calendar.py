@@ -1,4 +1,4 @@
-"""Immutable, source-labelled trading windows for isolated development.
+﻿"""Immutable, source-labelled trading windows for isolated development.
 
 Calendar completeness is a supplied fact with an explicit coverage interval. This
 module never synthesizes weekdays, holidays, night sessions or a cabinet day.
@@ -10,9 +10,9 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import re
 
-from online_trader.contracts.codec import canonical_bytes, strict_loads
-from online_trader.domain.values import identifier
-from online_trader.errors import TraderError
+from strategy_core.domain.codec import canonical_bytes, strict_loads
+from strategy_core.domain.values import identifier
+from strategy_core.errors import TraderError
 
 
 CHINA_TIME = timezone(timedelta(hours=8))

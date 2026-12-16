@@ -1,4 +1,4 @@
-"""Read-only CTP MdApi client abstraction, bounded mailbox, and isolated subprocess host.
+﻿"""Read-only CTP MdApi client abstraction, bounded mailbox, and isolated subprocess host.
 
 Architecture boundary (approved read-only exception):
 - Only MdApi market-data subscription is permitted; never creates TraderApi,
@@ -23,7 +23,7 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Protocol
 
-from online_trader.gateway.market_data import (
+from strategy_core.market.market_data import (
     CtpFeedConfig,
     MarketQuoteSnapshot,
     normalize_ctp_depth,
@@ -261,13 +261,13 @@ class InMemoryAuxMarketFeedClient:
 def resolve_ctp_worker_command(python_executable: str | None = None) -> list[str]:
     """Build the read-only CTP worker launch command for source and frozen EXE builds."""
     if python_executable is not None:
-        return [python_executable, '-m', 'online_trader.gateway.ctp_worker']
+        return [python_executable, '-m', 'strategy_core.market.ctp_worker']
     if getattr(sys, 'frozen', False):
         exe = Path(sys.executable).resolve()
         cli_candidate = exe.with_name('OnlineTraderCLI.exe')
         launcher = cli_candidate if cli_candidate.is_file() else exe
         return [str(launcher), '--ctp-md-worker']
-    return [sys.executable, '-m', 'online_trader.gateway.ctp_worker']
+    return [sys.executable, '-m', 'strategy_core.market.ctp_worker']
 
 
 class SubprocessCtpMarketClient:

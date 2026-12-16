@@ -1,9 +1,9 @@
-"""Unified single-entry order risk and cancellation-capability calculation."""
+﻿"""Unified single-entry order risk and cancellation-capability calculation."""
 
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from online_trader.dsv_runtime.types import (
+from strategy_core.execution.types import (
     BrokerOrderState,
     CancelCapability,
     CancelStatus,
