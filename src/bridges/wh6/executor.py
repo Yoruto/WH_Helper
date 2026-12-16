@@ -1,4 +1,4 @@
-"""Safety-guarded WH6 desktop order/close/cancel executor."""
+﻿"""Safety-guarded WH6 desktop order/close/cancel executor."""
 
 from __future__ import annotations
 
@@ -19,9 +19,9 @@ try:
 except (AttributeError, OSError):
     pass
 
-from wh6_bridge.guard import WH6SafetyError, read_window_text, verify_simulation_process
-from wh6_bridge.reader import AccountSnapshot, read_account_snapshot
-from wh6_bridge.window import ensure_account_window, restore_and_focus
+from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
+from bridges.wh6.reader import AccountSnapshot, read_account_snapshot
+from bridges.wh6.window import ensure_account_window, restore_and_focus
 
 _WM_INPUTLANGCHANGEREQUEST = 0x0050
 _EN_US_HKL = 0x04090409
@@ -175,7 +175,7 @@ def _click_hwnd(hwnd: int) -> None:
     win32gui.SendMessage(hwnd, win32con.BM_CLICK, 0, 0)
 
 
-def _find_modal_dialog(pid: int, exclude_hwnds: set[int]) -> int | None:
+def _find_modal_dialog(pid: int, exclude_hwnds: set[int], *, allow_empty_title: bool = False) -> int | None:
     found: list[int] = []
 
     def _cb(hwnd: int, _: Any) -> None:
@@ -185,11 +185,19 @@ def _find_modal_dialog(pid: int, exclude_hwnds: set[int]) -> int | None:
             return
         if not win32gui.IsWindowVisible(hwnd):
             return
-        if win32gui.GetClassName(hwnd) == '#32770' and read_window_text(hwnd).strip():
+        if win32gui.GetClassName(hwnd) == '#32770' and (allow_empty_title or read_window_text(hwnd).strip()):
             found.append(hwnd)
 
     win32gui.EnumWindows(_cb, None)
     return found[0] if found else None
+
+
+def _visible_price_edit(acct_hwnd: int) -> int | None:
+    for aid in (3431, 3524):
+        hwnd = _find_child_by_aid(acct_hwnd, aid)
+        if hwnd is not None and win32gui.IsWindowVisible(hwnd):
+            return hwnd
+    return _find_child_by_aid(acct_hwnd, 3524) or _find_child_by_aid(acct_hwnd, 3431)
 
 
 def _read_dialog_texts(dialog_hwnd: int) -> tuple[list[str], dict[str, int]]:
@@ -309,7 +317,8 @@ class WH6Executor:
         label = _PRICE_MODE_LABELS.get(price_mode)
         if label is None:
             raise WH6SafetyError(f'不支持的出价模式: {price_mode}')
-        if _read_control_text(_find_child_by_aid(acct_hwnd, 3524) or 0) == label:
+        mode_edit = _find_child_by_aid(acct_hwnd, 3524)
+        if mode_edit is not None and win32gui.IsWindowVisible(mode_edit) and _read_control_text(mode_edit) == label:
             return
         btn = _find_child_by_aid(acct_hwnd, 2721)
         if btn is None:
@@ -318,7 +327,7 @@ class WH6Executor:
         deadline = time.monotonic() + 1.5
         panel_hwnd = None
         while time.monotonic() < deadline:
-            panel_hwnd = _find_modal_dialog(pid, {acct_hwnd})
+            panel_hwnd = _find_modal_dialog(pid, {acct_hwnd}, allow_empty_title=True)
             if panel_hwnd is not None:
                 break
             time.sleep(0.05)
@@ -334,9 +343,9 @@ class WH6Executor:
         time.sleep(0.1)
 
     def set_limit_price(self, acct_hwnd: int, price: str) -> None:
-        edit_hwnd = _find_child_by_aid(acct_hwnd, 3524)
+        edit_hwnd = _visible_price_edit(acct_hwnd)
         if edit_hwnd is None:
-            raise WH6SafetyError('未找到出价输入框 (3524)')
+            raise WH6SafetyError('未找到出价输入框 (3431/3524)')
         current = _read_control_text(edit_hwnd)
         if current in _PRICE_MODE_LABELS.values():
             left, top, right, _ = win32gui.GetWindowRect(edit_hwnd)
@@ -344,12 +353,20 @@ class WH6Executor:
             win32api.SetCursorPos((sx, sy))
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, sx, sy, 0, 0)
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, sx, sy, 0, 0)
+            time.sleep(0.12)
+            edit_hwnd = _visible_price_edit(acct_hwnd) or edit_hwnd
+        readback = ''
+        for attempt in range(2):
+            _send_text(edit_hwnd, price, press_enter=False)
+            time.sleep(0.15)
+            readback = _read_control_text(edit_hwnd)
+            if readback == price:
+                return
             time.sleep(0.1)
-        _send_text(edit_hwnd, price, press_enter=False)
-        time.sleep(0.08)
-        readback = _read_control_text(edit_hwnd)
-        if readback != price:
-            raise WH6SafetyError(f'价格回读校验失败: 期望 {price}, 实际 {readback!r}')
+            readback = _read_control_text(edit_hwnd)
+            if readback == price:
+                return
+        raise WH6SafetyError(f'价格回读校验失败: 期望 {price}, 实际 {readback!r}')
 
     def reconcile_after_submit(
         self,
@@ -485,6 +502,7 @@ class WH6Executor:
         if dialog_hwnd is None:
             return ExecutionResult(False, dry_run, '未弹出撤单确认框', [])
 
+        time.sleep(0.15)
         texts, buttons = _read_dialog_texts(dialog_hwnd)
         cancel_hwnd = buttons.get('取消')
         confirm_hwnd = buttons.get('确定')
@@ -493,4 +511,8 @@ class WH6Executor:
                 _click_hwnd(cancel_hwnd)
             return ExecutionResult(dry_run, dry_run, 'DRY_RUN_CANCELLED', texts)
         _click_hwnd(confirm_hwnd)
+        time.sleep(0.15)
+        if win32gui.IsWindow(dialog_hwnd) and win32gui.IsWindowVisible(dialog_hwnd):
+            _focus_child_by_click(confirm_hwnd)
+            time.sleep(0.15)
         return ExecutionResult(True, False, 'CANCEL_CONFIRMED', texts)

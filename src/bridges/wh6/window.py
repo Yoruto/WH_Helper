@@ -1,4 +1,4 @@
-"""Window discovery and safe activation helpers for WH6 simulation terminals."""
+﻿"""Window discovery and safe activation helpers for WH6 simulation terminals."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import win32con
 import win32gui
 import win32process
 
-from wh6_bridge.guard import WH6SafetyError, read_window_text, verify_simulation_process
+from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
 
 
 def find_account_window(pid: int) -> int | None:

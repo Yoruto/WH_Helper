@@ -1,4 +1,4 @@
-"""Simulation-only safety guard and main-caption parser for WH6."""
+﻿"""Simulation-only safety guard and main-caption parser for WH6."""
 
 from __future__ import annotations
 

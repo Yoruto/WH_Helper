@@ -1,0 +1,442 @@
+"""WH6Bridge implementing contracts.TradingBridge on top of WH6 UIA/Win32 modules."""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+from typing import Any, Mapping
+
+from bridges.wh6.executor import (
+    ExecutionResult as WH6ExecutionResult,
+    OrderIntent as WH6OrderIntent,
+    WH6Executor,
+)
+from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, verify_simulation_process
+from bridges.wh6.launcher import launch_and_login_wh6
+from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
+from bridges.wh6.watchlist import sync_wh6_watchlist
+from contracts import (
+    AccountSnapshot,
+    BridgeError,
+    BridgeStatus,
+    ExecutionResult,
+    Offset,
+    Order,
+    OrderIntent,
+    OrderStatus,
+    Position,
+    PositionDirection,
+    Side,
+    Trade,
+    WatchlistSyncResult,
+)
+
+_STATUS_MAP: dict[str, OrderStatus] = {
+    "全成": OrderStatus.FILLED,
+    "全部成交": OrderStatus.FILLED,
+    "部成": OrderStatus.PARTIAL,
+    "部分成交": OrderStatus.PARTIAL,
+    "全撤": OrderStatus.CANCELED,
+    "已撤": OrderStatus.CANCELED,
+    "已撤单": OrderStatus.CANCELED,
+    "部撤": OrderStatus.CANCELED,
+    "废单": OrderStatus.REJECTED,
+    "已拒绝": OrderStatus.REJECTED,
+    "已报": OrderStatus.SUBMITTED,
+    "待报": OrderStatus.SUBMITTED,
+    "未成交": OrderStatus.SUBMITTED,
+    "排队中": OrderStatus.SUBMITTED,
+}
+
+
+def _to_int(val: Any, default: int = 0) -> int:
+    if val is None:
+        return default
+    text = str(val).replace(",", "").strip()
+    if not text:
+        return default
+    try:
+        return int(float(text))
+    except ValueError:
+        return default
+
+
+def _to_decimal(val: Any) -> Decimal | None:
+    if val is None:
+        return None
+    if isinstance(val, Decimal):
+        return val
+    text = str(val).replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def map_wh6_order_status(raw_status: str | None) -> OrderStatus:
+    """Map WH6 Chinese order status string to normalized OrderStatus."""
+    text = (raw_status or "").strip()
+    if not text:
+        return OrderStatus.UNKNOWN
+    if text in _STATUS_MAP:
+        return _STATUS_MAP[text]
+    for key, status in _STATUS_MAP.items():
+        if key in text:
+            return status
+    return OrderStatus.UNKNOWN
+
+
+def intent_to_wh6_action(side: Side, offset: Offset) -> str:
+    """Map normalized side + offset into WH6 action string."""
+    if side == "BUY" and offset == "OPEN":
+        return "BUY_OPEN"
+    if side == "SELL" and offset == "OPEN":
+        return "SELL_OPEN"
+    if side == "SELL" and offset in {"CLOSE", "CLOSE_TODAY", "CLOSE_YESTERDAY"}:
+        return "SELL_CLOSE"
+    if side == "BUY" and offset in {"CLOSE", "CLOSE_TODAY", "CLOSE_YESTERDAY"}:
+        return "BUY_CLOSE"
+    raise BridgeError(f"Unsupported side/offset combination: {side}/{offset}", code="E_UNSUPPORTED_INTENT")
+
+
+def _parse_side(raw: str | None) -> Side:
+    text = (raw or "").strip()
+    return "BUY" if "买" in text or text.upper() == "BUY" else "SELL"
+
+
+def _parse_offset(raw: str | None) -> Offset:
+    text = (raw or "").strip()
+    if "平今" in text:
+        return "CLOSE_TODAY"
+    if "平昨" in text:
+        return "CLOSE_YESTERDAY"
+    if "平" in text:
+        return "CLOSE"
+    return "OPEN"
+
+
+def normalize_wh6_positions(
+    rows: list[dict[str, str]] | None,
+    *,
+    reverse_map: Mapping[str, str] | None = None,
+) -> list[Position] | None:
+    """Convert raw WH6 2410 position rows to normalized Position list."""
+    if rows is None:
+        return None
+    rev = {k.upper(): v for k, v in (reverse_map or {}).items()}
+    result: list[Position] = []
+    for r in rows:
+        raw_contract = (r.get("合约") or "").strip()
+        if not raw_contract:
+            continue
+        contract = rev.get(raw_contract.upper(), raw_contract)
+        raw_dir = (r.get("方向") or r.get("买卖") or "").strip()
+        direction: PositionDirection = "LONG" if raw_dir in {"多", "买", "LONG"} else "SHORT"
+        total_qty = _to_int(r.get("总仓") or r.get("持仓") or r.get("数量"), 0)
+        today_qty = _to_int(r.get("今仓"), -1)
+        yesterday_qty = _to_int(r.get("昨仓"), -1)
+        if today_qty < 0 and yesterday_qty < 0:
+            today_qty = total_qty
+            yesterday_qty = 0
+        elif today_qty < 0:
+            today_qty = max(0, total_qty - yesterday_qty)
+        elif yesterday_qty < 0:
+            yesterday_qty = max(0, total_qty - today_qty)
+        avg_price = _to_decimal(r.get("开仓均价") or r.get("持仓均价") or r.get("均价"))
+        result.append(
+            Position(
+                contract=contract,
+                direction=direction,
+                today_qty=today_qty,
+                yesterday_qty=yesterday_qty,
+                total_qty=total_qty,
+                avg_price=avg_price,
+            )
+        )
+    return result
+
+
+def normalize_wh6_orders(
+    rows: list[dict[str, str]] | None,
+    *,
+    reverse_map: Mapping[str, str] | None = None,
+) -> list[Order] | None:
+    """Convert raw WH6 2411 order rows to normalized Order list."""
+    if rows is None:
+        return None
+    rev = {k.upper(): v for k, v in (reverse_map or {}).items()}
+    result: list[Order] = []
+    for r in rows:
+        order_id = (r.get("合同号") or r.get("委托号") or "").strip()
+        raw_contract = (r.get("合约") or "").strip()
+        if not order_id and not raw_contract:
+            continue
+        contract = rev.get(raw_contract.upper(), raw_contract)
+        qty = _to_int(r.get("委托量") or r.get("委托数量") or r.get("手数") or r.get("数量"), 0)
+        filled = _to_int(r.get("已成交") or r.get("成交数量") or r.get("已成"), 0)
+        raw_status = (r.get("状态") or "").strip()
+        result.append(
+            Order(
+                order_id=order_id,
+                contract=contract,
+                side=_parse_side(r.get("买卖") or r.get("方向")),
+                offset=_parse_offset(r.get("开平")),
+                quantity=qty,
+                filled_quantity=filled,
+                status=map_wh6_order_status(raw_status),
+                price=_to_decimal(r.get("委托价") or r.get("委托价格") or r.get("价格")),
+                submitted_at=(r.get("时间") or r.get("委托时间") or None),
+                raw_status=raw_status or None,
+            )
+        )
+    return result
+
+
+def normalize_wh6_trades(
+    rows: list[dict[str, str]] | None,
+    *,
+    reverse_map: Mapping[str, str] | None = None,
+) -> list[Trade] | None:
+    """Convert raw WH6 trade rows to normalized Trade list."""
+    if rows is None:
+        return None
+    rev = {k.upper(): v for k, v in (reverse_map or {}).items()}
+    result: list[Trade] = []
+    for idx, r in enumerate(rows, start=1):
+        raw_contract = (r.get("合约") or "").strip()
+        if not raw_contract:
+            continue
+        contract = rev.get(raw_contract.upper(), raw_contract)
+        price = _to_decimal(r.get("成交价格") or r.get("价格")) or Decimal("0")
+        result.append(
+            Trade(
+                trade_id=(r.get("成交号") or r.get("成交编号") or f"wh6-trd-{idx}"),
+                order_id=(r.get("合同号") or r.get("委托号") or ""),
+                contract=contract,
+                side=_parse_side(r.get("买卖") or r.get("方向")),
+                offset=_parse_offset(r.get("开平")),
+                quantity=_to_int(r.get("成交手数") or r.get("成交数量") or r.get("手数"), 0),
+                price=price,
+                traded_at=(r.get("成交时间") or r.get("时间") or None),
+            )
+        )
+    return result
+
+
+class WH6Bridge:
+    """TradingBridge adapter for WenHua 6 simulation terminal."""
+
+    def __init__(
+        self,
+        *,
+        pid: int | None = None,
+        dry_run: bool = True,
+        contract_map: Mapping[str, str] | None = None,
+        exe_path: str | None = None,
+        credentials_file: str | None = None,
+    ) -> None:
+        self.pid = pid
+        self.dry_run = dry_run
+        self.exe_path = exe_path or r"D:\wh6模拟版\mytrader_wh.exe"
+        self.credentials_file = credentials_file or ".local/wh6_credentials.json"
+        self._contract_map: dict[str, str] = {
+            k.upper(): v for k, v in (contract_map or {}).items()
+        }
+        self._reverse_map: dict[str, str] = {
+            v.upper(): k for k, v in (contract_map or {}).items()
+        }
+        self._process: WH6ProcessInfo | None = None
+        self._executor: WH6Executor | None = None
+        self._watchlist_cache: list[str] = []
+
+    def to_wh6_contract(self, contract: str) -> str:
+        mapped = self._contract_map.get(contract.upper())
+        if mapped:
+            return mapped
+        return contract.split(".", 1)[-1]
+
+    def to_canonical_contract(self, wh6_contract: str) -> str:
+        return self._reverse_map.get(wh6_contract.upper(), wh6_contract)
+
+    def connect(self) -> BridgeStatus:
+        try:
+            proc = verify_simulation_process(self.pid)
+        except WH6SafetyError as exc:
+            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+        self._process = proc
+        self.pid = proc.pid
+        self._executor = WH6Executor(proc.pid)
+        return self.get_status()
+
+    def launch_and_login(self) -> BridgeStatus:
+        """Launch WH6 simulation terminal if not running and log in using local credentials."""
+        proc = launch_and_login_wh6(
+            exe_path=self.exe_path,
+            credentials_file=self.credentials_file,
+            pid=self.pid,
+        )
+        self._process = proc
+        self.pid = proc.pid
+        self._executor = WH6Executor(proc.pid)
+        return self.get_status()
+
+    def disconnect(self) -> None:
+        self._process = None
+        self._executor = None
+
+    def get_status(self) -> BridgeStatus:
+        if self._process is None:
+            return BridgeStatus(
+                connected=False,
+                ready=False,
+                bridge_name="wh6",
+                dry_run=self.dry_run,
+                message="WH6Bridge not connected",
+            )
+        return BridgeStatus(
+            connected=True,
+            ready=True,
+            bridge_name="wh6",
+            account_id=self._process.masked_account,
+            dry_run=self.dry_run,
+            message=f"WH6 PID={self._process.pid} Ver={self._process.wh6_version}",
+            details={
+                "pid": self._process.pid,
+                "version": self._process.wh6_version,
+                "exe_path": self._process.exe_path,
+            },
+        )
+
+    def _ensure_connected(self) -> WH6Executor:
+        if self._executor is None or self._process is None:
+            self.connect()
+        assert self._executor is not None
+        return self._executor
+
+    def _read_raw_account(self) -> WH6AccountSnapshot:
+        try:
+            snap = read_account_snapshot(self.pid)
+        except WH6SafetyError as exc:
+            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+        self._process = snap.process
+        return snap
+
+    def get_account(self) -> AccountSnapshot:
+        raw = self._read_raw_account()
+        return AccountSnapshot(
+            captured_at=raw.captured_at,
+            equity=_to_decimal(raw.funds.get("equity")),
+            available=_to_decimal(raw.funds.get("available")),
+            risk_ratio=_to_decimal(raw.funds.get("risk_ratio")),
+            current_contract=(
+                self.to_canonical_contract(raw.current_contract)
+                if raw.current_contract
+                else None
+            ),
+            positions=normalize_wh6_positions(raw.positions, reverse_map=self._reverse_map),
+            orders=normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map),
+            trades=normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map),
+            extra={
+                "pid": raw.process.pid,
+                "wh6_version": raw.process.wh6_version,
+                "account_id": raw.process.masked_account,
+                "account_window_minimized": raw.account_window_minimized,
+            },
+        )
+
+    def get_positions(self) -> list[Position]:
+        return self.get_account().positions or []
+
+    def get_orders(self) -> list[Order]:
+        return self.get_account().orders or []
+
+    def get_trades(self) -> list[Trade]:
+        return self.get_account().trades or []
+
+    def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+        executor = self._ensure_connected()
+        wh6_contract = self.to_wh6_contract(intent.contract)
+        action = intent_to_wh6_action(intent.side, intent.offset)
+        wh6_intent = WH6OrderIntent(
+            contract=wh6_contract,
+            action=action,
+            lots=intent.quantity,
+            price_mode=intent.price_type,
+            price=intent.price,
+            dry_run=self.dry_run,
+        )
+        try:
+            res: WH6ExecutionResult = executor.submit_order(wh6_intent)
+        except WH6SafetyError as exc:
+            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+
+        status = self._map_execution_status(res)
+        order_id: str | None = None
+        if res.reconciled_status and res.reconciled_status.startswith("ORDER:"):
+            parts = res.reconciled_status.split(":", 2)
+            if len(parts) == 3 and parts[2].strip():
+                order_id = parts[2].strip()
+        return ExecutionResult(
+            ok=res.ok,
+            status=status,
+            reason=res.reason,
+            order_id=order_id,
+            client_order_id=intent.client_order_id or None,
+            contract=intent.contract,
+            raw_details={
+                "dry_run": res.dry_run,
+                "dialog_texts": res.dialog_texts,
+                "contract_readback": res.contract_readback,
+                "reconciled_status": res.reconciled_status,
+            },
+        )
+
+    def cancel_order(self, order_id: str) -> ExecutionResult:
+        executor = self._ensure_connected()
+        try:
+            res = executor.cancel_order(order_id, dry_run=self.dry_run)
+        except WH6SafetyError as exc:
+            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+
+        status = OrderStatus.CANCELED if res.ok else OrderStatus.UNKNOWN
+        return ExecutionResult(
+            ok=res.ok,
+            status=status,
+            reason=res.reason,
+            order_id=order_id,
+            raw_details={
+                "dry_run": res.dry_run,
+                "dialog_texts": res.dialog_texts,
+                "reconciled_status": res.reconciled_status,
+            },
+        )
+
+    def get_watchlist(self) -> list[str]:
+        self._ensure_connected()
+        return list(self._watchlist_cache)
+
+    def sync_watchlist(self, contracts: list[str]) -> WatchlistSyncResult:
+        self._ensure_connected()
+        try:
+            res = sync_wh6_watchlist(
+                contracts,
+                to_wh6_code=self.to_wh6_contract,
+                pid=self.pid,
+            )
+        except WH6SafetyError as exc:
+            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+        for c in res.added:
+            if c not in self._watchlist_cache:
+                self._watchlist_cache.append(c)
+        return res
+
+    @staticmethod
+    def _map_execution_status(res: WH6ExecutionResult) -> OrderStatus:
+        if not res.ok:
+            return OrderStatus.REJECTED
+        if res.dry_run:
+            return OrderStatus.CANCELED
+        if res.reconciled_status:
+            return map_wh6_order_status(res.reconciled_status)
+        return OrderStatus.SUBMITTED

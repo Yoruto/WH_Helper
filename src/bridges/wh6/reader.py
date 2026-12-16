@@ -1,4 +1,4 @@
-"""Read-only UIA state reader for WH6 simulation main & account windows."""
+﻿"""Read-only UIA state reader for WH6 simulation main & account windows."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from typing import Any
 import comtypes.client
 import win32gui
 
-from wh6_bridge.guard import WH6ProcessInfo, parse_main_caption_funds, read_window_text, verify_simulation_process
-from wh6_bridge.window import find_account_window
+from bridges.wh6.guard import WH6ProcessInfo, parse_main_caption_funds, read_window_text, verify_simulation_process
+from bridges.wh6.window import find_account_window
 
 _BEIJING = timezone(timedelta(hours=8))
 

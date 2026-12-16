@@ -1,0 +1,116 @@
+{
+  "version": "6.8.964",
+  "nodes": {
+    "MAIN_WINDOW": {
+      "title_contains": ["WH6", "模拟"],
+      "class_name": null,
+      "parent": null,
+      "controls": {
+        "order_toolbar": {"description": "主窗内嵌下单工具条"}
+      }
+    },
+    "ACCOUNT_WINDOW": {
+      "title_contains": ["模拟", "账户"],
+      "class_name": "#32770",
+      "parent": "MAIN_WINDOW",
+      "controls": {
+        "contract_edit": {"automation_id": "1974", "fallback_id": "1001", "control_type": "Edit"},
+        "lots_edit": {"automation_id": "1976", "control_type": "Edit"},
+        "lots_spin": {"automation_id": "1202", "control_type": "Spinner"},
+        "price_edit": {"automation_id": "3524", "control_type": "Edit"},
+        "price_spin": {"automation_id": "3531", "control_type": "Spinner"},
+        "price_mode_btn": {"automation_id": "2721", "control_type": "Button"},
+        "positions_table": {"automation_id": "2410", "control_type": "List", "columns": 18},
+        "orders_table": {"automation_id": "2411", "control_type": "List", "columns": 17},
+        "trades_table": {"automation_id": "2412", "control_type": "List", "columns": 14}
+      }
+    },
+    "ACCOUNT_WINDOW:TAB_POSITIONS": {
+      "parent": "ACCOUNT_WINDOW",
+      "required_control": "2410"
+    },
+    "ACCOUNT_WINDOW:TAB_TRADES": {
+      "parent": "ACCOUNT_WINDOW",
+      "required_control": "2412"
+    },
+    "ACCOUNT_WINDOW:TAB_PRE_ORDER": {
+      "parent": "ACCOUNT_WINDOW",
+      "tab_name": "预备单"
+    },
+    "ACCOUNT_WINDOW:TAB_COND_ORDER": {
+      "parent": "ACCOUNT_WINDOW",
+      "tab_name": "条件单"
+    },
+    "ACCOUNT_WINDOW:TAB_PL_ORDER": {
+      "parent": "ACCOUNT_WINDOW",
+      "tab_name": "损盈单"
+    },
+    "ORDER_SMALL_WINDOW": {
+      "title_contains": ["下单"],
+      "class_name": "#32770",
+      "parent": "MAIN_WINDOW",
+      "controls": {
+        "contract_edit": {"automation_id": "3986", "control_type": "Edit"},
+        "orders_table": {"automation_id": "2411", "control_type": "List", "columns": 14}
+      }
+    },
+    "ORDER_LARGE_WINDOW": {
+      "title_contains": ["文华交易客户端"],
+      "class_name": "#32770",
+      "parent": "MAIN_WINDOW",
+      "controls": {}
+    },
+    "REVIEW_WINDOW": {
+      "title_contains": ["交易复盘"],
+      "class_name": "#32770",
+      "parent": "MAIN_WINDOW",
+      "controls": {
+        "trades_table": {"automation_id": "2412", "control_type": "List"}
+      }
+    }
+  },
+  "transitions": [
+    {"source": "MAIN_WINDOW", "target": "ACCOUNT_WINDOW", "action_type": "hotkey", "action": "CTRL+~", "cost": 1},
+    {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_POSITIONS", "action_type": "click_tab", "action": "持仓", "cost": 1},
+    {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_TRADES", "action_type": "click_tab", "action": "成交", "cost": 1},
+    {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_PRE_ORDER", "action_type": "click_tab", "action": "预备单", "cost": 1},
+    {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_COND_ORDER", "action_type": "click_tab", "action": "条件单", "cost": 1},
+    {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_PL_ORDER", "action_type": "click_tab", "action": "损盈单", "cost": 1},
+    {"source": "ACCOUNT_WINDOW:TAB_POSITIONS", "target": "ACCOUNT_WINDOW:TAB_TRADES", "action_type": "click_tab", "action": "成交", "cost": 1},
+    {"source": "ACCOUNT_WINDOW:TAB_TRADES", "target": "ACCOUNT_WINDOW:TAB_POSITIONS", "action_type": "click_tab", "action": "持仓", "cost": 1},
+    {"source": "ACCOUNT_WINDOW:TAB_PRE_ORDER", "target": "ACCOUNT_WINDOW:TAB_POSITIONS", "action_type": "click_tab", "action": "持仓", "cost": 1},
+    {"source": "ACCOUNT_WINDOW:TAB_COND_ORDER", "target": "ACCOUNT_WINDOW:TAB_POSITIONS", "action_type": "click_tab", "action": "持仓", "cost": 1},
+    {"source": "ACCOUNT_WINDOW:TAB_PL_ORDER", "target": "ACCOUNT_WINDOW:TAB_POSITIONS", "action_type": "click_tab", "action": "持仓", "cost": 1},
+    {"source": "ACCOUNT_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
+    {"source": "ACCOUNT_WINDOW:TAB_POSITIONS", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
+    {"source": "ACCOUNT_WINDOW:TAB_TRADES", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
+    {"source": "MAIN_WINDOW", "target": "ORDER_SMALL_WINDOW", "action_type": "hotkey", "action": "ALT+1", "cost": 1},
+    {"source": "ORDER_SMALL_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
+    {"source": "MAIN_WINDOW", "target": "ORDER_LARGE_WINDOW", "action_type": "hotkey", "action": "SPACE", "cost": 1},
+    {"source": "ORDER_LARGE_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
+    {"source": "REVIEW_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1}
+  ],
+  "popup_rules": [
+    {
+      "name": "order_confirm",
+      "category": "EXPECTED_CONFIRM",
+      "title_keywords": ["操作确认", "撤单确认", "改单确认"],
+      "body_keywords": [],
+      "dismiss_buttons": ["取消"]
+    },
+    {
+      "name": "safe_update_or_tip",
+      "category": "SAFE_DISMISS",
+      "title_keywords": ["升级", "版本更新", "提示", "公告", "温馨提示", "新功能"],
+      "body_keywords": ["不再提示", "今日不再弹出", "最新版本", "公告", "没有更早"],
+      "dismiss_buttons": ["关闭", "取消", "我知道了", "跳过", "确定"]
+    },
+    {
+      "name": "critical_trading_alert",
+      "category": "CRITICAL_ALERT",
+      "title_keywords": ["断线", "错误", "警告", "交易回报"],
+      "body_keywords": ["资金不足", "可用资金不足", "连接断开", "已闭市", "强平", "异地登录", "失败"],
+      "dismiss_buttons": []
+    }
+  ]
+}

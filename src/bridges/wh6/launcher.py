@@ -1,0 +1,219 @@
+"""WH6 simulation terminal launcher and automated login helper."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+import time
+from typing import Any
+
+import psutil
+import win32api
+import win32con
+import win32gui
+import win32process
+
+from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, read_window_text, verify_simulation_process
+from bridges.wh6.window import restore_and_focus
+from contracts import BridgeError
+
+_ACCT_EDIT_ID = 1001
+_PWD_EDIT_ID = 1967
+_CAPTCHA_EDIT_ID = 3824
+_CAPTCHA_LABEL_ID = 3825
+_LOGIN_BTN_ID = 1970
+_STATUS_LABEL_ID = 2069
+
+
+@dataclass(frozen=True)
+class WH6Credentials:
+    wh6_account: str
+    wh6_password: str
+
+
+def load_wh6_credentials(path: str | Path) -> WH6Credentials:
+    """Load WH6 simulation login credentials from a local gitignored JSON file."""
+    p = Path(path)
+    if not p.exists():
+        raise BridgeError(f"Credentials file not found: {p}", code="E_CREDENTIALS_MISSING")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    acct = str(raw.get("wh6_account") or "").strip()
+    pwd = str(raw.get("wh6_password") or "")
+    if not acct or not pwd:
+        raise BridgeError("Credentials file must define wh6_account and wh6_password", code="E_CREDENTIALS_INVALID")
+    return WH6Credentials(wh6_account=acct, wh6_password=pwd)
+
+
+def _find_wh6_pids() -> list[int]:
+    pids: list[int] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            if (proc.info.get("name") or "").lower() == "mytrader_wh.exe":
+                pids.append(int(proc.info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return pids
+
+
+def _enum_visible_windows(pids: list[int]) -> list[tuple[int, str, str]]:
+    if not pids:
+        return []
+    pid_set = set(pids)
+    wins: list[tuple[int, str, str]] = []
+
+    def _cb(hwnd: int, _: Any) -> bool:
+        if win32process.GetWindowThreadProcessId(hwnd)[1] not in pid_set:
+            return True
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        wins.append((hwnd, win32gui.GetClassName(hwnd), read_window_text(hwnd).strip()))
+        return True
+
+    win32gui.EnumWindows(_cb, None)
+    return wins
+
+
+def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> None:
+    """Dismiss known startup prompts (e.g. crash report) and fail fast on fatal disk errors."""
+    for hwnd, cls, title in wins:
+        if cls != "#32770" or title != "提示":
+            continue
+        texts: list[str] = []
+
+        def _ccb(ch: int, _: Any) -> bool:
+            txt = read_window_text(ch).strip()
+            if txt:
+                texts.append(txt)
+            return True
+
+        win32gui.EnumChildWindows(hwnd, _ccb, None)
+        joined = "\n".join(texts)
+        if "硬盘可用空间不足" in joined:
+            raise BridgeError("WH6 提示硬盘可用空间不足，请清理磁盘空间后重试", code="E_WH6_DISK_SPACE")
+        if "没有正确退出" in joined:
+            cancel_btn = win32gui.GetDlgItem(hwnd, win32con.IDCANCEL)
+            if cancel_btn:
+                win32gui.PostMessage(cancel_btn, win32con.BM_CLICK, 0, 0)
+                time.sleep(0.3)
+
+
+def _find_main_window(wins: list[tuple[int, str, str]]) -> int | None:
+    for hwnd, cls, title in wins:
+        if cls.startswith("Afx:") and "wh6" in title.lower():
+            return hwnd
+    return None
+
+
+def _find_trading_login_dialog(wins: list[tuple[int, str, str]]) -> tuple[int | None, dict[tuple[str, int], int]]:
+    """Locate the WH6 trading account login dialog (#32770 opened via Ctrl+~)."""
+    for hwnd, cls, _ in wins:
+        if cls != "#32770":
+            continue
+        found: dict[tuple[str, int], int] = {}
+
+        def _ccb(ch: int, _: Any) -> bool:
+            cid = win32gui.GetDlgCtrlID(ch)
+            ccls = win32gui.GetClassName(ch)
+            vis = win32gui.IsWindowVisible(ch)
+            if vis and ccls == "Edit" and cid in (_ACCT_EDIT_ID, _PWD_EDIT_ID, _CAPTCHA_EDIT_ID):
+                found[("Edit", cid)] = ch
+            elif vis and ccls == "Button" and cid == _LOGIN_BTN_ID:
+                found[("Button", cid)] = ch
+            elif vis and ccls == "Static" and cid in (_CAPTCHA_LABEL_ID, _STATUS_LABEL_ID):
+                found[("Static", cid)] = ch
+            return True
+
+        win32gui.EnumChildWindows(hwnd, _ccb, None)
+        if ("Edit", _PWD_EDIT_ID) in found and ("Button", _LOGIN_BTN_ID) in found:
+            return hwnd, found
+    return None, {}
+
+
+def _open_trading_login_dialog(main_hwnd: int) -> None:
+    restore_and_focus(main_hwnd)
+    time.sleep(0.25)
+    scan_ctrl = win32api.MapVirtualKey(win32con.VK_CONTROL, 0)
+    scan_tilde = win32api.MapVirtualKey(0xC0, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, 0, 0)
+    win32api.keybd_event(0xC0, scan_tilde, 0, 0)
+    time.sleep(0.05)
+    win32api.keybd_event(0xC0, scan_tilde, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, win32con.KEYEVENTF_KEYUP, 0)
+
+
+def _fill_win32_edit(edit_hwnd: int, text: str) -> None:
+    win32gui.SendMessage(edit_hwnd, win32con.EM_SETSEL, 0, -1)
+    win32gui.SendMessage(edit_hwnd, win32con.WM_CLEAR, 0, 0)
+    for ch in text:
+        win32gui.SendMessage(edit_hwnd, win32con.WM_CHAR, ord(ch), 0)
+
+
+def launch_and_login_wh6(
+    *,
+    exe_path: str | Path,
+    credentials_file: str | Path,
+    pid: int | None = None,
+    timeout: float = 45.0,
+) -> WH6ProcessInfo:
+    """Ensure WH6 simulation terminal is running and logged in."""
+    try:
+        return verify_simulation_process(pid)
+    except WH6SafetyError:
+        pass
+
+    creds = load_wh6_credentials(credentials_file)
+    exe = Path(exe_path)
+    if not exe.exists():
+        raise BridgeError(f"WH6 executable not found: {exe}", code="E_WH6_EXE_NOT_FOUND")
+
+    existing_pids = _find_wh6_pids()
+    if not existing_pids:
+        subprocess.Popen([str(exe)], cwd=str(exe.parent))
+
+    deadline = time.monotonic() + timeout
+    login_submitted = False
+    last_hotkey_at = 0.0
+
+    while time.monotonic() < deadline:
+        try:
+            return verify_simulation_process(pid)
+        except WH6SafetyError:
+            pass
+
+        pids = [pid] if pid is not None else _find_wh6_pids()
+        wins = _enum_visible_windows(pids)
+        _handle_prompt_dialogs(wins)
+
+        dlg_hwnd, ctrls = _find_trading_login_dialog(wins)
+        if dlg_hwnd is not None:
+            if ("Edit", _CAPTCHA_EDIT_ID) in ctrls or ("Static", _CAPTCHA_LABEL_ID) in ctrls:
+                raise BridgeError(
+                    "WH6 登录界面出现验证码，请手动完成登录后重试",
+                    code="E_CAPTCHA_REQUIRED",
+                )
+            if not login_submitted:
+                acct_hwnd = ctrls.get(("Edit", _ACCT_EDIT_ID))
+                if acct_hwnd is not None:
+                    _fill_win32_edit(acct_hwnd, creds.wh6_account)
+                _fill_win32_edit(ctrls[("Edit", _PWD_EDIT_ID)], creds.wh6_password)
+                restore_and_focus(dlg_hwnd)
+                time.sleep(0.1)
+                win32gui.SendMessage(ctrls[("Button", _LOGIN_BTN_ID)], win32con.BM_CLICK, 0, 0)
+                login_submitted = True
+            else:
+                status_hwnd = ctrls.get(("Static", _STATUS_LABEL_ID))
+                if status_hwnd is not None:
+                    status_text = read_window_text(status_hwnd).strip()
+                    if any(tok in status_text for tok in ("错误", "失败", "无效")):
+                        raise BridgeError(f"WH6 自动登录失败: {status_text}", code="E_WH6_LOGIN_FAILED")
+        elif not login_submitted:
+            main_hwnd = _find_main_window(wins)
+            if main_hwnd is not None and (time.monotonic() - last_hotkey_at) >= 2.5:
+                _open_trading_login_dialog(main_hwnd)
+                last_hotkey_at = time.monotonic()
+
+        time.sleep(0.4)
+
+    raise BridgeError(f"Timed out waiting for WH6 simulation login ({timeout}s)", code="E_WH6_LOGIN_TIMEOUT")
