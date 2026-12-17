@@ -43,5 +43,6 @@ def create_bridge(
             contract_map=extract_wh6_contract_map(config),
             exe_path=wh6_cfg.get("exe_path"),
             credentials_file=wh6_cfg.get("credentials_file"),
+            recovery_config=wh6_cfg.get("recovery"),
         )
     raise BridgeError(f"Unknown bridge: {bridge_name}", code="E_UNKNOWN_BRIDGE")
