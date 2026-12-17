@@ -130,6 +130,7 @@ class WH6RecoveryManager:
         find_account_fn: Callable[[int], int | None] = find_account_window,
         transition_fn: Callable[..., None] = execute_ui_transition,
         now_fn: Callable[[], datetime] = lambda: datetime.now(_BEIJING),
+        on_process_rebound: Callable[[Any], None] | None = None,
     ) -> None:
         self.config = config or RecoveryConfig()
         self.exe_path = exe_path
@@ -147,6 +148,7 @@ class WH6RecoveryManager:
         self._find_account = find_account_fn
         self._transition = transition_fn
         self._now = now_fn
+        self._on_process_rebound = on_process_rebound
 
         self.popup_guard = PopupGuard(self.ui_map, dismiss_fn=self._dismiss)
         self.classifier = ScreenClassifier(self.ui_map)
@@ -188,7 +190,10 @@ class WH6RecoveryManager:
         proc = None
         try:
             proc = self._verify(self.pid)
+            pid_changed = self.pid != proc.pid
             self.pid = proc.pid
+            if pid_changed and self._on_process_rebound is not None:
+                self._on_process_rebound(proc)
         except WH6SafetyError as exc:
             if self.config.non_trading_silent and not trading_active:
                 self.state.healthy = True
@@ -207,6 +212,8 @@ class WH6RecoveryManager:
                     pid=self.pid,
                 )
                 self.pid = proc.pid
+                if self._on_process_rebound is not None:
+                    self._on_process_rebound(proc)
                 self.state.healthy = True
                 self.state.retry_count = 0
                 self.state.last_error = None

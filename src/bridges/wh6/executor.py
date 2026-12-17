@@ -118,6 +118,7 @@ class ExecutionResult:
     dialog_texts: list[str]
     contract_readback: str | None = None
     reconciled_status: str | None = None
+    filled_quantity: int | None = None
 
 
 def _get_uia():
@@ -221,16 +222,54 @@ def _set_via_uia_value(hwnd: int, text: str, *, press_enter: bool = False) -> bo
         return False
 
 
+def _snapshot_clipboard(win32clipboard) -> list[tuple[int, Any]] | None:
+    """Capture all copyable clipboard formats; return None if an un-copyable handle format would be lost."""
+    # GDI / metafile / owner-display handles cannot be safely round-tripped via Get/SetClipboardData.
+    unsafe_handle_formats = {
+        win32con.CF_BITMAP,
+        win32con.CF_METAFILEPICT,
+        win32con.CF_ENHMETAFILE,
+        win32con.CF_PALETTE,
+        win32con.CF_OWNERDISPLAY,
+        win32con.CF_DSPBTM if hasattr(win32con, "CF_DSPBTM") else -1,
+    }
+    saved: list[tuple[int, Any]] = []
+    fmt = 0
+    while True:
+        fmt = win32clipboard.EnumClipboardFormats(fmt)
+        if fmt == 0:
+            break
+        if fmt in unsafe_handle_formats:
+            # Allow CF_BITMAP only if a DIB/DIBV5 representation is also available.
+            if fmt == win32con.CF_BITMAP and (
+                win32clipboard.IsClipboardFormatAvailable(win32con.CF_DIB)
+                or win32clipboard.IsClipboardFormatAvailable(getattr(win32con, "CF_DIBV5", 17))
+            ):
+                continue
+            return None
+        try:
+            data = win32clipboard.GetClipboardData(fmt)
+        except Exception:
+            return None
+        if isinstance(data, (str, bytes, bytearray, tuple, list)):
+            saved.append((fmt, data))
+        else:
+            return None
+    return saved
+
+
 def _set_via_clipboard(hwnd: int, text: str, *, press_enter: bool = False) -> bool:
-    """Clear via Win32 EM_SETSEL+WM_CLEAR (Ctrl+A is ignored by WH6 1001) and paste with backup."""
+    """Clear via Win32 EM_SETSEL+WM_CLEAR (Ctrl+A is ignored by WH6 1001) and paste with full backup."""
     import win32clipboard
 
-    backup = None
+    backup: list[tuple[int, Any]] | None = None
     try:
         win32clipboard.OpenClipboard()
         try:
-            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                backup = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+            backup = _snapshot_clipboard(win32clipboard)
+            if backup is None:
+                # Non-restorable clipboard content (e.g. raw GDI handle): skip clipboard to avoid data loss.
+                return False
             win32clipboard.EmptyClipboard()
             win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
         finally:
@@ -260,8 +299,11 @@ def _set_via_clipboard(hwnd: int, text: str, *, press_enter: bool = False) -> bo
             win32clipboard.OpenClipboard()
             try:
                 win32clipboard.EmptyClipboard()
-                if backup is not None:
-                    win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, backup)
+                for fmt, data in backup or ():
+                    try:
+                        win32clipboard.SetClipboardData(fmt, data)
+                    except Exception:
+                        continue
             finally:
                 win32clipboard.CloseClipboard()
         except Exception:
@@ -468,18 +510,21 @@ class WH6Executor:
         ensure_english_ime(edit_hwnd)
         _set_text_fast(edit_hwnd, contract, press_enter=True, case_insensitive=True)
         deadline = time.monotonic() + 2.5
-        readback = None
+        input_readback: str | None = None
+        panel_readback: str | None = None
         while time.monotonic() < deadline:
             time.sleep(0.2)
             txt = _read_control_text(edit_hwnd)
+            input_readback = txt
             if txt.upper() == contract.upper():
                 snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
-                readback = snap.current_contract or txt
-                if readback.upper() == contract.upper():
-                    return readback
-            else:
-                readback = txt
-        raise WH6SafetyError(f'合约切换校验失败: 期望 {contract}, 实际 {readback}')
+                panel_readback = snap.current_contract
+                # Strict verification: edit box text alone does NOT prove the trading panel switched.
+                if panel_readback and panel_readback.upper() == contract.upper():
+                    return panel_readback
+        raise WH6SafetyError(
+            f'合约切换校验失败: 期望 {contract}, 输入框={input_readback!r}, 面板={panel_readback!r}'
+        )
 
     def set_lots(self, acct_hwnd: int, lots: int) -> None:
         if lots <= 0:
@@ -690,6 +735,102 @@ class WH6Executor:
         with self._lock:
             return self._cancel_order_locked(contract_no, dry_run=dry_run)
 
+    @staticmethod
+    def _parse_row_filled_qty(row: dict[str, Any] | None) -> int | None:
+        if not row:
+            return None
+        for key in ('已成交', '成交手数', '成交数量', '成交'):
+            raw = row.get(key)
+            if raw is not None and str(raw).strip():
+                digits = ''.join(ch for ch in str(raw) if ch.isdigit())
+                if digits:
+                    return int(digits)
+        return 0
+
+    def _reconcile_cancel_status(
+        self,
+        pid: int,
+        acct_hwnd: int,
+        contract_no: str,
+        *,
+        texts: list[str],
+        dry_run: bool,
+        timeout: float = 1.5,
+    ) -> ExecutionResult:
+        """Poll WH6 orders table to confirm terminal cancel/fill state instead of trusting dialog click."""
+        deadline = time.monotonic() + timeout
+        last_status = ''
+        last_filled: int | None = None
+        target_no = contract_no.strip()
+        while True:
+            dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds={acct_hwnd})
+            if dialogs:
+                decs = self.popup_guard.sweep(dialogs, allow_expected_confirm=False)
+                for dlg, dec in zip(dialogs, decs):
+                    if dec.category == PopupCategory.CRITICAL_ALERT:
+                        btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
+                        if btn:
+                            dismiss_dialog(dlg, btn)
+                        return ExecutionResult(
+                            False,
+                            dry_run,
+                            f'CANCEL_REJECTED:{dec.reason}',
+                            list(texts) + list(dlg.body_texts),
+                            reconciled_status=last_status or None,
+                            filled_quantity=last_filled,
+                        )
+
+            snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
+            row_after = next(
+                (r for r in (snap_after.orders or []) if (r.get('合同号') or '').strip() == target_no),
+                None,
+            )
+            status_after = str((row_after or {}).get('状态') or '').strip()
+            filled_qty = self._parse_row_filled_qty(row_after)
+            if status_after:
+                last_status = status_after
+            if filled_qty is not None:
+                last_filled = filled_qty
+
+            if '撤' in status_after:
+                return ExecutionResult(
+                    True,
+                    dry_run,
+                    'CANCELED',
+                    texts,
+                    reconciled_status=status_after,
+                    filled_quantity=last_filled,
+                )
+            if '全成' in status_after or ('成交' in status_after and '部' not in status_after):
+                return ExecutionResult(
+                    False,
+                    dry_run,
+                    f'FILLED:{status_after}',
+                    texts,
+                    reconciled_status=status_after,
+                    filled_quantity=last_filled,
+                )
+            if '废' in status_after or '拒' in status_after:
+                return ExecutionResult(
+                    False,
+                    dry_run,
+                    f'CANCEL_REJECTED:{status_after}',
+                    texts,
+                    reconciled_status=status_after,
+                    filled_quantity=last_filled,
+                )
+
+            if time.monotonic() >= deadline:
+                return ExecutionResult(
+                    False,
+                    dry_run,
+                    'CANCEL_REQUESTED',
+                    texts,
+                    reconciled_status=last_status or None,
+                    filled_quantity=last_filled,
+                )
+            time.sleep(0.15)
+
     def _cancel_order_locked(self, contract_no: str, *, dry_run: bool = True) -> ExecutionResult:
         pid, acct_hwnd, _ = self._prepare()
         ord_table_aid = self._aid("orders_table", 2411)
@@ -728,11 +869,33 @@ class WH6Executor:
                 None,
             )
             status_after = str((row_after or {}).get('状态') or '').strip()
+            filled_qty = self._parse_row_filled_qty(row_after)
             if '撤' in status_after:
-                return ExecutionResult(True, dry_run, 'CANCEL_CONFIRMED_NO_DIALOG', [], reconciled_status=status_after)
-            if '成交' in status_after:
-                return ExecutionResult(False, dry_run, f'ORDER_ALREADY_FILLED:{status_after}', [], reconciled_status=status_after)
-            return ExecutionResult(False, dry_run, '未弹出撤单确认框', [], reconciled_status=status_after or None)
+                return ExecutionResult(
+                    True,
+                    dry_run,
+                    'CANCELED',
+                    [],
+                    reconciled_status=status_after,
+                    filled_quantity=filled_qty,
+                )
+            if '全成' in status_after or ('成交' in status_after and '部' not in status_after):
+                return ExecutionResult(
+                    False,
+                    dry_run,
+                    f'FILLED:{status_after}',
+                    [],
+                    reconciled_status=status_after,
+                    filled_quantity=filled_qty,
+                )
+            return ExecutionResult(
+                False,
+                dry_run,
+                'UNKNOWN',
+                [],
+                reconciled_status=status_after or None,
+                filled_quantity=filled_qty,
+            )
 
         time.sleep(0.15)
         texts, buttons = _read_dialog_texts(dialog_hwnd)
@@ -747,4 +910,10 @@ class WH6Executor:
         if win32gui.IsWindow(dialog_hwnd) and win32gui.IsWindowVisible(dialog_hwnd):
             _focus_child_by_click(confirm_hwnd)
             time.sleep(0.15)
-        return ExecutionResult(True, False, 'CANCEL_CONFIRMED', texts)
+        return self._reconcile_cancel_status(
+            pid,
+            acct_hwnd,
+            contract_no,
+            texts=texts,
+            dry_run=False,
+        )

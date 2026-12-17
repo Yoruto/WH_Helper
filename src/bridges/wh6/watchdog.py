@@ -18,10 +18,12 @@ class WH6Watchdog:
         self,
         *,
         recovery: WH6RecoveryManager,
-        run_serialized: Callable[[Callable[[], str]], str],
+        run_serialized: Callable[..., str],
         config: RecoveryConfig | None = None,
         verify_fn: Callable[[int | None], Any] = verify_simulation_process,
         collect_dialogs_fn: Callable[[int], list[Any]] | None = None,
+        on_operation_timeout: Callable[[str, float], str | None] | None = None,
+        lock_acquire_timeout: float = 1.0,
     ) -> None:
         self.recovery = recovery
         self._run_serialized = run_serialized
@@ -30,6 +32,8 @@ class WH6Watchdog:
         self._collect_dialogs = collect_dialogs_fn or (
             lambda pid: collect_dialogs(pid, self.recovery.ui_map)
         )
+        self._on_operation_timeout = on_operation_timeout
+        self._lock_acquire_timeout = lock_acquire_timeout
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -68,20 +72,60 @@ class WH6Watchdog:
             self._thread.join(timeout=timeout)
             self._thread = None
 
+    def _invoke_serialized_recovery(self) -> str:
+        try:
+            return self._run_serialized(
+                self.recovery.recover_step,
+                timeout=self._lock_acquire_timeout,
+            )
+        except TypeError:
+            # Backward compatibility for custom callables that do not accept `timeout`.
+            return self._run_serialized(self.recovery.recover_step)
+        except TimeoutError:
+            with self._op_lock:
+                op_name = self._op_name or "unknown_ui_op"
+                elapsed = (
+                    (time.monotonic() - self._op_started_at)
+                    if self._op_started_at is not None
+                    else self._lock_acquire_timeout
+                )
+            msg = f"WH6 UI 锁获取超时 ({self._lock_acquire_timeout:.1f}s)，当前占用操作: {op_name}"
+            self.recovery.state.healthy = False
+            self.recovery.state.last_action = "LOCK_CONTENDED_TIMEOUT"
+            self.recovery.state.last_error = msg
+            self.recovery.state.record_alert(msg)
+            if self._on_operation_timeout is not None:
+                res = self._on_operation_timeout(op_name, elapsed)
+                if res:
+                    return res
+            return "LOCK_TIMEOUT"
+
     def probe_once(self) -> str:
-        """Perform one lightweight check; invoke serialized recovery only when an anomaly exists."""
+        """Perform one lightweight check; isolate hung operations and delegate recovery with bounded lock wait."""
         if not self.config.enabled:
             return "DISABLED"
         if self.recovery.state.paused:
             return "PAUSED"
 
+        timed_out_op: tuple[str, float] | None = None
         with self._op_lock:
             if self._op_name is not None and self._op_started_at is not None:
                 elapsed = time.monotonic() - self._op_started_at
                 if elapsed > self.config.operation_timeout_seconds:
-                    self.recovery.state.record_alert(
-                        f"WH6 操作超时警告: {self._op_name} 已持续 {elapsed:.1f}s"
-                    )
+                    timed_out_op = (self._op_name, elapsed)
+
+        if timed_out_op is not None:
+            op_name, elapsed = timed_out_op
+            msg = f"WH6 操作超时警告: {op_name} 已持续 {elapsed:.1f}s"
+            self.recovery.state.healthy = False
+            self.recovery.state.last_action = "OPERATION_TIMEOUT"
+            self.recovery.state.last_error = msg
+            self.recovery.state.record_alert(msg)
+            if self._on_operation_timeout is not None:
+                res = self._on_operation_timeout(op_name, elapsed)
+                if res:
+                    return res
+            return "OPERATION_TIMEOUT"
 
         try:
             proc = self._verify(self.recovery.pid)
@@ -89,11 +133,11 @@ class WH6Watchdog:
             if self.config.non_trading_silent and not is_china_futures_trading_time():
                 self.recovery.state.last_action = "IDLE_NON_TRADING"
                 return "IDLE_NON_TRADING"
-            return self._run_serialized(self.recovery.recover_step)
+            return self._invoke_serialized_recovery()
 
         dialogs = self._collect_dialogs(proc.pid)
         if dialogs:
-            return self._run_serialized(self.recovery.recover_step)
+            return self._invoke_serialized_recovery()
 
         self.recovery.state.healthy = True
         return "HEALTHY"

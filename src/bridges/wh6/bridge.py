@@ -34,16 +34,18 @@ from contracts import (
 )
 
 _STATUS_MAP: dict[str, OrderStatus] = {
-    "全成": OrderStatus.FILLED,
-    "全部成交": OrderStatus.FILLED,
-    "部成": OrderStatus.PARTIAL,
-    "部分成交": OrderStatus.PARTIAL,
+    "部成已撤": OrderStatus.CANCELED,
+    "部成部撤": OrderStatus.CANCELED,
     "全撤": OrderStatus.CANCELED,
     "已撤": OrderStatus.CANCELED,
     "已撤单": OrderStatus.CANCELED,
     "部撤": OrderStatus.CANCELED,
     "废单": OrderStatus.REJECTED,
     "已拒绝": OrderStatus.REJECTED,
+    "全成": OrderStatus.FILLED,
+    "全部成交": OrderStatus.FILLED,
+    "部成": OrderStatus.PARTIAL,
+    "部分成交": OrderStatus.PARTIAL,
     "已报": OrderStatus.SUBMITTED,
     "待报": OrderStatus.SUBMITTED,
     "未成交": OrderStatus.SUBMITTED,
@@ -263,11 +265,13 @@ class WH6Bridge:
             exe_path=self.exe_path,
             credentials_file=self.credentials_file,
             pid=self.pid,
+            on_process_rebound=self._bind_process,
         )
         self._watchdog = WH6Watchdog(
             recovery=self._recovery,
             run_serialized=self.run_serialized,
             config=self._recovery_config,
+            on_operation_timeout=self._handle_operation_timeout,
         )
 
     def refresh_contract_map(self, contract_map: Mapping[str, str]) -> None:
@@ -300,10 +304,37 @@ class WH6Bridge:
             "alerts": list(st.alerts),
         }
 
-    def run_serialized(self, fn, *args, **kwargs):
+    def run_serialized(self, fn, *args, timeout: float | None = None, **kwargs):
         """Execute any WH6 UI/Win32 operation through the single bridge serialization lock."""
-        with self._ui_lock:
+        if timeout is None:
+            with self._ui_lock:
+                return fn(*args, **kwargs)
+        if not self._ui_lock.acquire(timeout=timeout):
+            raise TimeoutError(f"WH6 UI lock busy for >{timeout:.2f}s")
+        try:
             return fn(*args, **kwargs)
+        finally:
+            self._ui_lock.release()
+
+    def _bind_process(self, proc: WH6ProcessInfo) -> None:
+        """Single source of truth for binding WH6 process PID across Bridge, Recovery, and Executor."""
+        self._process = proc
+        self.pid = proc.pid
+        self._recovery.pid = proc.pid
+        self._executor = WH6Executor(proc.pid)
+
+    def _handle_operation_timeout(self, op_name: str, elapsed: float) -> str:
+        """Isolate bridge when a UI operation hangs holding WH6_UI_LOCK so callers fail fast."""
+        reason = f"WH6 操作超时隔离 ({op_name}, {elapsed:.1f}s)，已暂停新委托等待恢复"
+        st = self._recovery.state
+        st.healthy = False
+        st.paused = True
+        st.requires_manual = True
+        st.paused_reason = reason
+        st.last_error = reason
+        st.last_action = "OPERATION_TIMEOUT_ISOLATED"
+        st.record_alert(reason)
+        return "OPERATION_TIMEOUT_ISOLATED"
 
     def to_wh6_contract(self, contract: str) -> str:
         mapped = self._contract_map.get(contract.upper())
@@ -320,10 +351,7 @@ class WH6Bridge:
                 proc = verify_simulation_process(self.pid)
             except WH6SafetyError as exc:
                 raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
-            self._process = proc
-            self.pid = proc.pid
-            self._recovery.pid = proc.pid
-            self._executor = WH6Executor(proc.pid)
+            self._bind_process(proc)
             if self._auto_start_watchdog and self._recovery_config.enabled:
                 self._watchdog.start()
             return self.get_status()
@@ -336,10 +364,7 @@ class WH6Bridge:
                 credentials_file=self.credentials_file,
                 pid=self.pid,
             )
-            self._process = proc
-            self.pid = proc.pid
-            self._recovery.pid = proc.pid
-            self._executor = WH6Executor(proc.pid)
+            self._bind_process(proc)
             if self._auto_start_watchdog and self._recovery_config.enabled:
                 self._watchdog.start()
             return self.get_status()
@@ -360,18 +385,30 @@ class WH6Bridge:
                 message="WH6Bridge not connected",
                 details={"watchdog": self.get_watchdog_status()},
             )
-        paused = self._recovery.state.paused
+        st = self._recovery.state
+        paused = st.paused
+        healthy = st.healthy
+        pid_synced = (
+            self.pid == self._process.pid
+            and self._executor is not None
+            and self._executor.pid == self._process.pid
+        )
+        ready = (not paused) and healthy and pid_synced
+        if paused:
+            msg = f"WH6 PAUSED: {st.paused_reason}"
+        elif not healthy:
+            msg = f"WH6 UNHEALTHY: {st.last_error or st.last_action}"
+        elif not pid_synced:
+            msg = f"WH6 PID DESYNC: bridge={self.pid} proc={self._process.pid}"
+        else:
+            msg = f"WH6 PID={self._process.pid} Ver={self._process.wh6_version}"
         return BridgeStatus(
             connected=True,
-            ready=not paused,
+            ready=ready,
             bridge_name="wh6",
             account_id=self._process.masked_account,
             dry_run=self.dry_run,
-            message=(
-                f"WH6 PAUSED: {self._recovery.state.paused_reason}"
-                if paused
-                else f"WH6 PID={self._process.pid} Ver={self._process.wh6_version}"
-            ),
+            message=msg,
             details={
                 "pid": self._process.pid,
                 "version": self._process.wh6_version,
@@ -499,9 +536,9 @@ class WH6Bridge:
             finally:
                 self._watchdog.mark_operation_end()
 
-            status = OrderStatus.CANCELED if res.ok else OrderStatus.UNKNOWN
+            status, cancel_state = self._map_cancel_status(res)
             return ExecutionResult(
-                ok=res.ok,
+                ok=(status == OrderStatus.CANCELED),
                 status=status,
                 reason=res.reason,
                 order_id=order_id,
@@ -509,6 +546,8 @@ class WH6Bridge:
                     "dry_run": res.dry_run,
                     "dialog_texts": res.dialog_texts,
                     "reconciled_status": res.reconciled_status,
+                    "filled_quantity": res.filled_quantity,
+                    "cancel_state": cancel_state,
                 },
             )
 
@@ -532,6 +571,31 @@ class WH6Bridge:
                 if c not in self._watchlist_cache:
                     self._watchlist_cache.append(c)
             return res
+
+    @staticmethod
+    def _map_cancel_status(res: WH6ExecutionResult) -> tuple[OrderStatus, str]:
+        """Distinguish CANCEL_REQUESTED / CANCELED / FILLED / UNKNOWN without assuming click == canceled."""
+        if res.dry_run and res.ok:
+            return OrderStatus.CANCELED, "CANCELED"
+        if res.reconciled_status:
+            mapped = map_wh6_order_status(res.reconciled_status)
+            if mapped == OrderStatus.CANCELED:
+                return OrderStatus.CANCELED, "CANCELED"
+            if mapped == OrderStatus.FILLED:
+                return OrderStatus.FILLED, "FILLED"
+            if mapped == OrderStatus.REJECTED:
+                return OrderStatus.REJECTED, "UNKNOWN"
+            if res.reason == "CANCEL_REQUESTED":
+                return mapped, "CANCEL_REQUESTED"
+            return mapped, "UNKNOWN"
+        reason_upper = (res.reason or "").upper()
+        if reason_upper.startswith("FILLED"):
+            return OrderStatus.FILLED, "FILLED"
+        if reason_upper == "CANCEL_REQUESTED":
+            return OrderStatus.SUBMITTED, "CANCEL_REQUESTED"
+        if res.ok and reason_upper in {"CANCELED", "CANCEL_CONFIRMED_NO_DIALOG"}:
+            return OrderStatus.CANCELED, "CANCELED"
+        return OrderStatus.UNKNOWN, "UNKNOWN"
 
     @staticmethod
     def _map_execution_status(res: WH6ExecutionResult) -> OrderStatus:
