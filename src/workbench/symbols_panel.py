@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from strategy_core.runtime import default_symbol_spec
+
 
 def compute_symbol_metrics(spec: dict[str, Any]) -> tuple[str, str]:
     """Return (geometry_limit_text, risk_summary_text) for display in UI."""
@@ -60,15 +62,16 @@ def open_symbol_dialog(
     wh6_edit.setPlaceholderText("留空自动提取，如 au2702")
     tick_edit = QLineEdit(str(initial.get("tick_size", "1")) if initial else "1")
     mult_edit = QLineEdit(str(initial.get("multiplier", "10")) if initial else "10")
+    defaults = default_symbol_spec()
     vol_spin = QSpinBox()
     vol_spin.setRange(0, 100)
     vol_spin.setSpecialValueText("0 (按风险比例自动算量)")
-    vol_spin.setValue(int(initial.get("order_volume", 1)) if initial else 1)
+    vol_spin.setValue(int(initial.get("order_volume", defaults["order_volume"])) if initial else int(defaults["order_volume"]))
     open_edit = QLineEdit(str(initial.get("open_offset", "20")) if initial else "20")
     stop_edit = QLineEdit(str(initial.get("stop_offset", "10")) if initial else "10")
     profit_edit = QLineEdit(str(initial.get("profit_offset", "30")) if initial else "30")
-    half_edit = QLineEdit(str(initial.get("half_close_ratio", "0.4")) if initial else "0.4")
-    hyst_edit = QLineEdit(str(initial.get("hysteresis_points", "0")) if initial else "0")
+    half_edit = QLineEdit(str(initial.get("half_close_ratio", defaults["half_close_ratio"])) if initial else str(defaults["half_close_ratio"]))
+    hyst_edit = QLineEdit(str(initial.get("hysteresis_points", defaults["hysteresis_points"])) if initial else str(defaults["hysteresis_points"]))
     enabled_chk = QCheckBox("启用开仓")
     enabled_chk.setChecked(bool(initial.get("enabled", True)) if initial else True)
 
@@ -109,7 +112,7 @@ def open_symbol_dialog(
         "open_offset": open_edit.text().strip() or "20",
         "stop_offset": stop_edit.text().strip() or "10",
         "profit_offset": profit_edit.text().strip() or "30",
-        "half_close_ratio": half_edit.text().strip() or "0.4",
-        "hysteresis_points": hyst_edit.text().strip() or "0",
+        "half_close_ratio": half_edit.text().strip() or str(defaults["half_close_ratio"]),
+        "hysteresis_points": hyst_edit.text().strip() or str(defaults["hysteresis_points"]),
         "order_volume": vol_spin.value(),
     }

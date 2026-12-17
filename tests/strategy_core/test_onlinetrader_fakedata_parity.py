@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -23,7 +25,7 @@ from strategy_core.runtime import MultiSymbolRunner, run_once
 from strategy_core.scheduling import SessionWindow, resolve_session_window
 from strategy_core.state import default_symbol_state
 
-_ONLINE_TRADER_ROOT = Path(r"E:\online-trader")
+_ONLINE_TRADER_ROOT = Path(os.environ.get("ONLINE_TRADER_ROOT", r"E:\online-trader"))
 _ONLINE_TRADER_BASELINE_COMMIT = "dde3f10148a11b7e8507a871ce0e46f686e1149d"
 _FAKE_DB_PATH = (
     _ONLINE_TRADER_ROOT
@@ -455,13 +457,31 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
         self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
+    def _verify_online_trader_baseline_sha(self) -> None:
+        proc = subprocess.run(
+            ["git", "-C", str(_ONLINE_TRADER_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            self.fail(f"Unable to verify OnlineTrader git HEAD at {_ONLINE_TRADER_ROOT}: {proc.stderr.strip()}")
+        actual_sha = proc.stdout.strip()
+        self.assertEqual(
+            actual_sha,
+            _ONLINE_TRADER_BASELINE_COMMIT,
+            f"OnlineTrader HEAD mismatch: expected {_ONLINE_TRADER_BASELINE_COMMIT}, got {actual_sha}",
+        )
+
     def _run_dsv_session_parity(
         self,
         *,
         symbol: str,
         spec: dict,
         session_window: SessionWindow | None,
+        trade_overrides: dict | None = None,
     ) -> dict[str, int]:
+        self._verify_online_trader_baseline_sha()
         load_confirmed_baseline, DsvProfile, DsvSession = _load_ot_runtime()
         ticks = _load_ticks(symbol, limit=1500, stride=15)
         self.assertGreater(len(ticks), 100)
@@ -509,6 +529,8 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "trailing_pullback_ratio": 0.1,
             }
         )
+        if trade_overrides:
+            base_settings["trade"].update(trade_overrides)
         base_settings["symbols"] = [
             {
                 "name": symbol,
@@ -697,10 +719,38 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                                     ot_long_qty = max(0, ot_long_qty - qty)
                                 else:
                                     ot_short_qty = max(0, ot_short_qty - qty)
+
+                    # Verify per-tick position parity between WH_Helper and OnlineTrader
+                    wh_acct = bridge.get_account()
+                    wh_long = sum(
+                        p.total_qty
+                        for p in (wh_acct.positions or [])
+                        if p.contract == symbol and p.direction == "LONG"
+                    )
+                    wh_short = sum(
+                        p.total_qty
+                        for p in (wh_acct.positions or [])
+                        if p.contract == symbol and p.direction == "SHORT"
+                    )
+                    self.assertEqual(
+                        (wh_long, wh_short),
+                        (ot_long_qty, ot_short_qty),
+                        f"Position mismatch at tick {seq} ({row['bj_iso']})",
+                    )
             finally:
                 session.close()
 
         self.assertEqual(wh_reasons, ot_reasons)
+        self.assertEqual(len(bridge.submitted_intents), len(port.orders))
+        # Verify per-order side, offset category, and quantity parity
+        for idx, (wh_intent, ot_order) in enumerate(zip(bridge.submitted_intents, port.orders)):
+            wh_offset_cat = "OPEN" if wh_intent.offset == "OPEN" else "CLOSE"
+            ot_offset_cat = "OPEN" if ot_order["native_offset"] == "OPEN" else "CLOSE"
+            self.assertEqual(
+                (wh_intent.side, wh_offset_cat, int(wh_intent.quantity)),
+                (ot_order["direction"], ot_offset_cat, int(ot_order["quantity"])),
+                f"Order #{idx} mismatch: wh={wh_intent} vs ot={ot_order}",
+            )
         return {
             "ticks": len(ticks),
             "wh_intents": len(bridge.submitted_intents),
@@ -755,6 +805,49 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             symbol="SHFE.bu2701",
             spec=spec,
             session_window=None,
+        )
+        self.assertEqual(stats["wh_intents"], stats["ot_orders"])
+        self.assertGreater(stats["wh_intents"], 0)
+
+    def test_fakedata_full_dsv_features_parity(self) -> None:
+        """Full-feature DSV parity with geometry, first-minute, gap, limit, cooldown, half-close & continuation enabled."""
+        session = SessionWindow(
+            trading_day="2026-11-25",
+            session_open="2026-11-25T09:30:00+08:00",
+            session_close="2026-11-25T15:00:00+08:00",
+            is_opening_session=True,
+            force_close_at_end=False,
+        )
+        spec = {
+            "contract_id": "CFFEX.IF2701",
+            "tick_size": "0.2",
+            "multiplier": "300",
+            "open_offset": "15",
+            "stop_offset": "8",
+            "profit_offset": "25",
+            "half_close_ratio": "0.5",
+            "order_volume": 2,
+        }
+        full_overrides = {
+            "geometry_filter_enabled": True,
+            "first_minute_jump_block_enabled": True,
+            "first_minute_hysteresis_enabled": True,
+            "morning_open_gap_block_enabled": True,
+            "near_limit_block_enabled": True,
+            "take_profit_limit_block_enabled": True,
+            "stop_cooldown_enabled": True,
+            "stop_cooldown_minutes": 5,
+            "no_chase_after_act": True,
+            "continuation_entry": True,
+            "half_close_enabled": True,
+            "half_stage2": True,
+            "close_before_seconds": 20,
+        }
+        stats = self._run_dsv_session_parity(
+            symbol="CFFEX.IF2701",
+            spec=spec,
+            session_window=session,
+            trade_overrides=full_overrides,
         )
         self.assertEqual(stats["wh_intents"], stats["ot_orders"])
         self.assertGreater(stats["wh_intents"], 0)

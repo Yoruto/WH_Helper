@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
@@ -44,8 +45,8 @@ from contracts import (
     WatchlistSyncResult,
     is_terminal_order_status,
 )
-from strategy_core.runtime import MultiSymbolRunner, resolve_contract_id
-from strategy_core.scheduling import resolve_session_window
+from strategy_core.runtime import MultiSymbolRunner, default_symbol_spec, resolve_contract_id
+from strategy_core.scheduling import TradingCalendar, resolve_session_window
 from strategy_core.state import StateStore
 from workbench.factory import create_bridge, extract_wh6_contract_map
 from workbench.reasons import format_reason_text, status_badge_for_decision
@@ -55,6 +56,35 @@ from workbench.symbols_panel import compute_symbol_metrics, open_symbol_dialog
 from workbench.widgets import MinuteCandles, StatusBadge, WorkspaceNavigation, make_card
 
 _BEIJING = timezone(timedelta(hours=8))
+
+
+class _AccountRefreshWorker(QThread):
+    """Fetch account snapshot off the Qt main thread so slow Win32/UIA reads never freeze UI."""
+
+    snapshot_ready = Signal(object, object)
+    refresh_failed = Signal(str)
+
+    def __init__(self, bridge: TradingBridge) -> None:
+        super().__init__()
+        self._bridge = bridge
+
+    def run(self) -> None:
+        try:
+            if not self._bridge.get_status().connected:
+                self._bridge.connect()
+            try_fn = getattr(self._bridge, "try_get_account", None)
+            if callable(try_fn):
+                snap = try_fn(timeout=0.05)
+                if snap is None:
+                    return
+            else:
+                snap = self._bridge.get_account()
+            status = self._bridge.get_status()
+            self.snapshot_ready.emit(snap, status)
+        except BridgeError as exc:
+            self.refresh_failed.emit(str(exc))
+        except Exception as exc:
+            self.refresh_failed.emit(str(exc))
 
 
 class _EngineWorker(QThread):
@@ -69,28 +99,56 @@ class _EngineWorker(QThread):
         *,
         bridge: TradingBridge,
         market_feed: MarketFeed | None = None,
+        calendar: TradingCalendar | None = None,
     ) -> None:
         super().__init__()
-        self.config = config
+        # Copy immutable snapshots so UI edits never race with the strategy thread.
+        self.config = {
+            **config,
+            "symbols": [dict(s) for s in config.get("symbols", [])],
+            "trade": dict(config.get("trade", {})),
+        }
         self.bridge = bridge
         self.market_feed = market_feed
+        self.calendar = calendar
         self._stop_flag = False
+        self._runner_lock = threading.Lock()
+        self._runner: MultiSymbolRunner | None = None
+        self._staged_trade: dict[str, Any] | None = None
 
     def request_stop(self) -> None:
         self._stop_flag = True
 
+    def update_trade_settings(self, new_trade: dict[str, Any]) -> None:
+        """Atomically deliver a fresh trade settings snapshot to the running runner."""
+        snap = dict(new_trade)
+        with self._runner_lock:
+            if self._runner is not None:
+                self._runner.update_settings(snap)
+            else:
+                self._staged_trade = snap
+
     def run(self) -> None:
         runner: MultiSymbolRunner | None = None
         try:
+            with self._runner_lock:
+                initial_trade = dict(self._staged_trade or self.config["trade"])
+                self._staged_trade = None
             runner = MultiSymbolRunner(
                 ctp_front=self.config.get("ctp_front", "tcp://182.254.243.31:30011"),
                 symbols=self.config["symbols"],
-                settings=self.config["trade"],
+                settings=initial_trade,
                 bridge=self.bridge,
                 market_feed=self.market_feed,
+                calendar=self.calendar,
                 state_path=self.config.get("state_file", ".local/wh6-bridge/state.json"),
                 broker_id=self.config.get("broker_id", "9999"),
             )
+            with self._runner_lock:
+                self._runner = runner
+                if self._staged_trade is not None:
+                    runner.update_settings(self._staged_trade)
+                    self._staged_trade = None
             status = self.bridge.get_status()
             self.log_line.emit(
                 f"启动策略引擎: bridge={status.bridge_name} | dry_run={status.dry_run} | feed={runner.ctp_front}"
@@ -118,6 +176,8 @@ class _EngineWorker(QThread):
         except Exception as exc:
             self.log_line.emit(f"[ERROR] 引擎异常退出: {exc}")
         finally:
+            with self._runner_lock:
+                self._runner = None
             if runner is not None:
                 try:
                     runner.stop()
@@ -179,6 +239,7 @@ class StrategyWorkbench(QMainWindow):
         pid: int | None = None,
         bridge: TradingBridge | None = None,
         market_feed: MarketFeed | None = None,
+        calendar: TradingCalendar | None = None,
         auto_refresh_ms: int = 3000,
     ) -> None:
         super().__init__()
@@ -188,7 +249,10 @@ class StrategyWorkbench(QMainWindow):
         self.config.setdefault("symbols", [])
         self.pid = pid
         self._market_feed = market_feed
+        self._calendar = calendar or self._load_configured_calendar()
+        self._auto_refresh_ms = auto_refresh_ms
         self._worker: _EngineWorker | None = None
+        self._account_worker: _AccountRefreshWorker | None = None
         self._latest_snapshot: AccountSnapshot | None = None
         self._custom_bridge = bridge is not None
         self._bridge: TradingBridge = bridge or create_bridge(
@@ -213,7 +277,7 @@ class StrategyWorkbench(QMainWindow):
         self.refresh_account_snapshot()
 
         self._refresh_timer = QTimer(self)
-        self._refresh_timer.timeout.connect(self.refresh_account_snapshot)
+        self._refresh_timer.timeout.connect(self._schedule_account_refresh)
         if auto_refresh_ms > 0:
             self._refresh_timer.start(auto_refresh_ms)
 
@@ -221,6 +285,21 @@ class StrategyWorkbench(QMainWindow):
         self._clock_timer.timeout.connect(self._update_clock)
         self._clock_timer.start(1000)
         self._update_clock()
+
+    def _load_configured_calendar(self) -> TradingCalendar | None:
+        cal_file = self.config.get("calendar_file")
+        if not cal_file:
+            return None
+        path = Path(str(cal_file))
+        if not path.is_absolute():
+            path = (self.config_path.parent / path).resolve()
+        if not path.exists():
+            return None
+        try:
+            record = json.loads(path.read_text(encoding="utf-8-sig"))
+            return TradingCalendar.from_record(record)
+        except Exception:
+            return None
 
     def _build_ui(self, *, default_bridge: str) -> None:
         panel = QWidget()
@@ -755,10 +834,11 @@ class StrategyWorkbench(QMainWindow):
             refresh_fn(extract_wh6_contract_map(self.config))
 
     def _on_trade_params_saved(self, new_trade: dict[str, Any]) -> None:
-        # Mutate in-place so a running MultiSymbolRunner sees updates immediately.
-        trade_dict = self.config.setdefault("trade", {})
-        trade_dict.clear()
-        trade_dict.update(new_trade)
+        # Swap a complete immutable snapshot atomically rather than clear()+update() in-place.
+        snapshot = dict(new_trade)
+        self.config["trade"] = snapshot
+        if self._worker is not None and hasattr(self._worker, "update_trade_settings"):
+            self._worker.update_trade_settings(snapshot)
         self._save_config()
         self.append_log("已保存 DSV 全局策略参数 (trade)")
         self._record_important_event("全局配置", "DSV 策略参数已保存并生效")
@@ -925,7 +1005,7 @@ class StrategyWorkbench(QMainWindow):
         for row, s in enumerate(symbols):
             cid = resolve_contract_id(s)
             try:
-                sess = resolve_session_window(cid, now_bj)
+                sess = resolve_session_window(cid, now_bj, calendar=self._calendar)
                 open_str = datetime.fromisoformat(sess.session_open).strftime("%m-%d %H:%M")
                 close_str = datetime.fromisoformat(sess.session_close).strftime("%m-%d %H:%M")
                 vals = [
@@ -1071,9 +1151,8 @@ class StrategyWorkbench(QMainWindow):
         normalized = dict(spec)
         normalized.setdefault("wh6_code", cid.split(".", 1)[-1])
         normalized.setdefault("enabled", True)
-        normalized.setdefault("half_close_ratio", "0.4")
-        normalized.setdefault("hysteresis_points", "0")
-        normalized.setdefault("order_volume", 1)
+        for k, v in default_symbol_spec().items():
+            normalized.setdefault(k, v)
         self.config.setdefault("symbols", []).append(normalized)
         self._save_config()
         self._populate_symbols_table()
@@ -1256,7 +1335,26 @@ class StrategyWorkbench(QMainWindow):
         self.refresh_account_snapshot()
         return status
 
-    def refresh_account_snapshot(self) -> None:
+    def _schedule_account_refresh(self) -> None:
+        """Non-blocking background account refresh triggered by the periodic UI timer."""
+        if self._account_worker is not None and self._account_worker.isRunning():
+            return
+        worker = _AccountRefreshWorker(self._bridge)
+        worker.snapshot_ready.connect(self._apply_account_snapshot)
+        worker.refresh_failed.connect(self._on_account_refresh_failed)
+        self._account_worker = worker
+        worker.start()
+
+    def _on_account_refresh_failed(self, message: str) -> None:
+        self.bridge_label.setText(f"Bridge: 未连接 ({message})")
+        self.bridge_dot.setProperty("state", "error")
+        self._repolish(self.bridge_dot)
+
+    def refresh_account_snapshot(self, *, blocking: bool | None = None) -> None:
+        use_blocking = (self._auto_refresh_ms <= 0) if blocking is None else blocking
+        if not use_blocking:
+            self._schedule_account_refresh()
+            return
         try:
             if not self._bridge.get_status().connected:
                 self._bridge.connect()
@@ -1268,12 +1366,11 @@ class StrategyWorkbench(QMainWindow):
             else:
                 snap = self._bridge.get_account()
         except BridgeError as exc:
-            self.bridge_label.setText(f"Bridge: 未连接 ({exc})")
-            self.bridge_dot.setProperty("state", "error")
-            self._repolish(self.bridge_dot)
+            self._on_account_refresh_failed(str(exc))
             return
+        self._apply_account_snapshot(snap, self._bridge.get_status())
 
-        status = self._bridge.get_status()
+    def _apply_account_snapshot(self, snap: AccountSnapshot, status: BridgeStatus) -> None:
         self._latest_snapshot = snap
         self.bridge_account_btn.setText(f"{status.bridge_name.upper()} · {status.account_id or '--'}")
         self.bridge_label.setText(
@@ -1364,6 +1461,7 @@ class StrategyWorkbench(QMainWindow):
             self.config,
             bridge=self._bridge,
             market_feed=self._market_feed,
+            calendar=self._calendar,
         )
         self._worker.tick_events.connect(self._on_tick_events)
         self._worker.feed_status.connect(self._on_feed_status)
@@ -1507,10 +1605,21 @@ class StrategyWorkbench(QMainWindow):
             QMessageBox.warning(self, "Bridge 拦截", str(exc))
 
     def closeEvent(self, event) -> None:
+        self._refresh_timer.stop()
+        self._clock_timer.stop()
+        if self._account_worker is not None and self._account_worker.isRunning():
+            self._account_worker.wait(2000)
+        worker_stopped = True
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
-            self._worker.wait(3000)
-        self._bridge.disconnect()
+            worker_stopped = bool(self._worker.wait(5000)) and not self._worker.isRunning()
+        if worker_stopped:
+            self._bridge.disconnect()
+        else:
+            stop_wd = getattr(self._bridge, "stop_watchdog", None)
+            if callable(stop_wd):
+                stop_wd()
+            self.append_log("[WARN] 策略线程未在超时内退出，跳过强行断开 Bridge 以避免竞态")
         super().closeEvent(event)
 
 

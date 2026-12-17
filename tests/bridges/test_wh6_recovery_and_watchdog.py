@@ -160,13 +160,19 @@ class WH6RecoveryAndWatchdogTests(unittest.TestCase):
         import time
 
         time.sleep(0.03)
-        res = wd.probe_once()
+        res_timeout = wd.probe_once()
         wd.mark_operation_end()
 
+        self.assertEqual(res_timeout, "OPERATION_TIMEOUT")
+        self.assertFalse(mgr.state.healthy)
+        self.assertTrue(any("超时" in a for a in mgr.state.alerts))
+
+        # Once the timed-out op finishes, the next probe sweeps the pending dialog serially.
+        res = wd.probe_once()
         self.assertEqual(res, "HEALTHY")
         self.assertEqual(serialized_calls, 1)
         self.assertEqual(dialogs, [])
-        self.assertTrue(any("超时" in a for a in mgr.state.alerts))
+        self.assertTrue(mgr.state.healthy)
 
     def test_executor_resolves_controls_from_ui_map_and_sweeps_popups(self) -> None:
         ui_map = load_ui_map()
