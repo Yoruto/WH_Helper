@@ -11,6 +11,7 @@ from typing import Any
 def default_symbol_state() -> dict[str, Any]:
     """Return a clean initial per-contract DSV strategy state."""
     return {
+        "trading_day": None,
         "position": None,
         "last_signal_bar": None,
         "last_order_ms": None,
@@ -18,7 +19,16 @@ def default_symbol_state() -> dict[str, Any]:
         "target_count": 0,
         "net_loss": "0",
         "day_stop": False,
+        "day_stop_reason": None,
         "last_stop": None,
+        "stop_streak": 0,
+        "month_stop": None,
+        "stop_days": [],
+        "continuation_attempted": False,
+        "continuation_stopped": False,
+        "night_reference": None,
+        "night_had_open_fill": False,
+        "expiry_days_checked": None,
         "opening_observation_start": None,
         "open_half_reached": False,
         "need_hyst": False,
@@ -41,7 +51,7 @@ class StateStore:
     def load(self) -> dict[str, dict[str, Any]]:
         if not self.path.exists():
             return {}
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             return {}
         return {

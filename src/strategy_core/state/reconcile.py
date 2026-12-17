@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from contracts import AccountSnapshot, OrderStatus, is_terminal_order_status
@@ -60,6 +61,104 @@ def record_fill_from_order(
     fills.append(row)
 
 
+def record_open_reject(
+    symbol_state: dict[str, Any],
+    *,
+    max_consecutive_rejects: int = 5,
+    base_cooldown_seconds: float = 30.0,
+    max_cooldown_seconds: float = 300.0,
+    now_ts: float | None = None,
+) -> int:
+    """Track consecutive rejected/unfilled OPEN orders with exponential backoff and day-stop circuit breaker."""
+    count = int(symbol_state.get("consecutive_rejects") or 0) + 1
+    symbol_state["consecutive_rejects"] = count
+    ts = time.time() if now_ts is None else now_ts
+    cooldown = min(max_cooldown_seconds, base_cooldown_seconds * (2 ** (count - 1)))
+    symbol_state["reject_cooldown_until"] = ts + cooldown
+    if max_consecutive_rejects > 0 and count >= max_consecutive_rejects:
+        symbol_state["day_stop"] = True
+        symbol_state["day_stop_reason"] = f"连续拒单/废单熔断({count}次)"
+    return count
+
+
+def apply_order_fill_to_state(
+    symbol_state: dict[str, Any],
+    *,
+    contract_id: str,
+    side: str,
+    offset: str,
+    filled_qty: int,
+    trading_day: str,
+    trade_key: str,
+    target_meta: dict[str, Any] | None = None,
+    entry_kind: str | None = None,
+    is_night: bool = False,
+    update_position: bool = True,
+) -> None:
+    """Apply an observed fill (OPEN or REDUCE) idempotently to fills and strategy position."""
+    if filled_qty <= 0:
+        return
+    effect = "OPEN" if offset == "OPEN" else "REDUCE"
+    pos_dir = (
+        ("LONG" if side == "BUY" else "SHORT")
+        if effect == "OPEN"
+        else ("LONG" if side == "SELL" else "SHORT")
+    )
+    offset_kind = (
+        "CLOSE_TODAY"
+        if offset == "CLOSE_TODAY"
+        else ("CLOSE_YESTERDAY" if offset == "CLOSE_YESTERDAY" else "CLOSE")
+    )
+    if effect == "OPEN":
+        symbol_state["consecutive_rejects"] = 0
+        symbol_state["reject_cooldown_until"] = 0.0
+        if not symbol_state.get("position_cycle_id"):
+            symbol_state["position_cycle_id"] = f"cyc-{trade_key}"
+    already_recorded = any(
+        f.get("trade_key") == trade_key for f in symbol_state.get("fills", [])
+    )
+    record_fill_from_order(
+        symbol_state,
+        contract_id=contract_id,
+        direction=pos_dir,
+        effect=effect,
+        offset_kind=offset_kind,
+        quantity=int(filled_qty),
+        trading_day=trading_day,
+        trade_key=trade_key,
+        position_cycle_id=symbol_state.get("position_cycle_id"),
+    )
+    if already_recorded or not update_position:
+        return
+    if effect == "OPEN" and is_night:
+        symbol_state["night_had_open_fill"] = True
+    if effect == "OPEN" and target_meta is not None:
+        pos = symbol_state.get("position")
+        if pos is None:
+            symbol_state["position"] = {
+                "direction": pos_dir,
+                "owned": int(filled_qty),
+                "theory": str(target_meta["theory"]),
+                "stop": str(target_meta["stop"]),
+                "profit": str(target_meta["profit"]),
+                "peak": "0",
+                "protected": False,
+                "half_stage": 0,
+                "exit_target": None,
+                "entry_kind": entry_kind or target_meta.get("entry_kind") or "NORMAL_ENTRY",
+            }
+        elif pos.get("direction") == pos_dir:
+            pos["owned"] = int(pos.get("owned", 0)) + int(filled_qty)
+    elif effect == "REDUCE" and symbol_state.get("position") is not None:
+        pos = symbol_state["position"]
+        remaining = int(pos.get("owned", 0)) - int(filled_qty)
+        if remaining <= 0:
+            symbol_state["position"] = None
+            symbol_state["position_cycle_id"] = None
+        else:
+            pos["owned"] = remaining
+
+
 def reconcile_symbol_state(
     symbol_state: dict[str, Any],
     contract_id: str,
@@ -78,6 +177,7 @@ def reconcile_symbol_state(
     ]
 
     pos = symbol_state.get("position")
+    prev_pos_owned = int(pos.get("owned", 0)) if pos is not None else 0
     if pos is not None:
         exp_dir = "LONG" if pos.get("direction") == "LONG" else "SHORT"
         matched = [p for p in matching_pos if p.direction == exp_dir]
@@ -150,55 +250,31 @@ def reconcile_symbol_state(
             if is_terminal_order_status(order.status):
                 pending["terminal_confirmed"] = True
                 if order.filled_quantity > 0 and trading_day:
-                    effect = "OPEN" if order.offset == "OPEN" else "REDUCE"
-                    pos_dir = (
-                        ("LONG" if order.side == "BUY" else "SHORT")
-                        if effect == "OPEN"
-                        else ("LONG" if order.side == "SELL" else "SHORT")
+                    cur_pos = symbol_state.get("position")
+                    cur_owned = int(cur_pos.get("owned", 0)) if cur_pos is not None else 0
+                    reduce_needs_sync = (
+                        order.offset != "OPEN"
+                        and cur_pos is not None
+                        and cur_owned >= int(order.filled_quantity)
+                        and cur_owned == prev_pos_owned
                     )
-                    offset_kind = (
-                        "CLOSE_TODAY"
-                        if order.offset == "CLOSE_TODAY"
-                        else ("CLOSE_YESTERDAY" if order.offset == "CLOSE_YESTERDAY" else "CLOSE")
-                    )
-                    if effect == "OPEN" and not symbol_state.get("position_cycle_id"):
-                        symbol_state["position_cycle_id"] = f"cyc-{order.order_id or cid}"
-                    record_fill_from_order(
+                    apply_order_fill_to_state(
                         symbol_state,
                         contract_id=contract_id,
-                        direction=pos_dir,
-                        effect=effect,
-                        offset_kind=offset_kind,
-                        quantity=int(order.filled_quantity),
+                        side=order.side,
+                        offset=order.offset,
+                        filled_qty=int(order.filled_quantity),
                         trading_day=trading_day,
                         trade_key=f"ord-{order.order_id or cid}",
-                        position_cycle_id=symbol_state.get("position_cycle_id"),
+                        target_meta=pending.get("target"),
+                        update_position=(order.offset == "OPEN" and not matching_pos) or reduce_needs_sync,
                     )
-                    target_meta = pending.get("target")
-                    if effect == "OPEN" and target_meta is not None:
-                        pos = symbol_state.get("position")
-                        if pos is None:
-                            symbol_state["position"] = {
-                                "direction": pos_dir,
-                                "owned": int(order.filled_quantity),
-                                "theory": str(target_meta["theory"]),
-                                "stop": str(target_meta["stop"]),
-                                "profit": str(target_meta["profit"]),
-                                "peak": "0",
-                                "protected": False,
-                                "half_stage": 0,
-                                "exit_target": None,
-                            }
-                        elif pos.get("direction") == pos_dir:
-                            pos["owned"] = int(pos.get("owned", 0)) + int(order.filled_quantity)
-                    elif effect == "REDUCE" and symbol_state.get("position") is not None:
-                        pos = symbol_state["position"]
-                        remaining = int(pos.get("owned", 0)) - int(order.filled_quantity)
-                        if remaining <= 0:
-                            symbol_state["position"] = None
-                            symbol_state["position_cycle_id"] = None
-                        else:
-                            pos["owned"] = remaining
+                elif (
+                    order.filled_quantity == 0
+                    and str(pending.get("effect") or "").upper() == "OPEN"
+                    and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
+                ):
+                    record_open_reject(symbol_state)
                 symbol_state["pending_order"] = None
                 warnings.append(f"PENDING_TERMINAL:{order.order_id}:{order.status.value}")
             elif order.status == OrderStatus.UNKNOWN:

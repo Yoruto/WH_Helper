@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from contracts import (
     AccountSnapshot,
+    BridgeError,
     ExecutionResult,
     MarketFeed,
     MarketQuote,
@@ -21,7 +22,9 @@ from contracts import (
     is_terminal_order_status,
 )
 from strategy_core.domain.values import decimal_text
-from strategy_core.dsv.transition import ordinary_entry, protect
+from strategy_core.dsv.business_statistics import reduce_stops
+from strategy_core.dsv.entry_rules import geometry_limit, trigger_prices
+from strategy_core.dsv.transition import continuation_entry, ordinary_entry, price_value, protect
 from strategy_core.errors import TraderError
 from strategy_core.execution.close_routes import close_routes
 from strategy_core.execution.order_risk import (
@@ -37,14 +40,18 @@ from strategy_core.scheduling import (
     SessionWindow,
     TradingCalendar,
     in_scheduled_close_window,
+    is_in_trading_break,
+    is_night_session,
     resolve_session_window,
 )
 from strategy_core.state import (
     StateStore,
+    apply_order_fill_to_state,
     default_symbol_state,
     reconcile_symbol_state,
     record_fill_from_order,
 )
+from strategy_core.state.reconcile import record_open_reject
 
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -131,6 +138,179 @@ def _daily_orders_exhausted(state: dict[str, Any], settings: dict[str, Any], tra
     return int(state.get("daily_orders_count", 0)) >= limit
 
 
+_DEFAULT_TRADE_SETTINGS: dict[str, Any] = {
+    "aggressive_mode": False,
+    "passive_entry_first": False,
+    "max_risk_ratio": "0.85",
+    "total_margin_cap": "0.7",
+    "risk_per_trade_ratio": "0.002",
+    "max_volume": 30,
+    "min_one_lot_fallback": True,
+    "max_daily_orders": 200,
+    "max_net_loss_stops": 0,
+    "month_stop_days": 0,
+    "max_symbols_enabled": False,
+    "max_symbols_on": 6,
+    "participate_auction": False,
+    "no_open_after_open": False,
+    "no_open_after_open_minutes": "5",
+    "no_open_before_close_minutes": "10",
+    "close_before_seconds": 20,
+    "max_quote_age_seconds": "0",
+    "min_days_to_expiry": 5,
+    "geometry_filter_enabled": True,
+    "first_minute_jump_block_enabled": True,
+    "first_minute_hysteresis_enabled": True,
+    "first_minute_observation_seconds": "60",
+    "first_minute_hysteresis_ticks": "1.5",
+    "morning_open_gap_block_enabled": True,
+    "morning_open_gap_ratio": "0.03",
+    "near_limit_block_enabled": True,
+    "near_limit_ratio": "0.01",
+    "take_profit_limit_block_enabled": True,
+    "stop_cooldown_enabled": False,
+    "stop_cooldown_minutes": 5,
+    "require_trigger_update": False,
+    "no_chase_after_act": False,
+    "chase_window_minutes": "1",
+    "chase_slip_ratio": "0.5",
+    "entry_slip_ratio": "0.5",
+    "open_jump_block_ratio": "0.8",
+    "protect_80_enabled": True,
+    "protect_80_ratio": "0.8",
+    "protect_keep_ratio": "0.5",
+    "protect_stop_day": False,
+    "stop_day_on_trailing": False,
+    "stop_day_on_profit": True,
+    "half_close_enabled": False,
+    "half_stage2": False,
+    "half_stage2_trigger_ratio": "0.6",
+    "half_pullback_close": False,
+    "trailing_activate_ratio": "0.8",
+    "trailing_pullback_ratio": "0.1",
+    "continuation_entry": False,
+    "cont_stop_day_stop": True,
+    "continuation_ignore_no_open": False,
+    "pending_cancel_seconds": 60,
+}
+
+
+def _effective_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    return _DEFAULT_TRADE_SETTINGS | settings
+
+
+def default_trade_settings() -> dict[str, Any]:
+    """Return a copy of the default DSV trade settings."""
+    return dict(_DEFAULT_TRADE_SETTINGS)
+
+
+def _effective_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    out = dict(spec)
+    out.setdefault("hysteresis_points", "0")
+    out.setdefault("half_close_ratio", "0.5")
+    out.setdefault("order_volume", 0)
+    return out
+
+
+def _roll_day_if_needed(state: dict[str, Any], trading_day: str) -> None:
+    prev_day = state.get("trading_day")
+    if prev_day is None:
+        state["trading_day"] = trading_day
+        return
+    if prev_day == trading_day:
+        return
+    state["trading_day"] = trading_day
+    state["last_signal_bar"] = None
+    state["last_order_ms"] = None
+    state["last_order_direction"] = None
+    state["target_count"] = 0
+    state["net_loss"] = "0"
+    state["day_stop"] = False
+    state["day_stop_reason"] = None
+    state["stop_streak"] = 0
+    state["continuation_attempted"] = False
+    state["continuation_stopped"] = False
+    state["night_had_open_fill"] = False
+    state["opening_observation_start"] = None
+    state["open_half_reached"] = False
+    state["need_hyst"] = False
+    state["hyst_armed"] = False
+
+
+def _update_night_reference(
+    state: dict[str, Any],
+    tick: dict[str, Any],
+    eff_open: str,
+    eff_close: str,
+) -> None:
+    open_dt = datetime.fromisoformat(eff_open)
+    if is_night_session(open_dt):
+        native_time = tick.get("native_time")
+        if not native_time:
+            return
+        nt_dt = datetime.fromisoformat(native_time)
+        close_dt = datetime.fromisoformat(eff_close)
+        if not (open_dt <= nt_dt < close_dt):
+            return
+        last, high, low = (price_value(tick.get(k)) for k in ("last", "day_high", "day_low"))
+        if None in (last, high, low) or not (low <= last <= high):
+            return
+        night = state.get("night_reference")
+        if night is None:
+            state["night_reference"] = {
+                "native_time": native_time,
+                "high": str(tick["day_high"]),
+                "low": str(tick["day_low"]),
+                "last": str(tick["last"]),
+                "complete": False,
+            }
+        elif not night.get("complete"):
+            if nt_dt >= datetime.fromisoformat(night["native_time"]):
+                night["native_time"] = native_time
+                night["last"] = str(tick["last"])
+            night["high"] = decimal_text(max(Decimal(str(tick["day_high"])), Decimal(str(night["high"]))))
+            night["low"] = decimal_text(min(Decimal(str(tick["day_low"])), Decimal(str(night["low"]))))
+    else:
+        night = state.get("night_reference")
+        if night is not None and not night.get("complete"):
+            night["complete"] = True
+
+
+def _apply_reduce_stops(
+    state: dict[str, Any],
+    contract_id: str,
+    trading_day: str,
+    spec: dict[str, Any],
+    settings: dict[str, Any],
+    calendar: TradingCalendar | None,
+) -> dict[str, Any]:
+    cal_days: list[str] = []
+    if calendar is not None:
+        cal_days = sorted({str(rec.get("trading_day")) for rec in getattr(calendar, "_records", []) if rec.get("trading_day")})
+    res = reduce_stops(
+        contract_id,
+        trading_day,
+        loss=Decimal(str(state.get("net_loss") or "0")),
+        stop_streak=int(state.get("stop_streak") or 0),
+        continuation_stopped=bool(state.get("continuation_stopped")),
+        day_stopped=bool(state.get("day_stop")),
+        day_stopped_reason=state.get("day_stop_reason"),
+        history=list(state.get("stop_days") or []),
+        month_stop=state.get("month_stop"),
+        calendar=cal_days,
+        stop_offset=spec.get("stop_offset", "1"),
+        trade=settings,
+    )
+    st = res["state"]
+    if state.get("day_stop") and st["day_stopped"]:
+        st["day_stopped_reason"] = state.get("day_stop_reason")
+    state["day_stop"] = st["day_stopped"]
+    state["day_stop_reason"] = st["day_stopped_reason"]
+    state["stop_days"] = st["stop_days"]
+    state["month_stop"] = st["month_stop"]
+    return res
+
+
 def _record_order_outcome(
     state: dict[str, Any],
     intent: OrderIntent,
@@ -138,35 +318,28 @@ def _record_order_outcome(
     *,
     trading_day: str,
     target_meta: dict[str, Any] | None = None,
+    entry_kind: str | None = None,
+    is_night: bool = False,
 ) -> None:
     _increment_daily_order_count(state, trading_day)
     if res.ok and res.status == OrderStatus.FILLED:
-        effect = "OPEN" if intent.offset == "OPEN" else "REDUCE"
-        direction = (
-            ("LONG" if intent.side == "BUY" else "SHORT")
-            if effect == "OPEN"
-            else ("LONG" if intent.side == "SELL" else "SHORT")
-        )
-        offset_kind = (
-            "CLOSE_TODAY"
-            if intent.offset == "CLOSE_TODAY"
-            else ("CLOSE_YESTERDAY" if intent.offset == "CLOSE_YESTERDAY" else "CLOSE")
-        )
-        if effect == "OPEN" and not state.get("position_cycle_id"):
-            state["position_cycle_id"] = f"cyc-{uuid4().hex[:10]}"
-        record_fill_from_order(
+        if intent.offset == "OPEN" and target_meta is not None:
+            meta = dict(target_meta)
+            if entry_kind:
+                meta["entry_kind"] = entry_kind
+            state["last_open_target"] = meta
+        apply_order_fill_to_state(
             state,
             contract_id=intent.contract,
-            direction=direction,
-            effect=effect,
-            offset_kind=offset_kind,
-            quantity=intent.quantity,
+            side=intent.side,
+            offset=intent.offset,
+            filled_qty=intent.quantity,
             trading_day=trading_day,
             trade_key=f"ord-{res.order_id or intent.client_order_id}",
-            position_cycle_id=state.get("position_cycle_id"),
+            target_meta=target_meta,
+            entry_kind=entry_kind,
+            is_night=is_night,
         )
-        if effect == "OPEN" and target_meta is not None:
-            state["last_open_target"] = dict(target_meta)
         return
 
     if res.ok and not is_terminal_order_status(res.status):
@@ -208,8 +381,15 @@ def _record_order_outcome(
             "trading_day": trading_day,
         }
         if target_meta is not None:
-            pending_payload["target"] = dict(target_meta)
+            meta = dict(target_meta)
+            if entry_kind:
+                meta["entry_kind"] = entry_kind
+            pending_payload["target"] = meta
         state["pending_order"] = pending_payload
+        return
+
+    if intent.offset == "OPEN" and (not res.ok or res.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}):
+        record_open_reject(state)
 
 
 def _plan_close_offsets(
@@ -269,6 +449,15 @@ def _plan_close_offsets(
         return [("CLOSE", close_lots)]
 
 
+_URGENT_CLOSE_REASONS = frozenset({
+    "STOP_LOSS",
+    "PROTECT_STOP",
+    "TRAILING_STOP",
+    "SCHEDULED_CLOSE",
+    "EXIT_RETRY",
+})
+
+
 def _dispatch_close(
     *,
     state: dict[str, Any],
@@ -279,6 +468,7 @@ def _dispatch_close(
     account: AccountSnapshot,
     tick: dict[str, Any],
     bridge: TradingBridge,
+    urgent: bool = False,
 ) -> tuple[list[OrderIntent], ExecutionResult | None]:
     side = "SELL" if direction == "LONG" else "BUY"
     routes = _plan_close_offsets(
@@ -289,10 +479,14 @@ def _dispatch_close(
         account=account,
         close_lots=close_lots,
     )
-    policy_market = _canonical_policy_market(tick)
-    price_prop = select_price(side, policy_market)
-    price_type: PriceType = "LIMIT" if price_prop.get("allowed") else "OPPONENT"
-    price = price_prop.get("price") if price_type == "LIMIT" else None
+    if urgent:
+        price_type: PriceType = "OPPONENT"
+        price = None
+    else:
+        policy_market = _canonical_policy_market(tick)
+        price_prop = select_price(side, policy_market)
+        price_type = "LIMIT" if price_prop.get("allowed") else "OPPONENT"
+        price = price_prop.get("price") if price_type == "LIMIT" else None
 
     intents: list[OrderIntent] = []
     last_res: ExecutionResult | None = None
@@ -309,15 +503,92 @@ def _dispatch_close(
             client_order_id=uuid4().hex[:16],
         )
         intents.append(intent)
-        last_res = bridge.submit_order(intent)
+        try:
+            last_res = bridge.submit_order(intent)
+        except BridgeError as exc:
+            last_res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.REJECTED,
+                reason=str(exc),
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={"error_code": exc.code},
+            )
         _record_order_outcome(state, intent, last_res, trading_day=trading_day)
+        if not last_res.ok or not is_terminal_order_status(last_res.status):
+            break
     return intents, last_res
+
+
+def _apply_protect_event_side_effects(
+    *,
+    state: dict[str, Any],
+    updated_pos: dict[str, Any],
+    events: list[dict[str, Any]],
+    tick: dict[str, Any],
+    wall_dt: datetime,
+    contract_id: str,
+    trading_day: str,
+    eff_spec: dict[str, Any],
+    eff_settings: dict[str, Any],
+    calendar: TradingCalendar | None,
+) -> dict[str, Any] | None:
+    """Apply OnlineTrader-aligned state updates for protect() events and return primary exit event."""
+    selected_exit: dict[str, Any] | None = None
+    for ev in events:
+        reason = ev.get("reason")
+        if reason == "PROTECTION_ACTIVATED" and eff_settings.get("protect_stop_day"):
+            state["day_stop"] = True
+        elif reason == "TRAILING_STOP" and eff_settings.get("stop_day_on_trailing"):
+            state["day_stop"] = True
+        elif reason == "STOP_LOSS":
+            state["stop_streak"] = int(state.get("stop_streak") or 0) + 1
+            cooldown_min = float(eff_settings.get("stop_cooldown_minutes", 5) or 0)
+            until = None
+            if eff_settings.get("stop_cooldown_enabled") and cooldown_min > 0:
+                until = str(wall_dt.timestamp() + cooldown_min * 60.0)
+            state["last_stop"] = {
+                "direction": updated_pos["direction"],
+                "theory": updated_pos["theory"],
+                "until": until,
+            }
+            if updated_pos.get("entry_kind") == "CONTINUATION_ENTRY" and eff_settings.get("cont_stop_day_stop"):
+                state["continuation_stopped"] = True
+                state["day_stop"] = True
+
+        if ev.get("remaining") == 0:
+            nominal_move = ev.get("move", "0")
+            if reason == "PROTECTED_FLOOR":
+                theory = float(updated_pos["theory"])
+                distance = float(updated_pos["profit"]) * (float(eff_settings.get("protect_keep_ratio") or 0.5))
+                level = theory + distance if updated_pos["direction"] == "LONG" else theory - distance
+                nominal_move = str(level - theory if updated_pos["direction"] == "LONG" else theory - level)
+            loss = (
+                Decimal(str(updated_pos["stop"]))
+                if reason == "STOP_LOSS"
+                else (-Decimal(str(updated_pos["profit"])) if reason == "TAKE_PROFIT" else -Decimal(str(nominal_move)))
+            )
+            if reason in {"TAKE_PROFIT", "TRAILING_STOP", "PROTECTED_FLOOR"}:
+                if loss > 0:
+                    state["stop_streak"] = int(state.get("stop_streak") or 0) + 1
+                else:
+                    state["stop_streak"] = 0
+            state["net_loss"] = decimal_text(Decimal(str(state.get("net_loss") or "0")) + loss)
+            if reason == "TAKE_PROFIT" and eff_settings.get("stop_day_on_profit", True) and not state.get("day_stop"):
+                state["day_stop"] = True
+                state["day_stop_reason"] = "止盈触发"
+            _apply_reduce_stops(state, contract_id, trading_day, eff_spec, eff_settings, calendar)
+
+        if ev.get("remaining") is not None:
+            if selected_exit is None or int(ev["remaining"]) <= int(selected_exit["remaining"]):
+                selected_exit = ev
+    return selected_exit
 
 
 def run_once(
     *,
     state: dict[str, Any],
-    snapshot: MarketQuote,
+    snapshot: MarketQuote | None,
     account: AccountSnapshot,
     frame: dict[str, Any],
     spec: dict[str, Any],
@@ -329,26 +600,49 @@ def run_once(
     contract_id: str | None = None,
     candle_id: str | None = None,
     session_window: SessionWindow | None = None,
+    calendar: TradingCalendar | None = None,
     active_symbols: int = 1,
     open_symbols: int | None = None,
     pending_margin: str = "0",
     symbol_margin: str = "0",
 ) -> tuple[dict[str, Any], ExecutionResult | None]:
     """Evaluate one market snapshot against Strategy Core and dispatch via TradingBridge."""
-    target_contract = contract_id or resolve_contract_id(spec)
-    eff_multiplier = multiplier or str(spec.get("multiplier", "1"))
+    eff_settings = _effective_settings(settings)
+    eff_spec = _effective_spec(spec)
+    target_contract = contract_id or resolve_contract_id(eff_spec)
+    eff_multiplier = multiplier or str(eff_spec.get("multiplier", "1"))
     wall_dt = datetime.fromisoformat(
         frame.get("wall_time") or datetime.now(_BEIJING).isoformat()
     )
-    session = session_window or resolve_session_window(target_contract, wall_dt)
+    session = session_window or resolve_session_window(target_contract, wall_dt, calendar=calendar)
     eff_open = session_open or session.session_open
     eff_close = session_close or session.session_close
+    is_night = is_night_session(datetime.fromisoformat(eff_open))
 
-    tick = snapshot_to_dsv_tick(snapshot, tick_size=spec.get("tick_size"))
+    _roll_day_if_needed(state, session.trading_day)
+
+    if snapshot is not None:
+        tick = snapshot_to_dsv_tick(snapshot, tick_size=eff_spec.get("tick_size"))
+    else:
+        tick = {
+            "instrument": target_contract,
+            "last": None,
+            "bid1": None,
+            "ask1": None,
+            "day_high": None,
+            "day_low": None,
+            "upper_limit": None,
+            "lower_limit": None,
+            "native_time": wall_dt.isoformat(),
+            "tick_size": eff_spec.get("tick_size"),
+        }
     if not tick.get("candle_id"):
         tick["candle_id"] = candle_id or wall_dt.astimezone(_BEIJING).strftime("%Y-%m-%d %H:%M")
     if not tick.get("native_time"):
         tick["native_time"] = wall_dt.isoformat()
+
+    if snapshot is not None:
+        _update_night_reference(state, tick, eff_open, eff_close)
 
     market = build_market_context(
         account,
@@ -369,6 +663,18 @@ def run_once(
         trading_day=session.trading_day,
     )
 
+    if (
+        eff_settings.get("block_trading_breaks", True)
+        and calendar is None
+        and is_in_trading_break(target_contract, wall_dt)
+    ):
+        return {
+            "decision": {
+                "reason": "TRADING_BREAK",
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
     pending = state.get("pending_order")
     if pending is not None:
         risk = order_risk(pending)
@@ -376,7 +682,7 @@ def run_once(
             state["pending_order"] = None
         else:
             age_sec = time.time() - float(pending.get("submitted_at", time.time()))
-            ttl_sec = float(settings.get("pending_cancel_seconds", 60.0))
+            ttl_sec = float(eff_settings.get("pending_cancel_seconds", 60.0))
             attempts = int(pending.get("cancel_attempts", 0))
             last_cancel = float(pending.get("last_cancel_at", 0.0))
             order_id = risk.cancel_identity or str(pending.get("order_id") or "").strip()
@@ -391,8 +697,49 @@ def run_once(
                 pending["cancel_attempts"] = int(pending.get("cancel_attempts", 0)) + 1
                 pending["cancel_attempt"] = int(pending.get("cancel_attempt", 0)) + 1
                 pending["last_cancel_at"] = time.time()
-                res = bridge.cancel_order(order_id)
+                try:
+                    res = bridge.cancel_order(order_id)
+                except BridgeError as exc:
+                    res = ExecutionResult(
+                        ok=False,
+                        status=OrderStatus.REJECTED,
+                        reason=str(exc),
+                        order_id=order_id,
+                        contract=target_contract,
+                        raw_details={"error_code": exc.code},
+                    )
                 if res.ok and res.status == OrderStatus.CANCELED:
+                    acct_order = next((o for o in (account.orders or []) if o.order_id == order_id), None)
+                    partial_qty = max(
+                        int(pending.get("filled_qty") or 0),
+                        int((res.raw_details or {}).get("filled_quantity") or 0),
+                        int(acct_order.filled_quantity) if acct_order is not None else 0,
+                    )
+                    if partial_qty > 0:
+                        p_eff = str(pending.get("effect") or "OPEN").upper()
+                        p_dir = str(pending.get("direction") or "LONG").upper()
+                        p_side = (
+                            ("BUY" if p_dir == "LONG" else "SELL")
+                            if p_eff == "OPEN"
+                            else ("SELL" if p_dir == "LONG" else "BUY")
+                        )
+                        p_offset = (
+                            "OPEN"
+                            if p_eff == "OPEN"
+                            else ("CLOSE_TODAY" if pending.get("native_offset") == "CLOSETODAY" else "CLOSE")
+                        )
+                        apply_order_fill_to_state(
+                            state,
+                            contract_id=target_contract,
+                            side=p_side,
+                            offset=p_offset,
+                            filled_qty=partial_qty,
+                            trading_day=session.trading_day,
+                            trade_key=f"ord-{order_id or pending.get('client_order_id')}",
+                            target_meta=pending.get("target"),
+                            is_night=is_night,
+                            update_position=False,
+                        )
                     state["pending_order"] = None
                 return {
                     "decision": {
@@ -411,13 +758,25 @@ def run_once(
 
     if state.get("position") is not None:
         prev_pos = state["position"]
-        close_before = int(settings.get("close_before_seconds", 20) or 0)
-        if session_window is not None and in_scheduled_close_window(
-            session_window,
+        close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
+        if in_scheduled_close_window(
+            session,
             wall_dt,
             close_before_seconds=close_before,
         ):
             close_lots = int(prev_pos["owned"])
+            if "close_started" not in prev_pos:
+                prev_pos["close_started"] = str(wall_dt.timestamp())
+                prev_pos["exit_target"] = 0
+                if is_night and state.get("night_reference"):
+                    state["night_reference"]["fallback"] = prev_pos["direction"]
+                last_val = price_value(tick.get("last"))
+                if last_val is not None:
+                    movement = Decimal(str(last_val)) - Decimal(str(prev_pos["theory"]))
+                    if prev_pos["direction"] == "SHORT":
+                        movement = -movement
+                    state["net_loss"] = decimal_text(Decimal(str(state.get("net_loss") or "0")) - movement)
+                    state["stop_streak"] = int(state.get("stop_streak") or 0) + 1 if movement < 0 else 0
             if close_lots > 0:
                 intents, res = _dispatch_close(
                     state=state,
@@ -428,6 +787,7 @@ def run_once(
                     account=account,
                     tick=tick,
                     bridge=bridge,
+                    urgent=True,
                 )
                 return {
                     "decision": {"reason": "SCHEDULED_CLOSE", "remaining": 0},
@@ -441,42 +801,95 @@ def run_once(
             if prev_pos.get("exit_target") is None
             else min(prev_pos["owned"], prev_pos["exit_target"])
         )
-        updated_pos, events = protect(prev_pos, tick, settings, spec)
+        updated_pos, events = protect(prev_pos, tick, eff_settings, eff_spec)
         state["position"] = updated_pos
-        for ev in events:
-            remaining = ev.get("remaining")
-            if remaining is not None:
-                close_lots = (
-                    int(updated_pos["owned"])
-                    if remaining == 0
-                    else max(0, int(prev_target) - int(remaining))
+        selected_exit = _apply_protect_event_side_effects(
+            state=state,
+            updated_pos=updated_pos,
+            events=events,
+            tick=tick,
+            wall_dt=wall_dt,
+            contract_id=target_contract,
+            trading_day=session.trading_day,
+            eff_spec=eff_spec,
+            eff_settings=eff_settings,
+            calendar=calendar,
+        )
+        if selected_exit is not None:
+            remaining = selected_exit["remaining"]
+            close_lots = (
+                int(updated_pos["owned"])
+                if remaining == 0
+                else max(0, int(prev_target) - int(remaining))
+            )
+            if close_lots > 0:
+                intents, res = _dispatch_close(
+                    state=state,
+                    contract_id=target_contract,
+                    direction=updated_pos["direction"],
+                    close_lots=close_lots,
+                    trading_day=session.trading_day,
+                    account=account,
+                    tick=tick,
+                    bridge=bridge,
+                    urgent=str(selected_exit.get("reason") or "") in _URGENT_CLOSE_REASONS,
                 )
-                if close_lots > 0:
-                    intents, res = _dispatch_close(
-                        state=state,
-                        contract_id=target_contract,
-                        direction=updated_pos["direction"],
-                        close_lots=close_lots,
-                        trading_day=session.trading_day,
-                        account=account,
-                        tick=tick,
-                        bridge=bridge,
-                    )
-                    return {
-                        "decision": ev,
-                        "intent": intents[-1] if intents else None,
-                        "intents": intents,
-                        "warnings": reconcile_warnings,
-                    }, res
+                return {
+                    "decision": selected_exit,
+                    "intent": intents[-1] if intents else None,
+                    "intents": intents,
+                    "warnings": reconcile_warnings,
+                }, res
+        elif updated_pos.get("exit_target") is not None and int(updated_pos["owned"]) > int(updated_pos["exit_target"]):
+            retry_cooldown = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
+            last_retry = float(state.get("last_exit_retry_at") or 0.0)
+            now_ts = time.time()
+            if retry_cooldown > 0 and (now_ts - last_retry) < retry_cooldown:
+                return {
+                    "decision": {
+                        "reason": "EXIT_RETRY_COOLDOWN",
+                        "remaining": int(updated_pos["exit_target"]),
+                    },
+                    "warnings": reconcile_warnings,
+                }, None
+            state["last_exit_retry_at"] = now_ts
+            close_lots = int(updated_pos["owned"]) - int(updated_pos["exit_target"])
+            intents, res = _dispatch_close(
+                state=state,
+                contract_id=target_contract,
+                direction=updated_pos["direction"],
+                close_lots=close_lots,
+                trading_day=session.trading_day,
+                account=account,
+                tick=tick,
+                bridge=bridge,
+                urgent=True,
+            )
+            return {
+                "decision": {"reason": "EXIT_RETRY", "remaining": int(updated_pos["exit_target"])},
+                "intent": intents[-1] if intents else None,
+                "intents": intents,
+                "warnings": reconcile_warnings,
+            }, res
         return {
             "decision": {
-                "reason": "HOLD_PROTECT",
+                "reason": events[-1]["reason"] if events else "HOLD_PROTECT",
                 "events": events,
                 "warnings": reconcile_warnings,
             }
         }, None
 
-    if _daily_orders_exhausted(state, settings, session.trading_day):
+    if not eff_spec.get("enabled", True):
+        return {
+            "decision": {
+                "reason": "SYMBOL_DISABLED",
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
+    _apply_reduce_stops(state, target_contract, session.trading_day, eff_spec, eff_settings, calendar)
+
+    if _daily_orders_exhausted(state, eff_settings, session.trading_day):
         return {
             "decision": {
                 "reason": "DAILY_ORDER_LIMIT_REACHED",
@@ -484,26 +897,74 @@ def run_once(
             }
         }, None
 
+    if time.time() < float(state.get("reject_cooldown_until") or 0.0):
+        return {
+            "decision": {
+                "reason": "REJECT_COOLDOWN",
+                "consecutive_rejects": int(state.get("consecutive_rejects") or 0),
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
     eff_open_symbols = (
         open_symbols if open_symbols is not None else len(account.positions or [])
     )
-    decision = ordinary_entry(
-        state,
-        frame,
-        market,
-        spec,
-        settings,
-        active_symbols=max(1, active_symbols),
-        open_symbols=eff_open_symbols,
-    )
-    if decision.get("reason") == "NORMAL_ENTRY" and "target" in decision:
+    if not eff_settings.get("participate_auction", False) and session.is_opening_session:
+        open_dt = datetime.fromisoformat(eff_open)
+        gap_to_open = (open_dt - wall_dt).total_seconds()
+        if 0 < gap_to_open <= 300:
+            return {
+                "decision": {
+                    "reason": "AUCTION_DISABLED",
+                    "warnings": reconcile_warnings,
+                }
+            }, None
+
+    decision: dict[str, Any] | None = None
+    if eff_settings.get("continuation_entry", False):
+        decision = continuation_entry(
+            state,
+            frame,
+            market,
+            eff_spec,
+            eff_settings,
+            active_symbols=max(1, active_symbols),
+            open_symbols=eff_open_symbols,
+        )
+    if decision is None:
+        decision = ordinary_entry(
+            state,
+            frame,
+            market,
+            eff_spec,
+            eff_settings,
+            active_symbols=max(1, active_symbols),
+            open_symbols=eff_open_symbols,
+        )
+
+    if "expiry_days_checked" in decision:
+        state["expiry_days_checked"] = decision["expiry_days_checked"]
+    if "consume" in decision:
+        state["last_signal_bar"] = decision["consume"]
+    if decision.get("day_stop"):
+        state["day_stop"] = True
+        if decision.get("day_stop_reason"):
+            state["day_stop_reason"] = decision["day_stop_reason"]
+    if decision.get("reason") == "CONTINUATION_ENTRY":
+        state["continuation_attempted"] = True
+
+    if decision.get("reason") in {"NORMAL_ENTRY", "CONTINUATION_ENTRY"} and "target" in decision:
         target = decision["target"]
+        state["last_order_ms"] = target["order_ms"]
+        state["last_order_direction"] = target["direction"]
+        state["target_count"] = int(state.get("target_count", 0)) + 1
+
         side = "BUY" if target["direction"] == "LONG" else "SELL"
         policy_market = _canonical_policy_market(tick)
         price_proposal = select_price(side, policy_market)
 
         use_limit = bool(price_proposal.get("allowed")) and (
-            settings.get("passive_entry_first") or not settings.get("aggressive_mode")
+            eff_settings.get("passive_entry_first") or not eff_settings.get("aggressive_mode")
         )
         price_type: PriceType = "LIMIT" if use_limit else "OPPONENT"
         price = price_proposal.get("price") if price_type == "LIMIT" else None
@@ -517,8 +978,26 @@ def run_once(
             price=price,
             client_order_id=uuid4().hex[:16],
         )
-        res = bridge.submit_order(intent)
-        _record_order_outcome(state, intent, res, trading_day=session.trading_day, target_meta=target)
+        try:
+            res = bridge.submit_order(intent)
+        except BridgeError as exc:
+            res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.REJECTED,
+                reason=str(exc),
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={"error_code": exc.code},
+            )
+        _record_order_outcome(
+            state,
+            intent,
+            res,
+            trading_day=session.trading_day,
+            target_meta=target,
+            entry_kind=decision["reason"],
+            is_night=is_night,
+        )
         return {
             "decision": decision,
             "price_proposal": price_proposal,
@@ -555,14 +1034,108 @@ class MultiSymbolRunner:
         self.state_by_symbol = self.store.load()
         for cid in self.symbols_by_contract:
             self.state_by_symbol.setdefault(cid, default_symbol_state())
+        self._last_snapshots: dict[str, MarketQuote] = {}
         self.client: MarketFeed = market_feed or create_ctp_market_client(
             ctp_front,
             broker_id=broker_id,
         )
 
+    def _active_contracts(self) -> list[str]:
+        return [
+            cid
+            for cid, spec in self.symbols_by_contract.items()
+            if spec.get("enabled", True)
+            or self.state_by_symbol.get(cid, {}).get("position") is not None
+            or self.state_by_symbol.get(cid, {}).get("pending_order") is not None
+        ]
+
     def start(self) -> None:
         self.bridge.connect()
-        self.client.start(list(self.symbols_by_contract.keys()))
+        self.client.start(self._active_contracts())
+
+    @staticmethod
+    def _build_event_telemetry(
+        cid: str,
+        spec: dict[str, Any],
+        snap: MarketQuote | None,
+        st: dict[str, Any],
+        agg: BarAggregator,
+        session: SessionWindow,
+    ) -> dict[str, Any]:
+        triggers: dict[str, str] = {}
+        amplitude: str | None = None
+        geom_limit_text: str | None = None
+        try:
+            open_off = Decimal(str(spec.get("open_offset", "0")))
+            stop_off = Decimal(str(spec.get("stop_offset", "0")))
+            if open_off > 0 and stop_off > 0:
+                geom_limit_text = decimal_text(geometry_limit(open_off, stop_off))
+            if snap is not None and snap.day_high is not None and snap.day_low is not None:
+                dh = Decimal(str(snap.day_high))
+                dl = Decimal(str(snap.day_low))
+                if dh > 0 and dl > 0 and dh >= dl:
+                    amplitude = decimal_text(dh - dl)
+                    if open_off > 0:
+                        lines = trigger_prices(dh, dl, open_off)
+                        triggers = {
+                            "LONG": decimal_text(lines["LONG"]),
+                            "SHORT": decimal_text(lines["SHORT"]),
+                        }
+        except Exception:
+            pass
+
+        bars_raw = list(agg.completed[-59:])
+        if agg.current is not None:
+            bars_raw.append(agg.current)
+        bars: list[tuple[int, str, str, str, str]] = []
+        for bar in bars_raw:
+            try:
+                dt = datetime.strptime(bar.minute_key, "%Y-%m-%d %H:%M").replace(tzinfo=_BEIJING)
+                minute_epoch = int(dt.timestamp()) // 60
+                bars.append(
+                    (
+                        minute_epoch,
+                        decimal_text(Decimal(str(bar.open))),
+                        decimal_text(Decimal(str(bar.high))),
+                        decimal_text(Decimal(str(bar.low))),
+                        decimal_text(Decimal(str(bar.close))),
+                    )
+                )
+            except Exception:
+                continue
+
+        pos = st.get("position")
+        return {
+            "bid1": snap.bid1 if snap is not None else None,
+            "ask1": snap.ask1 if snap is not None else None,
+            "day_high": snap.day_high if snap is not None else None,
+            "day_low": snap.day_low if snap is not None else None,
+            "upper_limit": snap.upper_limit if snap is not None else None,
+            "lower_limit": snap.lower_limit if snap is not None else None,
+            "quote_time": snap.source_time_utc if snap is not None else None,
+            "trigger_prices": triggers,
+            "geometry_limit": geom_limit_text,
+            "amplitude": amplitude,
+            "bars": bars,
+            "strategy_state": {
+                "position": dict(pos) if isinstance(pos, dict) else None,
+                "day_stop": bool(st.get("day_stop", False)),
+                "day_stop_reason": st.get("day_stop_reason"),
+                "net_loss": str(st.get("net_loss") or "0"),
+                "stop_streak": int(st.get("stop_streak") or 0),
+                "target_count": int(st.get("target_count") or 0),
+                "daily_orders_count": int(st.get("daily_orders_count") or 0),
+                "pending_order": dict(st["pending_order"]) if isinstance(st.get("pending_order"), dict) else None,
+                "need_hyst": bool(st.get("need_hyst", False)),
+                "hyst_armed": bool(st.get("hyst_armed", False)),
+                "trading_day": st.get("trading_day"),
+            },
+            "session": {
+                "trading_day": session.trading_day,
+                "open": session.session_open,
+                "close": session.session_close,
+            },
+        }
 
     def step(
         self,
@@ -573,18 +1146,94 @@ class MultiSymbolRunner:
     ) -> list[dict[str, Any]]:
         self.client.poll_supervision()
         snaps = self.client.drain_snapshots()
-        if not snaps:
-            return []
-        account = self.bridge.get_account()
-        active_count = len(self.symbols_by_contract)
-        open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+        eff_settings = _effective_settings(self.settings)
 
-        events: list[dict[str, Any]] = []
+        if not snaps:
+            close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
+            ttl_sec = float(eff_settings.get("pending_cancel_seconds", 60.0))
+            due_contracts: list[str] = []
+            for cid, st in self.state_by_symbol.items():
+                if cid not in self.symbols_by_contract:
+                    continue
+                pos = st.get("position")
+                pending = st.get("pending_order")
+                if pos is not None:
+                    sess = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+                    if in_scheduled_close_window(sess, wall_dt, close_before_seconds=close_before):
+                        due_contracts.append(cid)
+                        continue
+                    if pos.get("exit_target") is not None and int(pos["owned"]) > int(pos["exit_target"]):
+                        due_contracts.append(cid)
+                        continue
+                if pending is not None and (time.time() - float(pending.get("submitted_at", time.time()))) >= ttl_sec:
+                    due_contracts.append(cid)
+            if not due_contracts:
+                return []
+            account = self.bridge.get_account()
+            active_count = max(
+                1,
+                sum(
+                    1
+                    for cid, s in self.symbols_by_contract.items()
+                    if s.get("enabled", True) and not self.state_by_symbol[cid].get("day_stop")
+                ),
+            )
+            open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
+            events: list[dict[str, Any]] = []
+            for cid in due_contracts:
+                spec = self.symbols_by_contract[cid]
+                st = self.state_by_symbol[cid]
+                agg = self.aggregators[cid]
+                session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+                last_snap = self._last_snapshots.get(cid)
+                outcome, exec_res = run_once(
+                    state=st,
+                    snapshot=last_snap,
+                    account=account,
+                    frame={"wall_time": wall_dt.isoformat()},
+                    spec=spec,
+                    settings=self.settings,
+                    bridge=self.bridge,
+                    session_open=session_open or session.session_open,
+                    session_close=session_close or session.session_close,
+                    multiplier=str(spec["multiplier"]),
+                    contract_id=cid,
+                    candle_id=agg.current.minute_key if agg.current else None,
+                    session_window=session,
+                    calendar=self.calendar,
+                    active_symbols=active_count,
+                    open_symbols=open_count,
+                )
+                events.append(
+                    {
+                        "contract_id": cid,
+                        "last": last_snap.last if last_snap is not None else None,
+                        "outcome": outcome,
+                        "exec_result": exec_res,
+                        **self._build_event_telemetry(cid, spec, last_snap, st, agg, session),
+                    }
+                )
+            self.store.save(self.state_by_symbol)
+            return events
+
+        account = self.bridge.get_account()
+        active_count = max(
+            1,
+            sum(
+                1
+                for cid, s in self.symbols_by_contract.items()
+                if s.get("enabled", True) and not self.state_by_symbol[cid].get("day_stop")
+            ),
+        )
+        open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
+
+        events = []
         for snap in snaps:
             spec = self.symbols_by_contract.get(snap.contract_id)
             if spec is None:
                 continue
+            self._last_snapshots[snap.contract_id] = snap
             agg = self.aggregators[snap.contract_id]
             if snap.last and snap.source_time_utc:
                 dt = datetime.fromisoformat(
@@ -612,6 +1261,7 @@ class MultiSymbolRunner:
                 contract_id=snap.contract_id,
                 candle_id=agg.current.minute_key if agg.current else None,
                 session_window=session,
+                calendar=self.calendar,
                 active_symbols=active_count,
                 open_symbols=open_count,
             )
@@ -621,6 +1271,7 @@ class MultiSymbolRunner:
                     "last": snap.last,
                     "outcome": outcome,
                     "exec_result": exec_res,
+                    **self._build_event_telemetry(snap.contract_id, spec, snap, st, agg, session),
                 }
             )
         self.store.save(self.state_by_symbol)
