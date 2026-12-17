@@ -17,6 +17,12 @@ from bridges.wh6.ui_tree.schema import (
     WH6UIMap,
     load_ui_map,
 )
+from bridges.wh6.ui_tree.win32_adapter import (
+    collect_dialogs,
+    collect_visible_windows,
+    dismiss_dialog,
+    execute_ui_transition,
+)
 
 __all__ = [
     "ControlSpec",
@@ -32,5 +38,9 @@ __all__ = [
     "VisibleWindowSnapshot",
     "WH6UIMap",
     "classify_popup",
+    "collect_dialogs",
+    "collect_visible_windows",
+    "dismiss_dialog",
+    "execute_ui_transition",
     "load_ui_map",
 ]

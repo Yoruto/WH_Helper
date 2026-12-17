@@ -18,8 +18,13 @@
         "lots_edit": {"automation_id": "1976", "control_type": "Edit"},
         "lots_spin": {"automation_id": "1202", "control_type": "Spinner"},
         "price_edit": {"automation_id": "3524", "control_type": "Edit"},
+        "price_edit_alt": {"automation_id": "3431", "control_type": "Edit"},
         "price_spin": {"automation_id": "3531", "control_type": "Spinner"},
         "price_mode_btn": {"automation_id": "2721", "control_type": "Button"},
+        "buy_open_btn": {"automation_id": "2026", "control_type": "Button"},
+        "sell_open_btn": {"automation_id": "2027", "control_type": "Button"},
+        "close_btn": {"automation_id": "3520", "control_type": "Button"},
+        "cancel_btn": {"automation_id": "1994", "control_type": "Button"},
         "positions_table": {"automation_id": "2410", "control_type": "List", "columns": 18},
         "orders_table": {"automation_id": "2411", "control_type": "List", "columns": 17},
         "trades_table": {"automation_id": "2412", "control_type": "List", "columns": 14}
@@ -109,8 +114,22 @@
       "name": "critical_trading_alert",
       "category": "CRITICAL_ALERT",
       "title_keywords": ["断线", "错误", "警告", "交易回报"],
-      "body_keywords": ["资金不足", "可用资金不足", "连接断开", "已闭市", "强平", "异地登录", "失败"],
-      "dismiss_buttons": []
+      "body_keywords": [
+        "资金不足",
+        "可用资金不足",
+        "保证金不足",
+        "连接断开",
+        "网络断开",
+        "已闭市",
+        "非交易时间",
+        "不在交易时间",
+        "强平",
+        "异地登录",
+        "登录失效",
+        "会话超时",
+        "失败"
+      ],
+      "dismiss_buttons": ["确定", "关闭"]
     }
   ]
 }

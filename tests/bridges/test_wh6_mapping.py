@@ -106,6 +106,55 @@ class WH6BridgeMappingTests(unittest.TestCase):
         self.assertEqual(trades[0].contract, "CFFEX.IF2612")
         self.assertEqual(trades[0].quantity, 1)
 
+    def test_bridge_serializes_concurrent_ui_operations(self) -> None:
+        import threading
+        import time
+        from unittest.mock import patch
+
+        bridge = WH6Bridge(dry_run=True)
+        active = 0
+        max_concurrent = 0
+        guard = threading.Lock()
+
+        def _fake_read_raw():
+            nonlocal active, max_concurrent
+            with guard:
+                active += 1
+                max_concurrent = max(max_concurrent, active)
+            time.sleep(0.03)
+            with guard:
+                active -= 1
+            raise RuntimeError("stop")
+
+        with patch.object(bridge, "_read_raw_account", side_effect=_fake_read_raw):
+            def _worker():
+                try:
+                    bridge.get_account()
+                except RuntimeError:
+                    pass
+
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(max_concurrent, 1)
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _hold():
+            entered.set()
+            release.wait(timeout=1.0)
+
+        t_hold = threading.Thread(target=lambda: bridge.run_serialized(_hold))
+        t_hold.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+        self.assertIsNone(bridge.try_get_account(timeout=0.01))
+        release.set()
+        t_hold.join()
+
 
 if __name__ == "__main__":
     unittest.main()

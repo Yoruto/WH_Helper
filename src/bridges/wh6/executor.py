@@ -21,7 +21,21 @@ except (AttributeError, OSError):
 
 from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
 from bridges.wh6.reader import AccountSnapshot, read_account_snapshot
+from bridges.wh6.ui_tree import (
+    PopupCategory,
+    PopupDecision,
+    PopupGuard,
+    ScreenClassifier,
+    UIRouter,
+    WH6UIMap,
+    collect_dialogs,
+    collect_visible_windows,
+    dismiss_dialog,
+    execute_ui_transition,
+    load_ui_map,
+)
 from bridges.wh6.window import ensure_account_window, restore_and_focus
+from contracts import BridgeError
 
 _WM_INPUTLANGCHANGEREQUEST = 0x0050
 _EN_US_HKL = 0x04090409
@@ -133,13 +147,29 @@ def ensure_english_ime(hwnd: int) -> None:
     win32api.PostMessage(hwnd, _WM_INPUTLANGCHANGEREQUEST, 0, _EN_US_HKL)
 
 
+def _send_message_timeout(hwnd: int, msg: int, wparam: int = 0, lparam: Any = 0, *, timeout_ms: int = 2000) -> int:
+    """Send a Win32 message with SMTO_ABORTIFHUNG so a hung UI thread cannot deadlock the caller."""
+    try:
+        _, result = win32gui.SendMessageTimeout(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            win32con.SMTO_ABORTIFHUNG,
+            timeout_ms,
+        )
+        return int(result)
+    except Exception as exc:
+        raise WH6SafetyError(f'WH6 窗口消息超时或失败 (hwnd={hwnd}, msg={msg}): {exc}') from exc
+
+
 def _read_control_text(hwnd: int) -> str:
-    length = win32gui.SendMessage(hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
+    length = _send_message_timeout(hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
     if length <= 0:
         return ''
     import ctypes
     buf = ctypes.create_unicode_buffer(length + 2)
-    win32gui.SendMessage(hwnd, win32con.WM_GETTEXT, len(buf), buf)
+    _send_message_timeout(hwnd, win32con.WM_GETTEXT, len(buf), buf)
     return buf.value.strip()
 
 
@@ -171,8 +201,101 @@ def _send_text(hwnd: int, text: str, *, press_enter: bool = False) -> None:
         win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
 
 
+def _set_via_uia_value(hwnd: int, text: str, *, press_enter: bool = False) -> bool:
+    """Set control value via UIA ValuePattern.SetValue (verified on WH6 1001/1974/1976)."""
+    try:
+        uia, client = _get_uia()
+        el = client.ElementFromHandle(hwnd)
+        pat = el.GetCurrentPattern(uia.UIA_ValuePatternId)
+        if not pat:
+            return False
+        val_pat = pat.QueryInterface(uia.IUIAutomationValuePattern)
+        _focus_child_by_click(hwnd)
+        val_pat.SetValue(text)
+        if press_enter:
+            time.sleep(0.04)
+            win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
+            win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _set_via_clipboard(hwnd: int, text: str, *, press_enter: bool = False) -> bool:
+    """Clear via Win32 EM_SETSEL+WM_CLEAR (Ctrl+A is ignored by WH6 1001) and paste with backup."""
+    import win32clipboard
+
+    backup = None
+    try:
+        win32clipboard.OpenClipboard()
+        try:
+            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                backup = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        return False
+
+    try:
+        _focus_child_by_click(hwnd)
+        _send_message_timeout(hwnd, win32con.EM_SETSEL, 0, -1)
+        _send_message_timeout(hwnd, win32con.WM_CLEAR, 0, 0)
+        time.sleep(0.02)
+        win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
+        win32api.keybd_event(ord("V"), 0, 0, 0)
+        time.sleep(0.02)
+        win32api.keybd_event(ord("V"), 0, win32con.KEYEVENTF_KEYUP, 0)
+        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+        if press_enter:
+            time.sleep(0.04)
+            win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
+            win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                if backup is not None:
+                    win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, backup)
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+
+
+def _set_text_fast(
+    hwnd: int,
+    text: str,
+    *,
+    press_enter: bool = False,
+    case_insensitive: bool = False,
+) -> str:
+    """Set control text using live-verified priority: UIA ValuePattern -> Clipboard -> SendInput."""
+    def _matches(val: str) -> bool:
+        return val.upper() == text.upper() if case_insensitive else val == text
+
+    if _set_via_uia_value(hwnd, text, press_enter=press_enter):
+        time.sleep(0.06)
+        if _matches(_read_control_text(hwnd)):
+            return "UIA_VALUE"
+
+    if _set_via_clipboard(hwnd, text, press_enter=press_enter):
+        time.sleep(0.06)
+        if _matches(_read_control_text(hwnd)):
+            return "CLIPBOARD"
+
+    _send_text(hwnd, text, press_enter=press_enter)
+    return "SEND_TEXT"
+
+
 def _click_hwnd(hwnd: int) -> None:
-    win32gui.SendMessage(hwnd, win32con.BM_CLICK, 0, 0)
+    """Post BM_CLICK asynchronously so buttons that spawn modal dialogs cannot deadlock."""
+    win32gui.PostMessage(hwnd, win32con.BM_CLICK, 0, 0)
 
 
 def _find_modal_dialog(pid: int, exclude_hwnds: set[int], *, allow_empty_title: bool = False) -> int | None:
@@ -192,12 +315,12 @@ def _find_modal_dialog(pid: int, exclude_hwnds: set[int], *, allow_empty_title: 
     return found[0] if found else None
 
 
-def _visible_price_edit(acct_hwnd: int) -> int | None:
-    for aid in (3431, 3524):
+def _visible_price_edit(acct_hwnd: int, primary_aid: int = 3524, alt_aid: int = 3431) -> int | None:
+    for aid in (alt_aid, primary_aid):
         hwnd = _find_child_by_aid(acct_hwnd, aid)
         if hwnd is not None and win32gui.IsWindowVisible(hwnd):
             return hwnd
-    return _find_child_by_aid(acct_hwnd, 3524) or _find_child_by_aid(acct_hwnd, 3431)
+    return _find_child_by_aid(acct_hwnd, primary_aid) or _find_child_by_aid(acct_hwnd, alt_aid)
 
 
 def _read_dialog_texts(dialog_hwnd: int) -> tuple[list[str], dict[str, int]]:
@@ -260,31 +383,90 @@ def _select_list_row(pid: int, account_hwnd: int, table_aid: int, predicate) -> 
     return False
 
 
+WH6_UI_LOCK = threading.RLock()
+
+
 class WH6Executor:
     """Guarded WH6 desktop executor. Always validates simulation lock & confirmation dialogs."""
 
-    _lock = threading.Lock()
+    _lock = WH6_UI_LOCK
 
-    def __init__(self, pid: int | None = None) -> None:
+    def __init__(
+        self,
+        pid: int | None = None,
+        *,
+        ui_map: WH6UIMap | None = None,
+        popup_guard: PopupGuard | None = None,
+        ui_router: UIRouter | None = None,
+    ) -> None:
         self.pid = pid
+        self.ui_map = ui_map or load_ui_map()
+        self.popup_guard = popup_guard or PopupGuard(self.ui_map, dismiss_fn=dismiss_dialog)
+        self.classifier = ScreenClassifier(self.ui_map)
+        self.ui_router = ui_router or UIRouter(
+            self.ui_map,
+            classifier=self.classifier,
+            popup_guard=self.popup_guard,
+        )
+
+    def _aid(self, control_name: str, default: int, *, use_fallback: bool = False) -> int:
+        spec = self.ui_map.get_control("ACCOUNT_WINDOW", control_name)
+        if spec is None:
+            return default
+        raw = (spec.fallback_id if use_fallback and spec.fallback_id else spec.automation_id)
+        try:
+            return int(raw) if raw else default
+        except ValueError:
+            return default
+
+    def _sweep_popups(
+        self,
+        pid: int,
+        *,
+        allow_expected_confirm: bool = False,
+        exclude_hwnds: set[int] | None = None,
+    ) -> list[PopupDecision]:
+        dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds=exclude_hwnds)
+        if not dialogs:
+            return []
+        return self.popup_guard.sweep(dialogs, allow_expected_confirm=allow_expected_confirm)
 
     def _prepare(self) -> tuple[int, int, AccountSnapshot]:
         info = verify_simulation_process(self.pid)
+        decisions = self._sweep_popups(info.pid, allow_expected_confirm=False)
+        blocking = self.popup_guard.has_blocking_alert(decisions)
+        if blocking is not None:
+            raise WH6SafetyError(blocking.reason)
+
         acct_hwnd = ensure_account_window(info.pid, open_if_missing=True)
         restore_and_focus(acct_hwnd)
         ensure_english_ime(acct_hwnd)
         snap = read_account_snapshot(info.pid, account_hwnd=acct_hwnd)
+        if snap.positions is None:
+            try:
+                self.ui_router.navigate_to(
+                    "ACCOUNT_WINDOW:TAB_POSITIONS",
+                    observe_windows=lambda: collect_visible_windows(info.pid),
+                    observe_dialogs=lambda: collect_dialogs(info.pid, self.ui_map),
+                    execute_transition=lambda tr: execute_ui_transition(
+                        info.pid, self.ui_map, tr, main_hwnd=info.main_hwnd
+                    ),
+                )
+            except BridgeError as exc:
+                raise WH6SafetyError(str(exc)) from exc
+            snap = read_account_snapshot(info.pid, account_hwnd=acct_hwnd)
         return info.pid, acct_hwnd, snap
 
     def set_contract(self, pid: int, acct_hwnd: int, contract: str) -> str:
         pre = read_account_snapshot(pid, account_hwnd=acct_hwnd)
         if (pre.current_contract or '').upper() == contract.upper():
             return pre.current_contract or contract
-        edit_hwnd = _find_child_by_aid(acct_hwnd, 1001)
+        edit_aid = self._aid("contract_edit", 1001, use_fallback=True)
+        edit_hwnd = _find_child_by_aid(acct_hwnd, edit_aid)
         if edit_hwnd is None:
-            raise WH6SafetyError('未找到合约输入框 (1001)')
+            raise WH6SafetyError(f'未找到合约输入框 ({edit_aid})')
         ensure_english_ime(edit_hwnd)
-        _send_text(edit_hwnd, contract, press_enter=True)
+        _set_text_fast(edit_hwnd, contract, press_enter=True, case_insensitive=True)
         deadline = time.monotonic() + 2.5
         readback = None
         while time.monotonic() < deadline:
@@ -302,12 +484,13 @@ class WH6Executor:
     def set_lots(self, acct_hwnd: int, lots: int) -> None:
         if lots <= 0:
             raise WH6SafetyError(f'手数必须为正整数: {lots}')
-        edit_hwnd = _find_child_by_aid(acct_hwnd, 1976)
+        lots_aid = self._aid("lots_edit", 1976)
+        edit_hwnd = _find_child_by_aid(acct_hwnd, lots_aid)
         if edit_hwnd is None:
-            raise WH6SafetyError('未找到手数输入框 (1976)')
+            raise WH6SafetyError(f'未找到手数输入框 ({lots_aid})')
         if _read_control_text(edit_hwnd) == str(lots):
             return
-        _send_text(edit_hwnd, str(lots), press_enter=False)
+        _set_text_fast(edit_hwnd, str(lots), press_enter=False)
         time.sleep(0.08)
         readback = _read_control_text(edit_hwnd)
         if readback != str(lots):
@@ -317,12 +500,14 @@ class WH6Executor:
         label = _PRICE_MODE_LABELS.get(price_mode)
         if label is None:
             raise WH6SafetyError(f'不支持的出价模式: {price_mode}')
-        mode_edit = _find_child_by_aid(acct_hwnd, 3524)
+        price_aid = self._aid("price_edit", 3524)
+        mode_edit = _find_child_by_aid(acct_hwnd, price_aid)
         if mode_edit is not None and win32gui.IsWindowVisible(mode_edit) and _read_control_text(mode_edit) == label:
             return
-        btn = _find_child_by_aid(acct_hwnd, 2721)
+        btn_aid = self._aid("price_mode_btn", 2721)
+        btn = _find_child_by_aid(acct_hwnd, btn_aid)
         if btn is None:
-            raise WH6SafetyError('未找到出价方式按钮 (2721)')
+            raise WH6SafetyError(f'未找到出价方式按钮 ({btn_aid})')
         _focus_child_by_click(btn)
         deadline = time.monotonic() + 1.5
         panel_hwnd = None
@@ -343,9 +528,11 @@ class WH6Executor:
         time.sleep(0.1)
 
     def set_limit_price(self, acct_hwnd: int, price: str) -> None:
-        edit_hwnd = _visible_price_edit(acct_hwnd)
+        primary_aid = self._aid("price_edit", 3524)
+        alt_aid = self._aid("price_edit_alt", 3431)
+        edit_hwnd = _visible_price_edit(acct_hwnd, primary_aid, alt_aid)
         if edit_hwnd is None:
-            raise WH6SafetyError('未找到出价输入框 (3431/3524)')
+            raise WH6SafetyError(f'未找到出价输入框 ({alt_aid}/{primary_aid})')
         current = _read_control_text(edit_hwnd)
         if current in _PRICE_MODE_LABELS.values():
             left, top, right, _ = win32gui.GetWindowRect(edit_hwnd)
@@ -354,10 +541,12 @@ class WH6Executor:
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, sx, sy, 0, 0)
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, sx, sy, 0, 0)
             time.sleep(0.12)
-            edit_hwnd = _visible_price_edit(acct_hwnd) or edit_hwnd
+            edit_hwnd = _visible_price_edit(acct_hwnd, primary_aid, alt_aid) or edit_hwnd
+        if _read_control_text(edit_hwnd) == price:
+            return
         readback = ''
-        for attempt in range(2):
-            _send_text(edit_hwnd, price, press_enter=False)
+        for _ in range(2):
+            _set_text_fast(edit_hwnd, price, press_enter=False)
             time.sleep(0.15)
             readback = _read_control_text(edit_hwnd)
             if readback == price:
@@ -380,12 +569,16 @@ class WH6Executor:
         before_ids = {(r.get('合同号') or '').strip() for r in before_orders}
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            dlg = _find_modal_dialog(pid, {acct_hwnd})
-            if dlg is not None:
-                texts, _ = _read_dialog_texts(dlg)
-                joined = ' '.join(texts)
-                if '闭市' in joined or '失败' in joined or '拒绝' in joined or '不足' in joined:
-                    return f'REJECTED:{joined}'
+            dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds={acct_hwnd})
+            for dlg in dialogs:
+                decs = self.popup_guard.sweep([dlg], allow_expected_confirm=False)
+                dec = decs[0]
+                if dec.category == PopupCategory.CRITICAL_ALERT:
+                    # Dismiss alert box safely if possible so it does not block subsequent trades
+                    btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
+                    if btn:
+                        dismiss_dialog(dlg, btn)
+                    return f'REJECTED:{dec.reason}'
             snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
             if snap.orders:
                 new_rows = [
@@ -426,16 +619,17 @@ class WH6Executor:
             )
             if not has_pos:
                 raise WH6SafetyError(f'未找到 {intent.contract} {target_dir} 仓，拒绝平仓')
+            pos_table_aid = self._aid("positions_table", 2410)
             if not _select_list_row(
-                pid, acct_hwnd, 2410,
+                pid, acct_hwnd, pos_table_aid,
                 lambda r: (r.get('合约') or '').upper() == intent.contract.upper() and r.get('方向') == target_dir,
             ):
                 raise WH6SafetyError(f'无法在持仓表中选中 {intent.contract} {target_dir} 行')
-            button_aid = 3520
+            button_aid = self._aid("close_btn", 3520)
         elif intent.action == 'BUY_OPEN':
-            button_aid = 2026
+            button_aid = self._aid("buy_open_btn", 2026)
         else:
-            button_aid = 2027
+            button_aid = self._aid("sell_open_btn", 2027)
 
         btn_hwnd = _find_child_by_aid(acct_hwnd, button_aid)
         if btn_hwnd is None:
@@ -445,9 +639,21 @@ class WH6Executor:
         deadline = time.monotonic() + 2.0
         dialog_hwnd = None
         while time.monotonic() < deadline:
-            dialog_hwnd = _find_modal_dialog(pid, {acct_hwnd})
-            if dialog_hwnd is not None:
-                break
+            # Sweep safe popups while looking for expected confirm or critical rejection
+            dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds={acct_hwnd})
+            if dialogs:
+                decs = self.popup_guard.sweep(dialogs, allow_expected_confirm=True)
+                for dlg, dec in zip(dialogs, decs):
+                    if dec.category == PopupCategory.EXPECTED_CONFIRM:
+                        dialog_hwnd = dlg.hwnd
+                        break
+                    if dec.category == PopupCategory.CRITICAL_ALERT:
+                        btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
+                        if btn:
+                            dismiss_dialog(dlg, btn)
+                        return ExecutionResult(False, intent.dry_run, dec.reason, list(dlg.body_texts), contract_rb)
+                if dialog_hwnd is not None:
+                    break
             time.sleep(0.05)
         if dialog_hwnd is None:
             return ExecutionResult(False, intent.dry_run, '未弹出操作确认框，已中止', [], contract_rb)
@@ -476,6 +682,8 @@ class WH6Executor:
 
         _click_hwnd(confirm_hwnd)
         reconciled = self.reconcile_after_submit(pid, acct_hwnd, intent.contract, snap.orders or [])
+        if reconciled.startswith('REJECTED:'):
+            return ExecutionResult(False, False, reconciled, texts, contract_rb, reconciled)
         return ExecutionResult(True, False, 'CONFIRMED', texts, contract_rb, reconciled)
 
     def cancel_order(self, contract_no: str, *, dry_run: bool = True) -> ExecutionResult:
@@ -484,23 +692,47 @@ class WH6Executor:
 
     def _cancel_order_locked(self, contract_no: str, *, dry_run: bool = True) -> ExecutionResult:
         pid, acct_hwnd, _ = self._prepare()
-        if not _select_list_row(pid, acct_hwnd, 2411, lambda r: (r.get('合同号') or '').strip() == contract_no.strip()):
+        ord_table_aid = self._aid("orders_table", 2411)
+        if not _select_list_row(pid, acct_hwnd, ord_table_aid, lambda r: (r.get('合同号') or '').strip() == contract_no.strip()):
             return ExecutionResult(False, dry_run, f'未在委托表中找到合同号 {contract_no}', [])
 
-        btn_hwnd = _find_child_by_aid(acct_hwnd, 1994)
+        cancel_aid = self._aid("cancel_btn", 1994)
+        btn_hwnd = _find_child_by_aid(acct_hwnd, cancel_aid)
         if btn_hwnd is None:
-            raise WH6SafetyError('未找到撤单按钮 (1994)')
+            raise WH6SafetyError(f'未找到撤单按钮 ({cancel_aid})')
         _click_hwnd(btn_hwnd)
 
         deadline = time.monotonic() + 2.0
         dialog_hwnd = None
         while time.monotonic() < deadline:
-            dialog_hwnd = _find_modal_dialog(pid, {acct_hwnd})
-            if dialog_hwnd is not None:
-                break
+            dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds={acct_hwnd})
+            if dialogs:
+                decs = self.popup_guard.sweep(dialogs, allow_expected_confirm=True)
+                for dlg, dec in zip(dialogs, decs):
+                    if dec.category == PopupCategory.EXPECTED_CONFIRM:
+                        dialog_hwnd = dlg.hwnd
+                        break
+                    if dec.category == PopupCategory.CRITICAL_ALERT:
+                        btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
+                        if btn:
+                            dismiss_dialog(dlg, btn)
+                        return ExecutionResult(False, dry_run, dec.reason, list(dlg.body_texts))
+                if dialog_hwnd is not None:
+                    break
             time.sleep(0.05)
         if dialog_hwnd is None:
-            return ExecutionResult(False, dry_run, '未弹出撤单确认框', [])
+            # Check whether WH6 canceled/filled without popping a confirmation dialog
+            snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
+            row_after = next(
+                (r for r in (snap_after.orders or []) if (r.get('合同号') or '').strip() == contract_no.strip()),
+                None,
+            )
+            status_after = str((row_after or {}).get('状态') or '').strip()
+            if '撤' in status_after:
+                return ExecutionResult(True, dry_run, 'CANCEL_CONFIRMED_NO_DIALOG', [], reconciled_status=status_after)
+            if '成交' in status_after:
+                return ExecutionResult(False, dry_run, f'ORDER_ALREADY_FILLED:{status_after}', [], reconciled_status=status_after)
+            return ExecutionResult(False, dry_run, '未弹出撤单确认框', [], reconciled_status=status_after or None)
 
         time.sleep(0.15)
         texts, buttons = _read_dialog_texts(dialog_hwnd)

@@ -58,7 +58,7 @@ def restore_and_focus(hwnd: int) -> None:
                 pass
 
 
-def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = False, timeout: float = 2.0) -> int:
+def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = False, timeout: float = 3.0) -> int:
     """Return the account window HWND, optionally opening it via Ctrl+~ on the verified sim main window."""
     info = verify_simulation_process(pid)
     hwnd = find_account_window(info.pid)
@@ -69,6 +69,12 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
 
     restore_and_focus(info.main_hwnd)
     time.sleep(0.25)
+    # Re-check after restoring main window: un-minimizing WH6 often restores its owned account dialog,
+    # so sending Ctrl+~ blindly would toggle it closed.
+    hwnd = find_account_window(info.pid)
+    if hwnd is not None:
+        return hwnd
+
     scan_ctrl = win32api.MapVirtualKey(win32con.VK_CONTROL, 0)
     scan_tilde = win32api.MapVirtualKey(0xC0, 0)
     win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, 0, 0)

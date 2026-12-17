@@ -200,7 +200,7 @@ def launch_and_login_wh6(
                 _fill_win32_edit(ctrls[("Edit", _PWD_EDIT_ID)], creds.wh6_password)
                 restore_and_focus(dlg_hwnd)
                 time.sleep(0.1)
-                win32gui.SendMessage(ctrls[("Button", _LOGIN_BTN_ID)], win32con.BM_CLICK, 0, 0)
+                win32gui.PostMessage(ctrls[("Button", _LOGIN_BTN_ID)], win32con.BM_CLICK, 0, 0)
                 login_submitted = True
             else:
                 status_hwnd = ctrls.get(("Static", _STATUS_LABEL_ID))

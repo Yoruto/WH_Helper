@@ -10,12 +10,26 @@ import comtypes.client
 import win32gui
 
 from bridges.wh6.guard import WH6ProcessInfo, parse_main_caption_funds, read_window_text, verify_simulation_process
+from bridges.wh6.ui_tree.schema import WH6UIMap, load_ui_map
 from bridges.wh6.window import find_account_window
 
 _BEIJING = timezone(timedelta(hours=8))
 
 _UIA = None
 _UIA_CLIENT = None
+_UI_MAP: WH6UIMap | None = None
+
+
+def _get_ui_map() -> WH6UIMap:
+    global _UI_MAP
+    if _UI_MAP is None:
+        _UI_MAP = load_ui_map()
+    return _UI_MAP
+
+
+def _ctrl_id(ui_map: WH6UIMap, name: str, default: str) -> str:
+    spec = ui_map.get_control("ACCOUNT_WINDOW", name)
+    return spec.automation_id if spec and spec.automation_id else default
 
 
 def _get_uia():
@@ -98,7 +112,12 @@ def _extract_table(uia, table_el) -> list[dict[str, str]]:
     return rows
 
 
-def _walk_account_tree(uia, root_el, target_pid: int) -> dict[str, Any]:
+def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = None) -> dict[str, Any]:
+    umap = ui_map or _get_ui_map()
+    contract_id = _ctrl_id(umap, "contract_edit", "1974")
+    pos_id = _ctrl_id(umap, "positions_table", "2410")
+    ord_id = _ctrl_id(umap, "orders_table", "2411")
+    trd_id = _ctrl_id(umap, "trades_table", "2412")
     result: dict[str, Any] = {
         'current_contract': None,
         'positions': None,
@@ -114,18 +133,18 @@ def _walk_account_tree(uia, root_el, target_pid: int) -> dict[str, Any]:
         ctype = el.CachedControlType
         offscreen = bool(el.CachedIsOffscreen)
 
-        if aid == '1974' and ctype == uia.UIA_ComboBoxControlTypeId and not offscreen:
+        if aid == contract_id and ctype == uia.UIA_ComboBoxControlTypeId and not offscreen:
             try:
                 val = el.GetCachedPropertyValue(uia.UIA_ValueValuePropertyId)
                 if isinstance(val, str):
                     result['current_contract'] = val.strip() or None
             except comtypes.COMError:
                 pass
-        elif aid == '2410' and ctype == uia.UIA_ListControlTypeId and not offscreen:
+        elif aid == pos_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             result['positions'] = _extract_table(uia, el)
-        elif aid == '2411' and ctype == uia.UIA_ListControlTypeId and not offscreen:
+        elif aid == ord_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             result['orders'] = _extract_table(uia, el)
-        elif aid == '2412' and ctype == uia.UIA_ListControlTypeId and not offscreen:
+        elif aid == trd_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             result['trades'] = _extract_table(uia, el)
 
         children = el.GetCachedChildren()

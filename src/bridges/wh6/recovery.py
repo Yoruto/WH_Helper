@@ -1,0 +1,298 @@
+"""Deterministic L1/L2 recovery manager for WH6 simulation terminals."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import time
+from typing import Any, Callable
+
+from bridges.wh6.guard import WH6SafetyError, verify_simulation_process
+from bridges.wh6.launcher import launch_and_login_wh6
+from bridges.wh6.ui_tree import (
+    DialogObservation,
+    PopupCategory,
+    PopupGuard,
+    ScreenClassifier,
+    UIRouter,
+    WH6UIMap,
+    collect_dialogs,
+    collect_visible_windows,
+    dismiss_dialog,
+    execute_ui_transition,
+    load_ui_map,
+)
+from bridges.wh6.window import ensure_account_window, find_account_window
+from contracts import BridgeError
+
+_BEIJING = timezone(timedelta(hours=8))
+_RECONNECT_KEYWORDS = ("断线", "连接断开", "网络断开", "登录失效", "异地登录", "会话超时")
+
+
+def is_china_futures_trading_time(now: datetime | None = None) -> bool:
+    """Return True during China futures day/night active windows (including 5-10 min buffers)."""
+    bj = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+    wd = bj.weekday()  # Mon=0 .. Sun=6
+    hhmm = bj.hour * 100 + bj.minute
+
+    # Saturday early morning night-session tail (00:00 - 02:35)
+    if wd == 5:
+        return hhmm <= 235
+    if wd == 6:
+        return False
+
+    # Mon-Fri day sessions: 08:50-11:35, 13:25-15:05
+    if 850 <= hhmm <= 1135 or 1325 <= hhmm <= 1505:
+        return True
+    # Mon-Fri night sessions: 20:50-23:59, Tue-Fri early morning 00:00-02:35
+    if hhmm >= 2050:
+        return True
+    if wd in {1, 2, 3, 4} and hhmm <= 235:
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class RecoveryConfig:
+    """Configuration for WH6 deterministic watchdog & recovery."""
+
+    enabled: bool = True
+    check_interval_seconds: float = 2.0
+    max_retries: int = 3
+    retry_cooldown_seconds: float = 5.0
+    operation_timeout_seconds: float = 15.0
+    non_trading_silent: bool = True
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "RecoveryConfig":
+        data = raw or {}
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            check_interval_seconds=max(0.2, float(data.get("check_interval_seconds", 2.0))),
+            max_retries=max(1, int(data.get("max_retries", 3))),
+            retry_cooldown_seconds=max(0.0, float(data.get("retry_cooldown_seconds", 5.0))),
+            operation_timeout_seconds=max(1.0, float(data.get("operation_timeout_seconds", 15.0))),
+            non_trading_silent=bool(data.get("non_trading_silent", True)),
+        )
+
+
+@dataclass
+class RecoveryState:
+    """Mutable health & recovery state exposed by WH6Bridge."""
+
+    healthy: bool = True
+    paused: bool = False
+    requires_manual: bool = False
+    paused_reason: str | None = None
+    last_action: str = "NONE"
+    last_error: str | None = None
+    retry_count: int = 0
+    last_retry_at: float = 0.0
+    alerts: list[str] = field(default_factory=list)
+
+    def record_alert(self, msg: str) -> None:
+        stamp = datetime.now(_BEIJING).strftime("%H:%M:%S")
+        entry = f"[{stamp}] {msg}"
+        if not self.alerts or self.alerts[-1] != entry:
+            self.alerts.append(entry)
+            if len(self.alerts) > 50:
+                self.alerts = self.alerts[-50:]
+
+
+def redact_dialog_summary(dlg: DialogObservation) -> dict[str, Any]:
+    """Build a non-sensitive diagnostic summary for unknown/blocking popups."""
+    return {
+        "hwnd": dlg.hwnd,
+        "class_name": dlg.class_name,
+        "title": dlg.title[:64],
+        "button_labels": list(dlg.buttons.keys()),
+        "body_count": len(dlg.body_texts),
+    }
+
+
+class WH6RecoveryManager:
+    """Deterministic L1/L2 recovery controller inside WH6Bridge."""
+
+    def __init__(
+        self,
+        *,
+        config: RecoveryConfig | None = None,
+        exe_path: str = r"D:\wh6模拟版\mytrader_wh.exe",
+        credentials_file: str = ".local/wh6_credentials.json",
+        pid: int | None = None,
+        ui_map: WH6UIMap | None = None,
+        verify_fn: Callable[[int | None], Any] = verify_simulation_process,
+        launch_fn: Callable[..., Any] = launch_and_login_wh6,
+        collect_dialogs_fn: Callable[..., list[DialogObservation]] | None = None,
+        collect_windows_fn: Callable[..., list[Any]] = collect_visible_windows,
+        dismiss_fn: Callable[[DialogObservation, str | None], bool] = dismiss_dialog,
+        ensure_account_fn: Callable[..., int] = ensure_account_window,
+        find_account_fn: Callable[[int], int | None] = find_account_window,
+        transition_fn: Callable[..., None] = execute_ui_transition,
+        now_fn: Callable[[], datetime] = lambda: datetime.now(_BEIJING),
+    ) -> None:
+        self.config = config or RecoveryConfig()
+        self.exe_path = exe_path
+        self.credentials_file = credentials_file
+        self.pid = pid
+        self.ui_map = ui_map or load_ui_map()
+        self._verify = verify_fn
+        self._launch = launch_fn
+        self._dismiss = dismiss_fn
+        self._collect_dialogs = collect_dialogs_fn or (
+            lambda target_pid: collect_dialogs(target_pid, self.ui_map)
+        )
+        self._collect_windows = collect_windows_fn
+        self._ensure_account = ensure_account_fn
+        self._find_account = find_account_fn
+        self._transition = transition_fn
+        self._now = now_fn
+
+        self.popup_guard = PopupGuard(self.ui_map, dismiss_fn=self._dismiss)
+        self.classifier = ScreenClassifier(self.ui_map)
+        self.ui_router = UIRouter(
+            self.ui_map,
+            classifier=self.classifier,
+            popup_guard=self.popup_guard,
+        )
+        self.state = RecoveryState()
+
+    def reset_pause(self) -> None:
+        """Clear manual pause latch after operator resolves captcha/unknown blocker."""
+        self.state.paused = False
+        self.state.requires_manual = False
+        self.state.paused_reason = None
+        self.state.retry_count = 0
+        self.state.last_error = None
+
+    def _pause(self, reason: str, *, manual: bool = True) -> str:
+        self.state.healthy = False
+        self.state.paused = True
+        self.state.requires_manual = manual
+        self.state.paused_reason = reason
+        self.state.last_error = reason
+        self.state.last_action = "PAUSED"
+        self.state.record_alert(reason)
+        return "PAUSED"
+
+    def recover_step(self, *, force_account_tab: bool = False) -> str:
+        """Run one deterministic L1/L2 inspection and recovery cycle."""
+        if not self.config.enabled:
+            return "DISABLED"
+        if self.state.paused:
+            return "PAUSED"
+
+        now_mono = time.monotonic()
+        trading_active = is_china_futures_trading_time(self._now())
+
+        proc = None
+        try:
+            proc = self._verify(self.pid)
+            self.pid = proc.pid
+        except WH6SafetyError as exc:
+            if self.config.non_trading_silent and not trading_active:
+                self.state.healthy = True
+                self.state.last_action = "IDLE_NON_TRADING"
+                return "IDLE_NON_TRADING"
+            if self.state.retry_count >= self.config.max_retries:
+                return self._pause(f"WH6 进程不可用且重连达上限: {exc}")
+            if (now_mono - self.state.last_retry_at) < self.config.retry_cooldown_seconds:
+                return "COOLDOWN"
+            self.state.retry_count += 1
+            self.state.last_retry_at = now_mono
+            try:
+                proc = self._launch(
+                    exe_path=self.exe_path,
+                    credentials_file=self.credentials_file,
+                    pid=self.pid,
+                )
+                self.pid = proc.pid
+                self.state.healthy = True
+                self.state.retry_count = 0
+                self.state.last_error = None
+                self.state.last_action = "RELAUNCHED_AND_LOGGED_IN"
+                self.state.record_alert("WH6 已自动重启并登录成功")
+                return "RECOVERED"
+            except BridgeError as launch_exc:
+                if launch_exc.code == "E_CAPTCHA_REQUIRED":
+                    return self._pause(f"WH6 登录需要图形验证码，等待人工介入: {launch_exc}")
+                self.state.healthy = False
+                self.state.last_error = str(launch_exc)
+                self.state.last_action = "RELAUNCH_FAILED"
+                if self.state.retry_count >= self.config.max_retries:
+                    return self._pause(f"WH6 自动登录失败达上限: {launch_exc}")
+                return "RETRY_SCHEDULED"
+
+        # Process verified: sweep popups via L1 PopupGuard
+        dialogs = self._collect_dialogs(proc.pid)
+        if dialogs:
+            decisions = self.popup_guard.sweep(dialogs, allow_expected_confirm=False)
+            for dlg, dec in zip(dialogs, decisions):
+                if dec.category == PopupCategory.SAFE_DISMISS:
+                    self.state.last_action = f"DISMISSED:{dec.rule_name}"
+                    continue
+                if dec.category == PopupCategory.CRITICAL_ALERT:
+                    joined = f"{dlg.title} {' '.join(dlg.body_texts)}"
+                    is_disconnect = any(tok in joined for tok in _RECONNECT_KEYWORDS)
+                    if is_disconnect and (not self.config.non_trading_silent or trading_active):
+                        btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
+                        if btn:
+                            self._dismiss(dlg, btn)
+                        if self.state.retry_count < self.config.max_retries:
+                            self.state.retry_count += 1
+                            self.state.last_retry_at = now_mono
+                            self.state.last_action = "DISCONNECT_RECOVERING"
+                            self.state.record_alert(f"检测到断线/会话异常，尝试恢复: {dec.reason}")
+                            try:
+                                self._launch(
+                                    exe_path=self.exe_path,
+                                    credentials_file=self.credentials_file,
+                                    pid=self.pid,
+                                )
+                                self.state.retry_count = 0
+                                self.state.healthy = True
+                                self.state.last_action = "RECONNECTED"
+                                return "RECOVERED"
+                            except BridgeError as rec_exc:
+                                if rec_exc.code == "E_CAPTCHA_REQUIRED":
+                                    return self._pause(f"重连需要图形验证码: {rec_exc}")
+                                self.state.last_error = str(rec_exc)
+                        return self._pause(f"断线恢复失败: {dec.reason}")
+                    self.state.record_alert(f"收到关键交易提示: {dec.reason}")
+                    self.state.last_error = dec.reason
+                    self.state.last_action = "CRITICAL_ALERT_LOGGED"
+                    return "ALERT_LOGGED"
+                if dec.category == PopupCategory.UNKNOWN:
+                    summary = redact_dialog_summary(dlg)
+                    self.state.retry_count += 1
+                    self.state.last_error = f"未知弹窗阻塞: {summary}"
+                    if self.state.retry_count >= self.config.max_retries:
+                        return self._pause(f"未知弹窗连续未解除，暂停操作: {summary}")
+                    self.state.last_action = "UNKNOWN_POPUP_OBSERVED"
+                    return "UNKNOWN_POPUP"
+
+        if force_account_tab:
+            try:
+                acct_hwnd = self._find_account(proc.pid)
+                if acct_hwnd is None:
+                    self._ensure_account(proc.pid, open_if_missing=True)
+                self.ui_router.navigate_to(
+                    "ACCOUNT_WINDOW:TAB_POSITIONS",
+                    observe_windows=lambda: self._collect_windows(proc.pid),
+                    observe_dialogs=lambda: self._collect_dialogs(proc.pid),
+                    execute_transition=lambda tr: self._transition(
+                        proc.pid, self.ui_map, tr, main_hwnd=proc.main_hwnd
+                    ),
+                )
+            except (BridgeError, WH6SafetyError) as exc:
+                self.state.healthy = False
+                self.state.last_error = str(exc)
+                self.state.last_action = "NAV_RECOVERY_FAILED"
+                return "NAV_FAILED"
+
+        self.state.healthy = True
+        self.state.retry_count = 0
+        self.state.last_error = None
+        if self.state.last_action in {"NONE", "UNKNOWN_POPUP_OBSERVED", "RELAUNCH_FAILED"}:
+            self.state.last_action = "HEALTHY"
+        return "HEALTHY"

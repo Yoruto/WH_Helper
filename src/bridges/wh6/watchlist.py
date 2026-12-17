@@ -13,6 +13,38 @@ from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulatio
 from bridges.wh6.window import find_account_window, restore_and_focus
 from contracts import WatchlistSyncResult
 
+import comtypes.client
+
+
+def _read_watchlist_codes(main_hwnd: int) -> set[str]:
+    """Read visible contract codes/names from the WH6 main watchlist view via UIA (best effort)."""
+    codes: set[str] = set()
+    try:
+        uia = comtypes.client.GetModule("UIAutomationCore.dll")
+        client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+        root = client.ElementFromHandle(main_hwnd)
+        cond = client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_ListItemControlTypeId)
+        items = root.FindAll(uia.TreeScope_Descendants, cond)
+        if not items:
+            return codes
+        for i in range(items.Length):
+            item = items.GetElement(i)
+            name = (item.CurrentName or "").strip()
+            if name:
+                codes.add(name.upper())
+            children = item.FindAll(
+                uia.TreeScope_Children,
+                client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
+            )
+            if children:
+                for j in range(children.Length):
+                    txt = (children.GetElement(j).CurrentName or "").strip()
+                    if txt:
+                        codes.add(txt.upper())
+    except Exception:
+        return set()
+    return codes
+
 
 def _find_keyboard_wizard(pid: int) -> int | None:
     found: list[int] = []
@@ -66,12 +98,21 @@ def sync_wh6_watchlist(
     time.sleep(0.1)
 
     added: list[str] = []
+    skipped: list[str] = []
     failed: dict[str, str] = {}
+
+    # Switch to watchlist view first so existing items can be read back and skipped
+    _press_vk(win32con.VK_F6)
+    time.sleep(0.25)
+    existing_codes = _read_watchlist_codes(info.main_hwnd)
 
     for contract in contracts:
         wh6_code = to_wh6_code(contract).strip()
         if not wh6_code:
             failed[contract] = "EMPTY_WH6_CODE"
+            continue
+        if existing_codes and wh6_code.upper() in existing_codes:
+            skipped.append(contract)
             continue
 
         # Clear any leftover wizard
@@ -99,14 +140,28 @@ def sync_wh6_watchlist(
 
         added.append(contract)
 
-    # Switch to watchlist view (F6) so user sees synced contracts immediately
+    # Switch to watchlist view (F6) and verify synced contracts via readback when available
     _press_vk(win32con.VK_F6)
-    time.sleep(0.25)
+    time.sleep(0.3)
+    verified_added: list[str] = []
+    final_codes = _read_watchlist_codes(info.main_hwnd)
+    if final_codes:
+        for contract in added:
+            wh6_code = to_wh6_code(contract).strip().upper()
+            if wh6_code in final_codes:
+                verified_added.append(contract)
+            else:
+                failed[contract] = f"READBACK_MISSING:{wh6_code}"
+    else:
+        verified_added = added
 
     return WatchlistSyncResult(
         ok=len(failed) == 0,
-        added=added,
-        skipped=[],
+        added=verified_added,
+        skipped=skipped,
         failed=failed,
-        message=f"WH6 watchlist synced: added={len(added)}, failed={len(failed)}",
+        message=(
+            f"WH6 watchlist synced: added={len(verified_added)}, "
+            f"skipped={len(skipped)}, failed={len(failed)}"
+        ),
     )

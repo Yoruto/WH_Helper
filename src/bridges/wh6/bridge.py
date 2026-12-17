@@ -8,11 +8,14 @@ from typing import Any, Mapping
 from bridges.wh6.executor import (
     ExecutionResult as WH6ExecutionResult,
     OrderIntent as WH6OrderIntent,
+    WH6_UI_LOCK,
     WH6Executor,
 )
 from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, verify_simulation_process
 from bridges.wh6.launcher import launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
+from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager
+from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
 from contracts import (
     AccountSnapshot,
@@ -235,20 +238,72 @@ class WH6Bridge:
         contract_map: Mapping[str, str] | None = None,
         exe_path: str | None = None,
         credentials_file: str | None = None,
+        recovery_config: RecoveryConfig | dict[str, Any] | None = None,
+        auto_start_watchdog: bool = True,
     ) -> None:
         self.pid = pid
         self.dry_run = dry_run
         self.exe_path = exe_path or r"D:\wh6模拟版\mytrader_wh.exe"
         self.credentials_file = credentials_file or ".local/wh6_credentials.json"
-        self._contract_map: dict[str, str] = {
-            k.upper(): v for k, v in (contract_map or {}).items()
-        }
-        self._reverse_map: dict[str, str] = {
-            v.upper(): k for k, v in (contract_map or {}).items()
-        }
+        self._contract_map: dict[str, str] = {}
+        self._reverse_map: dict[str, str] = {}
+        self.refresh_contract_map(contract_map or {})
         self._process: WH6ProcessInfo | None = None
         self._executor: WH6Executor | None = None
         self._watchlist_cache: list[str] = []
+        self._ui_lock = WH6_UI_LOCK
+        self._auto_start_watchdog = auto_start_watchdog
+        self._recovery_config = (
+            recovery_config
+            if isinstance(recovery_config, RecoveryConfig)
+            else RecoveryConfig.from_dict(recovery_config)
+        )
+        self._recovery = WH6RecoveryManager(
+            config=self._recovery_config,
+            exe_path=self.exe_path,
+            credentials_file=self.credentials_file,
+            pid=self.pid,
+        )
+        self._watchdog = WH6Watchdog(
+            recovery=self._recovery,
+            run_serialized=self.run_serialized,
+            config=self._recovery_config,
+        )
+
+    def refresh_contract_map(self, contract_map: Mapping[str, str]) -> None:
+        """Refresh canonical <-> WH6 contract code maps dynamically."""
+        with self._ui_lock if hasattr(self, "_ui_lock") else WH6_UI_LOCK:
+            self._contract_map = {k.upper(): v for k, v in contract_map.items()}
+            self._reverse_map = {v.upper(): k for k, v in contract_map.items()}
+
+    def start_watchdog(self) -> None:
+        self._watchdog.start()
+
+    def stop_watchdog(self) -> None:
+        self._watchdog.stop()
+
+    def reset_recovery_pause(self) -> None:
+        self._recovery.reset_pause()
+
+    def get_watchdog_status(self) -> dict[str, Any]:
+        st = self._recovery.state
+        return {
+            "enabled": self._recovery_config.enabled,
+            "running": self._watchdog.is_running,
+            "healthy": st.healthy,
+            "paused": st.paused,
+            "requires_manual": st.requires_manual,
+            "paused_reason": st.paused_reason,
+            "last_action": st.last_action,
+            "last_error": st.last_error,
+            "retry_count": st.retry_count,
+            "alerts": list(st.alerts),
+        }
+
+    def run_serialized(self, fn, *args, **kwargs):
+        """Execute any WH6 UI/Win32 operation through the single bridge serialization lock."""
+        with self._ui_lock:
+            return fn(*args, **kwargs)
 
     def to_wh6_contract(self, contract: str) -> str:
         mapped = self._contract_map.get(contract.upper())
@@ -260,30 +315,40 @@ class WH6Bridge:
         return self._reverse_map.get(wh6_contract.upper(), wh6_contract)
 
     def connect(self) -> BridgeStatus:
-        try:
-            proc = verify_simulation_process(self.pid)
-        except WH6SafetyError as exc:
-            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
-        self._process = proc
-        self.pid = proc.pid
-        self._executor = WH6Executor(proc.pid)
-        return self.get_status()
+        with self._ui_lock:
+            try:
+                proc = verify_simulation_process(self.pid)
+            except WH6SafetyError as exc:
+                raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+            self._process = proc
+            self.pid = proc.pid
+            self._recovery.pid = proc.pid
+            self._executor = WH6Executor(proc.pid)
+            if self._auto_start_watchdog and self._recovery_config.enabled:
+                self._watchdog.start()
+            return self.get_status()
 
     def launch_and_login(self) -> BridgeStatus:
         """Launch WH6 simulation terminal if not running and log in using local credentials."""
-        proc = launch_and_login_wh6(
-            exe_path=self.exe_path,
-            credentials_file=self.credentials_file,
-            pid=self.pid,
-        )
-        self._process = proc
-        self.pid = proc.pid
-        self._executor = WH6Executor(proc.pid)
-        return self.get_status()
+        with self._ui_lock:
+            proc = launch_and_login_wh6(
+                exe_path=self.exe_path,
+                credentials_file=self.credentials_file,
+                pid=self.pid,
+            )
+            self._process = proc
+            self.pid = proc.pid
+            self._recovery.pid = proc.pid
+            self._executor = WH6Executor(proc.pid)
+            if self._auto_start_watchdog and self._recovery_config.enabled:
+                self._watchdog.start()
+            return self.get_status()
 
     def disconnect(self) -> None:
-        self._process = None
-        self._executor = None
+        self._watchdog.stop()
+        with self._ui_lock:
+            self._process = None
+            self._executor = None
 
     def get_status(self) -> BridgeStatus:
         if self._process is None:
@@ -293,18 +358,25 @@ class WH6Bridge:
                 bridge_name="wh6",
                 dry_run=self.dry_run,
                 message="WH6Bridge not connected",
+                details={"watchdog": self.get_watchdog_status()},
             )
+        paused = self._recovery.state.paused
         return BridgeStatus(
             connected=True,
-            ready=True,
+            ready=not paused,
             bridge_name="wh6",
             account_id=self._process.masked_account,
             dry_run=self.dry_run,
-            message=f"WH6 PID={self._process.pid} Ver={self._process.wh6_version}",
+            message=(
+                f"WH6 PAUSED: {self._recovery.state.paused_reason}"
+                if paused
+                else f"WH6 PID={self._process.pid} Ver={self._process.wh6_version}"
+            ),
             details={
                 "pid": self._process.pid,
                 "version": self._process.wh6_version,
                 "exe_path": self._process.exe_path,
+                "watchdog": self.get_watchdog_status(),
             },
         )
 
@@ -322,28 +394,38 @@ class WH6Bridge:
         self._process = snap.process
         return snap
 
+    def try_get_account(self, *, timeout: float = 0.05) -> AccountSnapshot | None:
+        """Non-blocking/bounded-wait account snapshot read for UI refresh timers."""
+        if not self._ui_lock.acquire(timeout=timeout):
+            return None
+        try:
+            return self.get_account()
+        finally:
+            self._ui_lock.release()
+
     def get_account(self) -> AccountSnapshot:
-        raw = self._read_raw_account()
-        return AccountSnapshot(
-            captured_at=raw.captured_at,
-            equity=_to_decimal(raw.funds.get("equity")),
-            available=_to_decimal(raw.funds.get("available")),
-            risk_ratio=_to_decimal(raw.funds.get("risk_ratio")),
-            current_contract=(
-                self.to_canonical_contract(raw.current_contract)
-                if raw.current_contract
-                else None
-            ),
-            positions=normalize_wh6_positions(raw.positions, reverse_map=self._reverse_map),
-            orders=normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map),
-            trades=normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map),
-            extra={
-                "pid": raw.process.pid,
-                "wh6_version": raw.process.wh6_version,
-                "account_id": raw.process.masked_account,
-                "account_window_minimized": raw.account_window_minimized,
-            },
-        )
+        with self._ui_lock:
+            raw = self._read_raw_account()
+            return AccountSnapshot(
+                captured_at=raw.captured_at,
+                equity=_to_decimal(raw.funds.get("equity")),
+                available=_to_decimal(raw.funds.get("available")),
+                risk_ratio=_to_decimal(raw.funds.get("risk_ratio")),
+                current_contract=(
+                    self.to_canonical_contract(raw.current_contract)
+                    if raw.current_contract
+                    else None
+                ),
+                positions=normalize_wh6_positions(raw.positions, reverse_map=self._reverse_map),
+                orders=normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map),
+                trades=normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map),
+                extra={
+                    "pid": raw.process.pid,
+                    "wh6_version": raw.process.wh6_version,
+                    "account_id": raw.process.masked_account,
+                    "account_window_minimized": raw.account_window_minimized,
+                },
+            )
 
     def get_positions(self) -> list[Position]:
         return self.get_account().positions or []
@@ -355,81 +437,101 @@ class WH6Bridge:
         return self.get_account().trades or []
 
     def submit_order(self, intent: OrderIntent) -> ExecutionResult:
-        executor = self._ensure_connected()
-        wh6_contract = self.to_wh6_contract(intent.contract)
-        action = intent_to_wh6_action(intent.side, intent.offset)
-        wh6_intent = WH6OrderIntent(
-            contract=wh6_contract,
-            action=action,
-            lots=intent.quantity,
-            price_mode=intent.price_type,
-            price=intent.price,
-            dry_run=self.dry_run,
-        )
-        try:
-            res: WH6ExecutionResult = executor.submit_order(wh6_intent)
-        except WH6SafetyError as exc:
-            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+        with self._ui_lock:
+            if self._recovery.state.paused:
+                raise BridgeError(
+                    self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
+                    code="E_WH6_PAUSED",
+                )
+            executor = self._ensure_connected()
+            wh6_contract = self.to_wh6_contract(intent.contract)
+            action = intent_to_wh6_action(intent.side, intent.offset)
+            wh6_intent = WH6OrderIntent(
+                contract=wh6_contract,
+                action=action,
+                lots=intent.quantity,
+                price_mode=intent.price_type,
+                price=intent.price,
+                dry_run=self.dry_run,
+            )
+            self._watchdog.mark_operation_start(f"submit_order:{intent.contract}")
+            try:
+                res: WH6ExecutionResult = executor.submit_order(wh6_intent)
+            except WH6SafetyError as exc:
+                raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+            finally:
+                self._watchdog.mark_operation_end()
 
-        status = self._map_execution_status(res)
-        order_id: str | None = None
-        if res.reconciled_status and res.reconciled_status.startswith("ORDER:"):
-            parts = res.reconciled_status.split(":", 2)
-            if len(parts) == 3 and parts[2].strip():
-                order_id = parts[2].strip()
-        return ExecutionResult(
-            ok=res.ok,
-            status=status,
-            reason=res.reason,
-            order_id=order_id,
-            client_order_id=intent.client_order_id or None,
-            contract=intent.contract,
-            raw_details={
-                "dry_run": res.dry_run,
-                "dialog_texts": res.dialog_texts,
-                "contract_readback": res.contract_readback,
-                "reconciled_status": res.reconciled_status,
-            },
-        )
+            status = self._map_execution_status(res)
+            order_id: str | None = None
+            if res.reconciled_status and res.reconciled_status.startswith("ORDER:"):
+                parts = res.reconciled_status.split(":", 2)
+                if len(parts) == 3 and parts[2].strip():
+                    order_id = parts[2].strip()
+            return ExecutionResult(
+                ok=res.ok,
+                status=status,
+                reason=res.reason,
+                order_id=order_id,
+                client_order_id=intent.client_order_id or None,
+                contract=intent.contract,
+                raw_details={
+                    "dry_run": res.dry_run,
+                    "dialog_texts": res.dialog_texts,
+                    "contract_readback": res.contract_readback,
+                    "reconciled_status": res.reconciled_status,
+                },
+            )
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
-        executor = self._ensure_connected()
-        try:
-            res = executor.cancel_order(order_id, dry_run=self.dry_run)
-        except WH6SafetyError as exc:
-            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+        with self._ui_lock:
+            if self._recovery.state.paused:
+                raise BridgeError(
+                    self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
+                    code="E_WH6_PAUSED",
+                )
+            executor = self._ensure_connected()
+            self._watchdog.mark_operation_start(f"cancel_order:{order_id}")
+            try:
+                res = executor.cancel_order(order_id, dry_run=self.dry_run)
+            except WH6SafetyError as exc:
+                raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+            finally:
+                self._watchdog.mark_operation_end()
 
-        status = OrderStatus.CANCELED if res.ok else OrderStatus.UNKNOWN
-        return ExecutionResult(
-            ok=res.ok,
-            status=status,
-            reason=res.reason,
-            order_id=order_id,
-            raw_details={
-                "dry_run": res.dry_run,
-                "dialog_texts": res.dialog_texts,
-                "reconciled_status": res.reconciled_status,
-            },
-        )
+            status = OrderStatus.CANCELED if res.ok else OrderStatus.UNKNOWN
+            return ExecutionResult(
+                ok=res.ok,
+                status=status,
+                reason=res.reason,
+                order_id=order_id,
+                raw_details={
+                    "dry_run": res.dry_run,
+                    "dialog_texts": res.dialog_texts,
+                    "reconciled_status": res.reconciled_status,
+                },
+            )
 
     def get_watchlist(self) -> list[str]:
-        self._ensure_connected()
-        return list(self._watchlist_cache)
+        with self._ui_lock:
+            self._ensure_connected()
+            return list(self._watchlist_cache)
 
     def sync_watchlist(self, contracts: list[str]) -> WatchlistSyncResult:
-        self._ensure_connected()
-        try:
-            res = sync_wh6_watchlist(
-                contracts,
-                to_wh6_code=self.to_wh6_contract,
-                pid=self.pid,
-            )
-        except WH6SafetyError as exc:
-            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
-        for c in res.added:
-            if c not in self._watchlist_cache:
-                self._watchlist_cache.append(c)
-        return res
+        with self._ui_lock:
+            self._ensure_connected()
+            try:
+                res = sync_wh6_watchlist(
+                    contracts,
+                    to_wh6_code=self.to_wh6_contract,
+                    pid=self.pid,
+                )
+            except WH6SafetyError as exc:
+                raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+            for c in res.added:
+                if c not in self._watchlist_cache:
+                    self._watchlist_cache.append(c)
+            return res
 
     @staticmethod
     def _map_execution_status(res: WH6ExecutionResult) -> OrderStatus:
