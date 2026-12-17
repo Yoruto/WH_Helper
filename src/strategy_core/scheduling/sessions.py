@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from typing import Collection
 
 from strategy_core.scheduling.calendar import TradingCalendar, is_night_session
 
@@ -23,6 +24,8 @@ class SessionWindow:
     session_close: str
     is_opening_session: bool
     force_close_at_end: bool
+    from_calendar: bool = False
+    is_break: bool = False
 
 
 def _contract_prefix(contract_id: str) -> str:
@@ -31,63 +34,146 @@ def _contract_prefix(contract_id: str) -> str:
     return prefix
 
 
+def _normalize_holidays(holidays: Collection[str | date] | None) -> set[date]:
+    result: set[date] = set()
+    if not holidays:
+        return result
+    for item in holidays:
+        if isinstance(item, date) and not isinstance(item, datetime):
+            result.add(item)
+        elif isinstance(item, str) and item.strip():
+            result.add(date.fromisoformat(item.strip()))
+    return result
+
+
+def next_china_trading_day(
+    from_date: date,
+    *,
+    holidays: Collection[str | date] | None = None,
+) -> date:
+    """Return the next China futures trading day strictly after ``from_date`` (skipping weekends & holidays)."""
+    holiday_set = _normalize_holidays(holidays)
+    candidate = from_date + timedelta(days=1)
+    while candidate.weekday() >= 5 or candidate in holiday_set:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def _format_utc_z(dt: datetime) -> str:
+    utc_dt = dt.astimezone(timezone.utc)
+    if utc_dt.microsecond:
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def resolve_session_window(
     contract_id: str,
     now: datetime | None = None,
     *,
     calendar: TradingCalendar | None = None,
+    holidays: Collection[str | date] | None = None,
 ) -> SessionWindow:
     """Resolve current session open/close/trading_day from TradingCalendar or China futures defaults."""
     bj_now = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
 
     if calendar is not None:
         utc_now = bj_now.astimezone(timezone.utc)
-        rec = calendar.session_for(contract_id, utc_now)
-        if rec is not None:
-            open_bj = datetime.fromisoformat(rec["open_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
-            close_bj = datetime.fromisoformat(rec["close_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
-            return SessionWindow(
-                trading_day=rec["trading_day"],
-                session_open=open_bj.isoformat(),
-                session_close=close_bj.isoformat(),
-                is_opening_session=bool(rec["is_opening_session"]),
-                force_close_at_end=bool(rec["force_close_at_end"]),
-            )
+        if hasattr(calendar, "query"):
+            q = calendar.query(contract_id, _format_utc_z(utc_now))
+            if q.get("complete"):
+                rec = q.get("session")
+                if rec is not None:
+                    open_bj = datetime.fromisoformat(rec["open_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
+                    close_bj = datetime.fromisoformat(rec["close_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
+                    return SessionWindow(
+                        trading_day=rec["trading_day"],
+                        session_open=open_bj.isoformat(),
+                        session_close=close_bj.isoformat(),
+                        is_opening_session=bool(rec["is_opening_session"]),
+                        force_close_at_end=bool(rec["force_close_at_end"]),
+                        from_calendar=True,
+                        is_break=False,
+                    )
+                # Authoritative calendar covers this contract & timestamp and confirms market is closed/break.
+                next_rec = q.get("next_session")
+                if next_rec is not None:
+                    open_bj = datetime.fromisoformat(next_rec["open_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
+                    close_bj = datetime.fromisoformat(next_rec["close_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
+                    return SessionWindow(
+                        trading_day=next_rec["trading_day"],
+                        session_open=open_bj.isoformat(),
+                        session_close=close_bj.isoformat(),
+                        is_opening_session=bool(next_rec["is_opening_session"]),
+                        force_close_at_end=bool(next_rec["force_close_at_end"]),
+                        from_calendar=True,
+                        is_break=True,
+                    )
+                return SessionWindow(
+                    trading_day=bj_now.strftime("%Y-%m-%d"),
+                    session_open=bj_now.isoformat(),
+                    session_close=bj_now.isoformat(),
+                    is_opening_session=False,
+                    force_close_at_end=False,
+                    from_calendar=True,
+                    is_break=True,
+                )
+        elif hasattr(calendar, "session_for"):
+            rec = calendar.session_for(contract_id, utc_now)
+            if rec is not None:
+                open_bj = datetime.fromisoformat(rec["open_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
+                close_bj = datetime.fromisoformat(rec["close_utc"].replace("Z", "+00:00")).astimezone(_BEIJING)
+                return SessionWindow(
+                    trading_day=rec["trading_day"],
+                    session_open=open_bj.isoformat(),
+                    session_close=close_bj.isoformat(),
+                    is_opening_session=bool(rec["is_opening_session"]),
+                    force_close_at_end=bool(rec["force_close_at_end"]),
+                    from_calendar=True,
+                    is_break=False,
+                )
 
+    holiday_set = _normalize_holidays(holidays)
     day_str = bj_now.strftime("%Y-%m-%d")
     prefix = _contract_prefix(contract_id)
     exchange = contract_id.split(".")[0].upper() if "." in contract_id else ""
 
     if is_night_session(bj_now) and exchange != "CFFEX" and prefix not in _CFFEX_PREFIXES:
-        # Night session: 21:00 -> 23:00 (or 01:00 / 02:30 next calendar day)
+        # Night session: 21:00 -> 23:00 (or 01:00 / 02:30 next physical calendar day).
+        # Trading day belongs to the next trading day (e.g. Friday night -> Monday / post-holiday).
         base_date = bj_now.date() if bj_now.hour >= 18 else (bj_now.date() - timedelta(days=1))
-        next_date = base_date + timedelta(days=1)
-        trading_day = next_date.isoformat()
+        next_phys_date = base_date + timedelta(days=1)
+        trading_day = next_china_trading_day(base_date, holidays=holiday_set).isoformat()
         open_dt = datetime(base_date.year, base_date.month, base_date.day, 21, 0, tzinfo=_BEIJING)
         if prefix in _NIGHT_0230_PREFIXES:
-            close_dt = datetime(next_date.year, next_date.month, next_date.day, 2, 30, tzinfo=_BEIJING)
+            close_dt = datetime(next_phys_date.year, next_phys_date.month, next_phys_date.day, 2, 30, tzinfo=_BEIJING)
         elif prefix in _NIGHT_0100_PREFIXES:
-            close_dt = datetime(next_date.year, next_date.month, next_date.day, 1, 0, tzinfo=_BEIJING)
+            close_dt = datetime(next_phys_date.year, next_phys_date.month, next_phys_date.day, 1, 0, tzinfo=_BEIJING)
         else:
             close_dt = datetime(base_date.year, base_date.month, base_date.day, 23, 0, tzinfo=_BEIJING)
+        is_holiday_or_weekend_open = base_date.weekday() >= 5 or base_date in holiday_set
         return SessionWindow(
             trading_day=trading_day,
             session_open=open_dt.isoformat(),
             session_close=close_dt.isoformat(),
             is_opening_session=True,
             force_close_at_end=False,
+            from_calendar=False,
+            is_break=is_holiday_or_weekend_open,
         )
 
     is_cffex = exchange == "CFFEX" or prefix in _CFFEX_PREFIXES
     open_hour, open_minute = (9, 30) if is_cffex else (9, 0)
     open_dt = datetime(bj_now.year, bj_now.month, bj_now.day, open_hour, open_minute, tzinfo=_BEIJING)
     close_dt = datetime(bj_now.year, bj_now.month, bj_now.day, 15, 0, tzinfo=_BEIJING)
+    is_non_trading_day = bj_now.date().weekday() >= 5 or bj_now.date() in holiday_set
     return SessionWindow(
         trading_day=day_str,
         session_open=open_dt.isoformat(),
         session_close=close_dt.isoformat(),
         is_opening_session=True,
         force_close_at_end=True,
+        from_calendar=False,
+        is_break=is_non_trading_day,
     )
 
 

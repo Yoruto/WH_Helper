@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import threading
 import time
 from typing import Any
 from uuid import uuid4
@@ -204,11 +205,22 @@ def default_trade_settings() -> dict[str, Any]:
     return dict(_DEFAULT_TRADE_SETTINGS)
 
 
+_DEFAULT_SYMBOL_SPEC: dict[str, Any] = {
+    "hysteresis_points": "0",
+    "half_close_ratio": "0.5",
+    "order_volume": 0,
+}
+
+
+def default_symbol_spec() -> dict[str, Any]:
+    """Return a copy of the single-source default DSV per-symbol parameters."""
+    return dict(_DEFAULT_SYMBOL_SPEC)
+
+
 def _effective_spec(spec: dict[str, Any]) -> dict[str, Any]:
     out = dict(spec)
-    out.setdefault("hysteresis_points", "0")
-    out.setdefault("half_close_ratio", "0.5")
-    out.setdefault("order_volume", 0)
+    for k, v in _DEFAULT_SYMBOL_SPEC.items():
+        out.setdefault(k, v)
     return out
 
 
@@ -231,6 +243,9 @@ def _roll_day_if_needed(state: dict[str, Any], trading_day: str) -> None:
     state["continuation_attempted"] = False
     state["continuation_stopped"] = False
     state["night_had_open_fill"] = False
+    state["night_reference"] = None
+    state["consecutive_rejects"] = 0
+    state["reject_cooldown_until"] = None
     state["opening_observation_start"] = None
     state["open_half_reached"] = False
     state["need_hyst"] = False
@@ -242,6 +257,7 @@ def _update_night_reference(
     tick: dict[str, Any],
     eff_open: str,
     eff_close: str,
+    trading_day: str | None = None,
 ) -> None:
     open_dt = datetime.fromisoformat(eff_open)
     if is_night_session(open_dt):
@@ -256,8 +272,13 @@ def _update_night_reference(
         if None in (last, high, low) or not (low <= last <= high):
             return
         night = state.get("night_reference")
-        if night is None:
+        same_day = (
+            night is not None
+            and (trading_day is None or night.get("trading_day") in (None, trading_day))
+        )
+        if night is None or not same_day:
             state["night_reference"] = {
+                "trading_day": trading_day,
                 "native_time": native_time,
                 "high": str(tick["day_high"]),
                 "low": str(tick["day_low"]),
@@ -265,6 +286,8 @@ def _update_night_reference(
                 "complete": False,
             }
         elif not night.get("complete"):
+            if trading_day is not None and night.get("trading_day") is None:
+                night["trading_day"] = trading_day
             if nt_dt >= datetime.fromisoformat(night["native_time"]):
                 night["native_time"] = native_time
                 night["last"] = str(tick["last"])
@@ -272,8 +295,12 @@ def _update_night_reference(
             night["low"] = decimal_text(min(Decimal(str(tick["day_low"])), Decimal(str(night["low"]))))
     else:
         night = state.get("night_reference")
-        if night is not None and not night.get("complete"):
-            night["complete"] = True
+        if night is not None:
+            night_day = night.get("trading_day")
+            if trading_day is not None and night_day is not None and night_day != trading_day:
+                state["night_reference"] = None
+            elif not night.get("complete"):
+                night["complete"] = True
 
 
 def _apply_reduce_stops(
@@ -286,7 +313,20 @@ def _apply_reduce_stops(
 ) -> dict[str, Any]:
     cal_days: list[str] = []
     if calendar is not None:
-        cal_days = sorted({str(rec.get("trading_day")) for rec in getattr(calendar, "_records", []) if rec.get("trading_day")})
+        raw_contracts = getattr(calendar, "_contracts", None)
+        if raw_contracts:
+            cal_days = sorted({
+                str(sess.trading_day)
+                for _cid, sessions in raw_contracts
+                for sess in sessions
+                if getattr(sess, "trading_day", None)
+            })
+        else:
+            cal_days = sorted({
+                str(rec.get("trading_day"))
+                for rec in getattr(calendar, "_records", [])
+                if rec.get("trading_day")
+            })
     res = reduce_stops(
         contract_id,
         trading_day,
@@ -642,7 +682,7 @@ def run_once(
         tick["native_time"] = wall_dt.isoformat()
 
     if snapshot is not None:
-        _update_night_reference(state, tick, eff_open, eff_close)
+        _update_night_reference(state, tick, eff_open, eff_close, trading_day=session.trading_day)
 
     market = build_market_context(
         account,
@@ -663,10 +703,9 @@ def run_once(
         trading_day=session.trading_day,
     )
 
-    if (
-        eff_settings.get("block_trading_breaks", True)
-        and calendar is None
-        and is_in_trading_break(target_contract, wall_dt)
+    if eff_settings.get("block_trading_breaks", True) and (
+        session.is_break
+        or (not session.from_calendar and is_in_trading_break(target_contract, wall_dt))
     ):
         return {
             "decision": {
@@ -708,13 +747,15 @@ def run_once(
                         contract=target_contract,
                         raw_details={"error_code": exc.code},
                     )
-                if res.ok and res.status == OrderStatus.CANCELED:
+                if (res.ok and res.status == OrderStatus.CANCELED) or res.status == OrderStatus.FILLED:
                     acct_order = next((o for o in (account.orders or []) if o.order_id == order_id), None)
                     partial_qty = max(
                         int(pending.get("filled_qty") or 0),
                         int((res.raw_details or {}).get("filled_quantity") or 0),
                         int(acct_order.filled_quantity) if acct_order is not None else 0,
                     )
+                    if res.status == OrderStatus.FILLED and partial_qty <= 0:
+                        partial_qty = int(pending.get("quantity") or pending.get("qty") or 0)
                     if partial_qty > 0:
                         p_eff = str(pending.get("effect") or "OPEN").upper()
                         p_dir = str(pending.get("direction") or "LONG").upper()
@@ -1035,10 +1076,23 @@ class MultiSymbolRunner:
         for cid in self.symbols_by_contract:
             self.state_by_symbol.setdefault(cid, default_symbol_state())
         self._last_snapshots: dict[str, MarketQuote] = {}
+        self._settings_lock = threading.Lock()
+        self._pending_settings: dict[str, Any] | None = None
         self.client: MarketFeed = market_feed or create_ctp_market_client(
             ctp_front,
             broker_id=broker_id,
         )
+
+    def update_settings(self, new_settings: dict[str, Any]) -> None:
+        """Stage an immutable snapshot of trade settings to be swapped atomically before the next step."""
+        with self._settings_lock:
+            self._pending_settings = dict(new_settings)
+
+    def _consume_pending_settings(self) -> None:
+        with self._settings_lock:
+            if self._pending_settings is not None:
+                self.settings = self._pending_settings
+                self._pending_settings = None
 
     def _active_contracts(self) -> list[str]:
         return [
@@ -1144,78 +1198,39 @@ class MultiSymbolRunner:
         session_close: str | None = None,
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
+        self._consume_pending_settings()
         self.client.poll_supervision()
         snaps = self.client.drain_snapshots()
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
         eff_settings = _effective_settings(self.settings)
 
-        if not snaps:
-            close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
-            ttl_sec = float(eff_settings.get("pending_cancel_seconds", 60.0))
-            due_contracts: list[str] = []
-            for cid, st in self.state_by_symbol.items():
-                if cid not in self.symbols_by_contract:
-                    continue
-                pos = st.get("position")
-                pending = st.get("pending_order")
-                if pos is not None:
-                    sess = resolve_session_window(cid, wall_dt, calendar=self.calendar)
-                    if in_scheduled_close_window(sess, wall_dt, close_before_seconds=close_before):
-                        due_contracts.append(cid)
-                        continue
-                    if pos.get("exit_target") is not None and int(pos["owned"]) > int(pos["exit_target"]):
-                        due_contracts.append(cid)
-                        continue
-                if pending is not None and (time.time() - float(pending.get("submitted_at", time.time()))) >= ttl_sec:
+        # Separate clock-driven tasks from tick-driven tasks: every managed contract
+        # without a fresh tick in this batch is still checked for scheduled close,
+        # exit retry, and pending-order timeout cancellation.
+        snapped_contracts = {
+            snap.contract_id for snap in snaps if snap.contract_id in self.symbols_by_contract
+        }
+        close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
+        ttl_sec = float(eff_settings.get("pending_cancel_seconds", 60.0))
+        due_contracts: list[str] = []
+        for cid, st in self.state_by_symbol.items():
+            if cid not in self.symbols_by_contract or cid in snapped_contracts:
+                continue
+            pos = st.get("position")
+            pending = st.get("pending_order")
+            if pos is not None:
+                sess = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+                if in_scheduled_close_window(sess, wall_dt, close_before_seconds=close_before):
                     due_contracts.append(cid)
-            if not due_contracts:
-                return []
-            account = self.bridge.get_account()
-            active_count = max(
-                1,
-                sum(
-                    1
-                    for cid, s in self.symbols_by_contract.items()
-                    if s.get("enabled", True) and not self.state_by_symbol[cid].get("day_stop")
-                ),
-            )
-            open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
-            events: list[dict[str, Any]] = []
-            for cid in due_contracts:
-                spec = self.symbols_by_contract[cid]
-                st = self.state_by_symbol[cid]
-                agg = self.aggregators[cid]
-                session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
-                last_snap = self._last_snapshots.get(cid)
-                outcome, exec_res = run_once(
-                    state=st,
-                    snapshot=last_snap,
-                    account=account,
-                    frame={"wall_time": wall_dt.isoformat()},
-                    spec=spec,
-                    settings=self.settings,
-                    bridge=self.bridge,
-                    session_open=session_open or session.session_open,
-                    session_close=session_close or session.session_close,
-                    multiplier=str(spec["multiplier"]),
-                    contract_id=cid,
-                    candle_id=agg.current.minute_key if agg.current else None,
-                    session_window=session,
-                    calendar=self.calendar,
-                    active_symbols=active_count,
-                    open_symbols=open_count,
-                )
-                events.append(
-                    {
-                        "contract_id": cid,
-                        "last": last_snap.last if last_snap is not None else None,
-                        "outcome": outcome,
-                        "exec_result": exec_res,
-                        **self._build_event_telemetry(cid, spec, last_snap, st, agg, session),
-                    }
-                )
-            self.store.save(self.state_by_symbol)
-            return events
+                    continue
+                if pos.get("exit_target") is not None and int(pos["owned"]) > int(pos["exit_target"]):
+                    due_contracts.append(cid)
+                    continue
+            if pending is not None and (time.time() - float(pending.get("submitted_at", time.time()))) >= ttl_sec:
+                due_contracts.append(cid)
+
+        if not snapped_contracts and not due_contracts:
+            return []
 
         account = self.bridge.get_account()
         active_count = max(
@@ -1228,7 +1243,8 @@ class MultiSymbolRunner:
         )
         open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
 
-        events = []
+        events: list[dict[str, Any]] = []
+        tick_executed = False
         for snap in snaps:
             spec = self.symbols_by_contract.get(snap.contract_id)
             if spec is None:
@@ -1265,6 +1281,8 @@ class MultiSymbolRunner:
                 active_symbols=active_count,
                 open_symbols=open_count,
             )
+            if exec_res is not None:
+                tick_executed = True
             events.append(
                 {
                     "contract_id": snap.contract_id,
@@ -1274,6 +1292,45 @@ class MultiSymbolRunner:
                     **self._build_event_telemetry(snap.contract_id, spec, snap, st, agg, session),
                 }
             )
+
+        if due_contracts:
+            if tick_executed:
+                account = self.bridge.get_account()
+                open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
+            for cid in due_contracts:
+                spec = self.symbols_by_contract[cid]
+                st = self.state_by_symbol[cid]
+                agg = self.aggregators[cid]
+                session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+                last_snap = self._last_snapshots.get(cid)
+                outcome, exec_res = run_once(
+                    state=st,
+                    snapshot=last_snap,
+                    account=account,
+                    frame={"wall_time": wall_dt.isoformat()},
+                    spec=spec,
+                    settings=self.settings,
+                    bridge=self.bridge,
+                    session_open=session_open or session.session_open,
+                    session_close=session_close or session.session_close,
+                    multiplier=str(spec["multiplier"]),
+                    contract_id=cid,
+                    candle_id=agg.current.minute_key if agg.current else None,
+                    session_window=session,
+                    calendar=self.calendar,
+                    active_symbols=active_count,
+                    open_symbols=open_count,
+                )
+                events.append(
+                    {
+                        "contract_id": cid,
+                        "last": last_snap.last if last_snap is not None else None,
+                        "outcome": outcome,
+                        "exec_result": exec_res,
+                        **self._build_event_telemetry(cid, spec, last_snap, st, agg, session),
+                    }
+                )
+
         self.store.save(self.state_by_symbol)
         return events
 
