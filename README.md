@@ -16,3 +16,7 @@ $env:PYTHONPATH = "src"
 python -X utf8 -m compileall -q src tools
 python -X utf8 -c "import online_trader.dsv_core as dsv, wh6_bridge; print('OK')"
 ```
+
+## v0.1 开发与发布规范
+
+参见 [v0.1 开发规范与发布计划](docs/v0.1/README.md)，包含架构、关键数据流、交易时序、Bridge 自恢复及打包验收要求（待实现和验收）。
