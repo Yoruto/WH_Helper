@@ -19,11 +19,15 @@ _EXACT_STATUS_MAP: dict[str, OrderStatus] = {
     "全成": OrderStatus.FILLED,
     "全部成交": OrderStatus.FILLED,
     "部成": OrderStatus.PARTIAL,
+    "部挂": OrderStatus.PARTIAL,
     "部分成交": OrderStatus.PARTIAL,
     "已报": OrderStatus.SUBMITTED,
+    "已发": OrderStatus.SUBMITTED,
+    "全挂": OrderStatus.SUBMITTED,
     "待报": OrderStatus.SUBMITTED,
     "未成交": OrderStatus.SUBMITTED,
     "排队中": OrderStatus.SUBMITTED,
+    "已排队": OrderStatus.SUBMITTED,
 }
 
 FILLED_QTY_COLUMNS: tuple[str, ...] = (

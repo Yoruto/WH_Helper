@@ -613,7 +613,13 @@ class WH6Executor:
         *,
         timeout: float = 3.0,
     ) -> str:
-        before_ids = {(r.get('合同号') or '').strip() for r in before_orders}
+        before_ids = {
+            cno
+            for r in before_orders
+            if (cno := (r.get('合同号') or '').strip())
+        }
+        before_count = len(before_orders)
+        last_transient_status: str | None = None
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds={acct_hwnd})
@@ -628,14 +634,33 @@ class WH6Executor:
                     return f'REJECTED:{dec.reason}'
             snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
             if snap.orders:
-                new_rows = [
+                # 1) Prefer rows that already received a new non-empty exchange 合同号
+                assigned_rows = [
                     r for r in snap.orders
                     if (r.get('合约') or '').upper() == contract.upper()
-                    and (r.get('合同号') or '').strip() not in before_ids
+                    and (cno := (r.get('合同号') or '').strip())
+                    and cno not in before_ids
                 ]
-                if new_rows:
-                    return f"ORDER:{new_rows[-1].get('状态', 'UNKNOWN')}:{new_rows[-1].get('合同号', '')}"
+                if assigned_rows:
+                    row = assigned_rows[-1]
+                    return f"ORDER:{row.get('状态', 'UNKNOWN')}:{(row.get('合同号') or '').strip()}"
+                # 2) Check newly added rows without 合同号 (e.g. transient '已发' or immediate '废单')
+                if len(snap.orders) > before_count:
+                    contract_rows = [
+                        r for r in snap.orders
+                        if (r.get('合约') or '').upper() == contract.upper()
+                        and not (r.get('合同号') or '').strip()
+                    ]
+                    if contract_rows:
+                        row = contract_rows[-1]
+                        st_txt = str(row.get('状态') or '').strip()
+                        if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
+                            return f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
+                        if st_txt:
+                            last_transient_status = st_txt
             time.sleep(0.25)
+        if last_transient_status:
+            return f"ORDER:{last_transient_status}:"
         return 'UNKNOWN_TIMEOUT'
 
     def submit_order(self, intent: OrderIntent) -> ExecutionResult:

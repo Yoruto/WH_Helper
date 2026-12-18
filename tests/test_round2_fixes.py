@@ -74,9 +74,13 @@ class Fix04UnifiedOrderStatusParsingTests(unittest.TestCase):
         cases = [
             ("未成交", OrderStatus.SUBMITTED),
             ("已报", OrderStatus.SUBMITTED),
+            ("已发", OrderStatus.SUBMITTED),
+            ("全挂", OrderStatus.SUBMITTED),
             ("排队中", OrderStatus.SUBMITTED),
+            ("已排队", OrderStatus.SUBMITTED),
             ("待报", OrderStatus.SUBMITTED),
             ("部成", OrderStatus.PARTIAL),
+            ("部挂", OrderStatus.PARTIAL),
             ("部分成交", OrderStatus.PARTIAL),
             ("全成", OrderStatus.FILLED),
             ("全部成交", OrderStatus.FILLED),
@@ -233,6 +237,30 @@ class Fix04UnifiedOrderStatusParsingTests(unittest.TestCase):
         )
         self.assertEqual(status, OrderStatus.UNKNOWN)
         self.assertEqual(cancel_state, "CANCEL_REQUESTED")
+
+    def test_executor_reconcile_after_submit_waits_past_transient_empty_contract_no(self) -> None:
+        executor = WH6Executor(pid=1001)
+        # Poll 1: transient WH6 row with '已发' and empty 合同号; Poll 2: settled '全挂' with assigned 合同号
+        snap1 = _raw_snap([{"合约": "y2701", "状态": "已发", "合同号": ""}])
+        snap2 = _raw_snap([{"合约": "y2701", "状态": "全挂", "合同号": "2L3D434052"}])
+        with (
+            patch("bridges.wh6.executor.collect_dialogs", return_value=[]),
+            patch("bridges.wh6.executor.read_account_snapshot", side_effect=[snap1, snap2]),
+            patch("bridges.wh6.executor.time.sleep"),
+        ):
+            reconciled = executor.reconcile_after_submit(1001, 2000, "y2701", [], timeout=3.0)
+        self.assertEqual(reconciled, "ORDER:全挂:2L3D434052")
+        self.assertEqual(map_wh6_order_status(reconciled), OrderStatus.SUBMITTED)
+
+        # Immediate broker rejection with empty 合同号 still returns REJECTED promptly
+        snap_rej = _raw_snap([{"合约": "y2701", "状态": "废单", "合同号": "", "状态说明": "资金不足"}])
+        with (
+            patch("bridges.wh6.executor.collect_dialogs", return_value=[]),
+            patch("bridges.wh6.executor.read_account_snapshot", return_value=snap_rej),
+            patch("bridges.wh6.executor.time.sleep"),
+        ):
+            reconciled_rej = executor.reconcile_after_submit(1001, 2000, "y2701", [], timeout=3.0)
+        self.assertEqual(reconciled_rej, "REJECTED:废单:资金不足")
 
 
 def _make_quote(contract_id: str, last: float, *, time_str: str = "10:00:00", day: str = "20261218"):

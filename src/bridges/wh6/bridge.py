@@ -18,6 +18,7 @@ from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager
 from bridges.wh6.status import parse_row_filled_qty, parse_wh6_order_status
 from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
+from bridges.wh6.window import ensure_account_window
 from contracts import (
     AccountSnapshot,
     BridgeError,
@@ -307,9 +308,10 @@ class WH6Bridge:
         self._executor = WH6Executor(proc.pid)
 
     def _verify_recovered_account(self, pid: int) -> bool:
-        """Confirm recovered WH6 process exposes readable account positions and orders."""
+        """Ensure account window is open and confirm recovered WH6 exposes positions & orders."""
         try:
-            snap = read_account_snapshot(pid)
+            acct_hwnd = ensure_account_window(pid, open_if_missing=True, timeout=5.0)
+            snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
         except WH6SafetyError:
             return False
         self._process = snap.process
