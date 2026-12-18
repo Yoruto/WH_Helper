@@ -259,6 +259,10 @@ class StrategyWorkbench(QMainWindow):
         self._auto_refresh_ms = auto_refresh_ms
         self._worker: _EngineWorker | None = None
         self._account_worker: _AccountRefreshWorker | None = None
+        self._closing_pending: bool = False
+        self._close_account_wait_ms: int = 2000
+        self._close_worker_wait_ms: int = 5000
+        self._deferred_close_connected: set[int] = set()
         self._latest_snapshot: AccountSnapshot | None = None
         self._custom_bridge = bridge is not None
         self._bridge: TradingBridge = bridge or create_bridge(
@@ -1636,23 +1640,75 @@ class StrategyWorkbench(QMainWindow):
         except BridgeError as exc:
             QMessageBox.warning(self, "Bridge 拦截", str(exc))
 
+    def _on_pending_close_thread_finished(self) -> None:
+        if not self._closing_pending:
+            return
+        acct_running = self._account_worker is not None and self._account_worker.isRunning()
+        worker_running = self._worker is not None and self._worker.isRunning()
+        if not acct_running and not worker_running:
+            self.close()
+
+    def _connect_deferred_close(self, thread_obj: Any) -> None:
+        if thread_obj is None or not hasattr(thread_obj, "finished"):
+            return
+        tid = id(thread_obj)
+        if tid in self._deferred_close_connected:
+            return
+        try:
+            thread_obj.finished.connect(self._on_pending_close_thread_finished)
+            self._deferred_close_connected.add(tid)
+        except Exception:
+            pass
+
     def closeEvent(self, event) -> None:
         self._refresh_timer.stop()
         self._clock_timer.stop()
+
+        account_stopped = True
         if self._account_worker is not None and self._account_worker.isRunning():
-            self._account_worker.wait(2000)
+            account_stopped = (
+                bool(self._account_worker.wait(self._close_account_wait_ms))
+                and not self._account_worker.isRunning()
+            )
+
         worker_stopped = True
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
-            worker_stopped = bool(self._worker.wait(5000)) and not self._worker.isRunning()
-        if worker_stopped:
-            self._bridge.disconnect()
+            worker_stopped = (
+                bool(self._worker.wait(self._close_worker_wait_ms))
+                and not self._worker.isRunning()
+            )
+
+        bridge_stopped = True
+        if account_stopped and worker_stopped:
+            disc_res = self._bridge.disconnect()
+            bridge_stopped = disc_res is not False
         else:
+            bridge_stopped = False
             stop_wd = getattr(self._bridge, "stop_watchdog", None)
             if callable(stop_wd):
                 stop_wd()
-            self.append_log("[WARN] 策略线程未在超时内退出，跳过强行断开 Bridge 以避免竞态")
-        super().closeEvent(event)
+
+        if account_stopped and worker_stopped and bridge_stopped:
+            self._closing_pending = False
+            super().closeEvent(event)
+            return
+
+        self._closing_pending = True
+        pending_parts: list[str] = []
+        if not account_stopped:
+            pending_parts.append("账户刷新线程")
+            self._connect_deferred_close(self._account_worker)
+        if not worker_stopped:
+            pending_parts.append("策略引擎线程")
+            self._connect_deferred_close(self._worker)
+        if account_stopped and worker_stopped and not bridge_stopped:
+            pending_parts.append("Bridge/Watchdog")
+        self.append_log(
+            f"[WARN] 停止超时，以下后台任务尚未退出 ({', '.join(pending_parts)})；"
+            "已延迟关闭窗口并保留引用，待阻塞解除后将自动完成退出"
+        )
+        event.ignore()
 
 
 def launch_workbench(

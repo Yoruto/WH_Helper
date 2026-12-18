@@ -1823,5 +1823,140 @@ class Fix06ClockTaskNoStaleEntryTests(unittest.TestCase):
             self.assertIsNone(runner.state_by_symbol["SHFE.rb2701"]["last_signal_bar"])
 
 
+class Fix07SafeShutdownTests(unittest.TestCase):
+    """FIX-07: Watchdog & Workbench thread exit checks, no duplicate watchdog, deferred close completion."""
+
+    def test_watchdog_stop_timeout_keeps_thread_ref_and_prevents_duplicate_start(self) -> None:
+        bridge = WH6Bridge(
+            pid=7001,
+            dry_run=True,
+            recovery_config=RecoveryConfig(enabled=True, check_interval_seconds=0.2, non_trading_silent=False),
+            auto_start_watchdog=False,
+        )
+        wd = bridge._watchdog
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _blocking_probe() -> str:
+            entered.set()
+            release.wait(timeout=3.0)
+            return "HEALTHY"
+
+        wd.probe_once = _blocking_probe  # type: ignore[method-assign]
+        wd.start()
+        first_thread = wd._thread
+        self.assertIsNotNone(first_thread)
+        self.assertTrue(entered.wait(timeout=1.5))
+
+        try:
+            # Stop times out while probe is blocked -> must return False and KEEP thread ref
+            stopped = wd.stop(timeout=0.05)
+            self.assertFalse(stopped)
+            self.assertIs(wd._thread, first_thread)
+            self.assertTrue(wd.is_running)
+
+            # Calling start() while old thread is still running MUST NOT spawn a second thread
+            wd.start()
+            self.assertIs(wd._thread, first_thread)
+        finally:
+            release.set()
+
+        # Once unblocked, stop() completes cleanly and returns True
+        self.assertTrue(wd.stop(timeout=2.0))
+        self.assertIsNone(wd._thread)
+        self.assertFalse(wd.is_running)
+
+    def test_workbench_close_checks_account_worker_worker_and_watchdog_and_completes_after_unblock(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtCore import QThread
+            from PySide6.QtWidgets import QApplication
+            from workbench import StrategyWorkbench
+        except ImportError:
+            self.skipTest("PySide6 is not installed")
+            return
+
+        app = QApplication.instance() or QApplication([])
+        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+
+        class _ClosableBridge(MockBridge):
+            def __init__(self, *, disconnect_ok: bool = True) -> None:
+                super().__init__(auto_fill=True)
+                self.disconnect_ok = disconnect_ok
+                self.disconnect_calls = 0
+                self.watchdog_stop_calls = 0
+
+            def disconnect(self) -> bool:
+                self.disconnect_calls += 1
+                if not self.disconnect_ok:
+                    return False
+                super().disconnect()
+                return True
+
+            def stop_watchdog(self) -> bool:
+                self.watchdog_stop_calls += 1
+                return self.disconnect_ok
+
+        class _BlockingQThread(QThread):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started_evt = threading.Event()
+                self.release_evt = threading.Event()
+                self.stop_requested = False
+
+            def request_stop(self) -> None:
+                self.stop_requested = True
+
+            def run(self) -> None:
+                self.started_evt.set()
+                self.release_evt.wait(timeout=3.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_cfg = Path(tmp) / "symbols_sim.json"
+            tmp_cfg.write_text(cfg_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+            # Case 1: Account refresh thread times out -> MUST NOT disconnect bridge or accept close yet;
+            # after unblocking, deferred close finishes cleanly!
+            bridge1 = _ClosableBridge(disconnect_ok=True)
+            win1 = StrategyWorkbench(config_path=tmp_cfg, bridge=bridge1, auto_refresh_ms=0)
+            win1._close_account_wait_ms = 50
+            win1._close_worker_wait_ms = 50
+            acct_thread = _BlockingQThread()
+            win1._account_worker = acct_thread  # type: ignore[assignment]
+            acct_thread.start()
+            self.assertTrue(acct_thread.started_evt.wait(timeout=1.0))
+            try:
+                closed_immediately = win1.close()
+                app.processEvents()
+                self.assertFalse(closed_immediately, "Window must delay close while account worker is still running")
+                self.assertEqual(bridge1.disconnect_calls, 0)
+                self.assertTrue(win1._closing_pending)
+                self.assertIs(win1._account_worker, acct_thread)
+            finally:
+                acct_thread.release_evt.set()
+                acct_thread.wait(2000)
+
+            # Process finished signal -> deferred close now completes and disconnects bridge
+            deadline = time.monotonic() + 1.0
+            while bridge1.disconnect_calls == 0 and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            self.assertGreaterEqual(bridge1.disconnect_calls, 1)
+            self.assertFalse(win1._closing_pending)
+
+            # Case 2: Watchdog fails to stop -> window delays close and does NOT report clean exit
+            bridge2 = _ClosableBridge(disconnect_ok=False)
+            win2 = StrategyWorkbench(config_path=tmp_cfg, bridge=bridge2, auto_refresh_ms=0)
+            closed2 = win2.close()
+            app.processEvents()
+            self.assertFalse(closed2)
+            self.assertTrue(win2._closing_pending)
+            # Release watchdog block -> retry close succeeds
+            bridge2.disconnect_ok = True
+            self.assertTrue(win2.close())
+            app.processEvents()
+            self.assertFalse(win2._closing_pending)
+
+
 if __name__ == "__main__":
     unittest.main()

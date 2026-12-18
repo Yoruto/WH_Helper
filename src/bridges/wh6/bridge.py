@@ -259,8 +259,8 @@ class WH6Bridge:
     def start_watchdog(self) -> None:
         self._watchdog.start()
 
-    def stop_watchdog(self) -> None:
-        self._watchdog.stop()
+    def stop_watchdog(self, timeout: float = 2.0) -> bool:
+        return self._watchdog.stop(timeout=timeout)
 
     def reset_recovery_pause(self) -> None:
         if self._recovery.state.reconcile_required:
@@ -371,11 +371,17 @@ class WH6Bridge:
                 self._watchdog.start()
             return self.get_status()
 
-    def disconnect(self) -> None:
-        self._watchdog.stop()
-        with self._ui_lock:
+    def disconnect(self, timeout: float = 2.0) -> bool:
+        if not self._watchdog.stop(timeout=timeout):
+            return False
+        if not self._ui_lock.acquire(timeout=timeout):
+            return False
+        try:
             self._process = None
             self._executor = None
+            return True
+        finally:
+            self._ui_lock.release()
 
     def get_status(self) -> BridgeStatus:
         if self._process is None:

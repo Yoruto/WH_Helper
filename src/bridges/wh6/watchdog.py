@@ -80,11 +80,16 @@ class WH6Watchdog:
         )
         self._thread.start()
 
-    def stop(self, timeout: float = 2.0) -> None:
+    def stop(self, timeout: float = 2.0) -> bool:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
+        if self._thread is None:
+            return True
+        self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            # Preserve reference so is_running stays True and start() cannot spawn a second thread.
+            return False
+        self._thread = None
+        return True
 
     def _invoke_serialized_recovery(self) -> str:
         try:
