@@ -951,6 +951,14 @@ def run_once(
             }
         }, None
 
+    if account.positions is None:
+        return {
+            "decision": {
+                "reason": "ACCOUNT_NOT_READY",
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
     if not eff_spec.get("enabled", True):
         return {
             "decision": {

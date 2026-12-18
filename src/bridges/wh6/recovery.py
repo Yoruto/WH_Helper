@@ -131,6 +131,7 @@ class WH6RecoveryManager:
         transition_fn: Callable[..., None] = execute_ui_transition,
         now_fn: Callable[[], datetime] = lambda: datetime.now(_BEIJING),
         on_process_rebound: Callable[[Any], None] | None = None,
+        verify_account_fn: Callable[[int], bool] | None = None,
     ) -> None:
         self.config = config or RecoveryConfig()
         self.exe_path = exe_path
@@ -149,6 +150,7 @@ class WH6RecoveryManager:
         self._transition = transition_fn
         self._now = now_fn
         self._on_process_rebound = on_process_rebound
+        self._verify_account = verify_account_fn
 
         self.popup_guard = PopupGuard(self.ui_map, dismiss_fn=self._dismiss)
         self.classifier = ScreenClassifier(self.ui_map)
@@ -166,6 +168,31 @@ class WH6RecoveryManager:
         self.state.paused_reason = None
         self.state.retry_count = 0
         self.state.last_error = None
+
+    def _complete_rebound_recovery(
+        self,
+        proc: Any,
+        *,
+        action: str,
+        alert: str | None = None,
+    ) -> str:
+        self.pid = proc.pid
+        if self._on_process_rebound is not None:
+            self._on_process_rebound(proc)
+        if self._verify_account is not None:
+            try:
+                verified = bool(self._verify_account(proc.pid))
+            except (BridgeError, WH6SafetyError) as exc:
+                return self._pause(f"WH6 恢复后无法确认账户/持仓/委托状态，暂停等待人工确认: {exc}")
+            if not verified:
+                return self._pause("WH6 恢复后账户/持仓/委托状态未就绪，暂停等待人工确认")
+        self.state.healthy = True
+        self.state.retry_count = 0
+        self.state.last_error = None
+        self.state.last_action = action
+        if alert:
+            self.state.record_alert(alert)
+        return "RECOVERED"
 
     def _pause(self, reason: str, *, manual: bool = True) -> str:
         self.state.healthy = False
@@ -211,18 +238,18 @@ class WH6RecoveryManager:
                     credentials_file=self.credentials_file,
                     pid=self.pid,
                 )
-                self.pid = proc.pid
-                if self._on_process_rebound is not None:
-                    self._on_process_rebound(proc)
-                self.state.healthy = True
-                self.state.retry_count = 0
-                self.state.last_error = None
-                self.state.last_action = "RELAUNCHED_AND_LOGGED_IN"
-                self.state.record_alert("WH6 已自动重启并登录成功")
-                return "RECOVERED"
+                return self._complete_rebound_recovery(
+                    proc,
+                    action="RELAUNCHED_AND_LOGGED_IN",
+                    alert="WH6 已自动重启并登录成功",
+                )
             except BridgeError as launch_exc:
-                if launch_exc.code == "E_CAPTCHA_REQUIRED":
-                    return self._pause(f"WH6 登录需要图形验证码，等待人工介入: {launch_exc}")
+                if launch_exc.code in {
+                    "E_CAPTCHA_REQUIRED",
+                    "E_WH6_AMBIGUOUS_PROCESS",
+                    "E_WH6_ACCOUNT_MISMATCH",
+                }:
+                    return self._pause(f"WH6 自动恢复需要人工确认: {launch_exc}")
                 self.state.healthy = False
                 self.state.last_error = str(launch_exc)
                 self.state.last_action = "RELAUNCH_FAILED"
@@ -251,18 +278,22 @@ class WH6RecoveryManager:
                             self.state.last_action = "DISCONNECT_RECOVERING"
                             self.state.record_alert(f"检测到断线/会话异常，尝试恢复: {dec.reason}")
                             try:
-                                self._launch(
+                                new_proc = self._launch(
                                     exe_path=self.exe_path,
                                     credentials_file=self.credentials_file,
                                     pid=self.pid,
                                 )
-                                self.state.retry_count = 0
-                                self.state.healthy = True
-                                self.state.last_action = "RECONNECTED"
-                                return "RECOVERED"
+                                return self._complete_rebound_recovery(
+                                    new_proc,
+                                    action="RECONNECTED",
+                                )
                             except BridgeError as rec_exc:
-                                if rec_exc.code == "E_CAPTCHA_REQUIRED":
-                                    return self._pause(f"重连需要图形验证码: {rec_exc}")
+                                if rec_exc.code in {
+                                    "E_CAPTCHA_REQUIRED",
+                                    "E_WH6_AMBIGUOUS_PROCESS",
+                                    "E_WH6_ACCOUNT_MISMATCH",
+                                }:
+                                    return self._pause(f"重连需要人工确认: {rec_exc}")
                                 self.state.last_error = str(rec_exc)
                         return self._pause(f"断线恢复失败: {dec.reason}")
                     self.state.record_alert(f"收到关键交易提示: {dec.reason}")

@@ -88,7 +88,33 @@ def _find_wh6_pids() -> list[int]:
     return pids
 
 
-def verify_simulation_process(pid: int | None = None) -> WH6ProcessInfo:
+def _masked_account_matches(masked: str, expected: str) -> bool:
+    """Return True when a WH6 masked account (e.g. ``1234****78``) matches ``expected``."""
+    m = masked.strip()
+    e = expected.strip()
+    if not m or not e:
+        return False
+    if m == e:
+        return True
+    if "*" not in m:
+        return False
+    parts = [p for p in re.split(r"\*+", m) if p]
+    if not parts:
+        return False
+    prefix = m.split("*", 1)[0]
+    suffix = m.rsplit("*", 1)[-1]
+    if prefix and not e.startswith(prefix):
+        return False
+    if suffix and not e.endswith(suffix):
+        return False
+    return len(e) >= len(prefix) + len(suffix)
+
+
+def verify_simulation_process(
+    pid: int | None = None,
+    *,
+    expected_account: str | None = None,
+) -> WH6ProcessInfo:
     """Verify the target process is a running WH6 simulation terminal and return its info."""
     if pid is None:
         candidates = _find_wh6_pids()
@@ -126,11 +152,16 @@ def verify_simulation_process(pid: int | None = None) -> WH6ProcessInfo:
         raise WH6SafetyError(f'进程 {pid} 未找到带“模拟”标志与版本号的 WH6 主窗口，拒绝继续')
 
     main_hwnd, caption_text, parsed = matches[0]
+    masked_account = str(parsed['masked_account'])
+    if expected_account and not _masked_account_matches(masked_account, expected_account):
+        raise WH6SafetyError(
+            f'进程 {pid} 模拟账号 {masked_account} 与预期账号不匹配，拒绝继续'
+        )
     return WH6ProcessInfo(
         pid=pid,
         exe_path=exe_path,
         main_hwnd=main_hwnd,
         wh6_version=str(parsed['wh6_version']),
-        masked_account=str(parsed['masked_account']),
+        masked_account=masked_account,
         caption=caption_text,
     )

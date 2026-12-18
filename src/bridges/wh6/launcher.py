@@ -158,31 +158,73 @@ def launch_and_login_wh6(
     timeout: float = 45.0,
 ) -> WH6ProcessInfo:
     """Ensure WH6 simulation terminal is running and logged in."""
-    try:
-        return verify_simulation_process(pid)
-    except WH6SafetyError:
-        pass
+    creds: WH6Credentials | None = None
+    cred_path = Path(credentials_file)
+    if cred_path.exists():
+        creds = load_wh6_credentials(cred_path)
 
-    creds = load_wh6_credentials(credentials_file)
+    expected_acct = creds.wh6_account if creds is not None else None
+    try:
+        return verify_simulation_process(pid, expected_account=expected_acct)
+    except WH6SafetyError as exc:
+        if "不匹配" in str(exc):
+            raise BridgeError(str(exc), code="E_WH6_ACCOUNT_MISMATCH") from exc
+
+    if creds is None:
+        creds = load_wh6_credentials(cred_path)
+    expected_acct = creds.wh6_account
+
     exe = Path(exe_path)
     if not exe.exists():
         raise BridgeError(f"WH6 executable not found: {exe}", code="E_WH6_EXE_NOT_FOUND")
 
     existing_pids = _find_wh6_pids()
-    if not existing_pids:
-        subprocess.Popen([str(exe)], cwd=str(exe.parent))
+    target_pid: int | None
+    if pid is not None and pid in existing_pids:
+        # Original process is still alive (logged out / disconnected) -> operate on it, do not spawn a duplicate.
+        target_pid = pid
+    else:
+        # Original PID is dead/absent -> rediscover candidate process or spawn a fresh one.
+        if len(existing_pids) > 1:
+            raise BridgeError(
+                f"发现多个 mytrader_wh.exe 候选进程 {existing_pids}，无法唯一确认目标终端，请人工确认",
+                code="E_WH6_AMBIGUOUS_PROCESS",
+            )
+        if len(existing_pids) == 1:
+            target_pid = existing_pids[0]
+        else:
+            subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            target_pid = None
 
     deadline = time.monotonic() + timeout
     login_submitted = False
     last_hotkey_at = 0.0
 
     while time.monotonic() < deadline:
-        try:
-            return verify_simulation_process(pid)
-        except WH6SafetyError:
-            pass
+        live_pids = _find_wh6_pids()
+        if target_pid is not None:
+            if target_pid in live_pids:
+                pids = [target_pid]
+            else:
+                target_pid = None
+                pids = live_pids
+        else:
+            pids = live_pids
 
-        pids = [pid] if pid is not None else _find_wh6_pids()
+        if target_pid is None and len(pids) > 1:
+            raise BridgeError(
+                f"发现多个 mytrader_wh.exe 候选进程 {pids}，无法唯一确认目标终端，请人工确认",
+                code="E_WH6_AMBIGUOUS_PROCESS",
+            )
+
+        verify_pid = target_pid if target_pid is not None else (pids[0] if len(pids) == 1 else None)
+        if verify_pid is not None:
+            try:
+                return verify_simulation_process(verify_pid, expected_account=expected_acct)
+            except WH6SafetyError as exc:
+                if "不匹配" in str(exc):
+                    raise BridgeError(str(exc), code="E_WH6_ACCOUNT_MISMATCH") from exc
+
         wins = _enum_visible_windows(pids)
         _handle_prompt_dialogs(wins)
 

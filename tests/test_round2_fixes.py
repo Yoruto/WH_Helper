@@ -16,10 +16,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from bridges.mock import MockBridge
 from bridges.wh6.bridge import WH6Bridge, map_wh6_order_status, normalize_wh6_orders
 from bridges.wh6.executor import ExecutionResult as WH6ExecResult, WH6Executor
-from bridges.wh6.guard import WH6ProcessInfo
+from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, verify_simulation_process
+from bridges.wh6.launcher import WH6Credentials, launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6RawSnapshot
+from bridges.wh6.recovery import RecoveryConfig
+from bridges.wh6.ui_tree import DialogObservation
 from contracts import (
     AccountSnapshot,
+    BridgeError,
     ExecutionResult,
     Order,
     OrderIntent,
@@ -762,6 +766,246 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
                 self.assertEqual(bridge.submitted_intents[0].side, "SELL")
                 self.assertEqual(bridge.submitted_intents[0].offset, "CLOSE_TODAY")
                 self.assertEqual(bridge.submitted_intents[0].quantity, 3)
+
+
+class Fix02StalePidAndRecoveryTests(unittest.TestCase):
+    """FIX-02: Real Launcher PID rediscovery, identity/account guard, disconnect rebind & post-recovery sync."""
+
+    def test_t02_01_dead_pid_rediscovers_new_pid_through_real_launcher_and_rebinds_all(self) -> None:
+        bridge = WH6Bridge(
+            pid=1001,
+            dry_run=True,
+            recovery_config=RecoveryConfig(enabled=True, non_trading_silent=False, retry_cooldown_seconds=0.0),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(1001))
+        old_executor = bridge._executor
+
+        state = {"pids": [], "launched": False, "verify_calls": []}
+
+        class _DummyPopen:
+            pid = 2002
+
+        def _fake_popen(*_args, **_kwargs):
+            state["launched"] = True
+            state["pids"] = [2002]
+            return _DummyPopen()
+
+        def _fake_verify(pid=None, *, expected_account=None):
+            state["verify_calls"].append((pid, expected_account))
+            if pid == 1001:
+                raise WH6SafetyError("process 1001 exited")
+            if state["launched"] and pid in (None, 2002):
+                return _fake_proc(2002, masked_account="1234****78")
+            raise WH6SafetyError("not ready")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "mytrader_wh.exe"
+            fake_exe.write_bytes(b"MZ")
+            cred_file = Path(tmp) / "creds.json"
+            cred_file.write_text('{"wh6_account": "12345678", "wh6_password": "secret"}', encoding="utf-8")
+            bridge._recovery.exe_path = str(fake_exe)
+            bridge._recovery.credentials_file = str(cred_file)
+            bridge._recovery._verify = lambda _pid: (_ for _ in ()).throw(WH6SafetyError("1001 exited"))
+            bridge._recovery._launch = lambda **kw: launch_and_login_wh6(**kw, timeout=0.15)
+            bridge._recovery._verify_account = lambda _pid: True
+
+            with (
+                patch("bridges.wh6.launcher.verify_simulation_process", side_effect=_fake_verify),
+                patch("bridges.wh6.launcher._find_wh6_pids", side_effect=lambda: list(state["pids"])),
+                patch("bridges.wh6.launcher.subprocess.Popen", side_effect=_fake_popen) as popen_mock,
+                patch("bridges.wh6.launcher._enum_visible_windows", return_value=[]),
+                patch("bridges.wh6.launcher.time.sleep"),
+            ):
+                outcome = bridge._recovery.recover_step()
+
+        self.assertEqual(outcome, "RECOVERED")
+        self.assertEqual(popen_mock.call_count, 1)
+        self.assertEqual(bridge.pid, 2002)
+        self.assertEqual(bridge._recovery.pid, 2002)
+        assert bridge._process is not None and bridge._executor is not None
+        self.assertEqual(bridge._process.pid, 2002)
+        self.assertEqual(bridge._executor.pid, 2002)
+        self.assertIsNot(bridge._executor, old_executor)
+
+    def test_t02_02_alive_logged_out_pid_reuses_process_without_spawning_duplicate(self) -> None:
+        verify_attempts = {"n": 0}
+
+        def _fake_verify(pid=None, *, expected_account=None):
+            verify_attempts["n"] += 1
+            if pid != 1001:
+                raise AssertionError(f"Expected existing alive pid 1001, got {pid}")
+            if verify_attempts["n"] >= 3:
+                return _fake_proc(1001, masked_account="1234****78")
+            raise WH6SafetyError("not logged in yet")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "mytrader_wh.exe"
+            fake_exe.write_bytes(b"MZ")
+            cred_file = Path(tmp) / "creds.json"
+            cred_file.write_text('{"wh6_account": "12345678", "wh6_password": "secret"}', encoding="utf-8")
+
+            with (
+                patch("bridges.wh6.launcher.verify_simulation_process", side_effect=_fake_verify),
+                patch("bridges.wh6.launcher._find_wh6_pids", return_value=[1001]),
+                patch("bridges.wh6.launcher.subprocess.Popen") as popen_mock,
+                patch("bridges.wh6.launcher._enum_visible_windows", return_value=[]),
+                patch("bridges.wh6.launcher.time.sleep"),
+            ):
+                proc = launch_and_login_wh6(
+                    exe_path=fake_exe,
+                    credentials_file=cred_file,
+                    pid=1001,
+                    timeout=5.0,
+                )
+
+        self.assertEqual(proc.pid, 1001)
+        self.assertEqual(popen_mock.call_count, 0)
+
+    def test_t02_03_disconnect_recovery_rebinds_new_pid_across_bridge_and_executor(self) -> None:
+        bridge = WH6Bridge(
+            pid=1001,
+            dry_run=True,
+            recovery_config=RecoveryConfig(enabled=True, non_trading_silent=False, retry_cooldown_seconds=0.0),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(1001))
+        old_executor = bridge._executor
+
+        disconnect_dlg = DialogObservation(
+            hwnd=777,
+            title="警告",
+            class_name="#32770",
+            body_texts=("交易服务器连接断开，请重新登录",),
+            buttons={"确定": 1},
+        )
+        bridge._recovery._verify = lambda _pid: _fake_proc(1001)
+        bridge._recovery._collect_dialogs = lambda _pid: [disconnect_dlg]
+        bridge._recovery._dismiss = lambda _dlg, _btn: True
+        bridge._recovery._launch = lambda **_kw: _fake_proc(2002)
+        bridge._recovery._verify_account = lambda _pid: True
+
+        outcome = bridge._recovery.recover_step()
+        self.assertEqual(outcome, "RECOVERED")
+        self.assertEqual(bridge.pid, 2002)
+        self.assertEqual(bridge._recovery.pid, 2002)
+        assert bridge._process is not None and bridge._executor is not None
+        self.assertEqual(bridge._process.pid, 2002)
+        self.assertEqual(bridge._executor.pid, 2002)
+        self.assertIsNot(bridge._executor, old_executor)
+
+    def test_t02_04_ambiguous_candidates_or_account_mismatch_pauses_and_blocks_orders(self) -> None:
+        # Case A: multiple mytrader_wh.exe candidates after old PID died -> E_WH6_AMBIGUOUS_PROCESS & pause
+        bridge = WH6Bridge(
+            pid=1001,
+            dry_run=True,
+            recovery_config=RecoveryConfig(enabled=True, non_trading_silent=False, retry_cooldown_seconds=0.0),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(1001))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "mytrader_wh.exe"
+            fake_exe.write_bytes(b"MZ")
+            cred_file = Path(tmp) / "creds.json"
+            cred_file.write_text('{"wh6_account": "12345678", "wh6_password": "secret"}', encoding="utf-8")
+            bridge._recovery.exe_path = str(fake_exe)
+            bridge._recovery.credentials_file = str(cred_file)
+            bridge._recovery._verify = lambda _pid: (_ for _ in ()).throw(WH6SafetyError("1001 gone"))
+            bridge._recovery._launch = lambda **kw: launch_and_login_wh6(**kw, timeout=0.15)
+
+            with (
+                patch("bridges.wh6.launcher.verify_simulation_process", side_effect=WH6SafetyError("no")),
+                patch("bridges.wh6.launcher._find_wh6_pids", return_value=[2002, 2003]),
+                patch("bridges.wh6.launcher.subprocess.Popen") as popen_mock,
+            ):
+                outcome = bridge._recovery.recover_step()
+
+        self.assertEqual(outcome, "PAUSED")
+        self.assertTrue(bridge._recovery.state.paused)
+        self.assertTrue(bridge._recovery.state.requires_manual)
+        self.assertEqual(popen_mock.call_count, 0)
+        with self.assertRaises(BridgeError) as ctx:
+            bridge.submit_order(OrderIntent(contract="SHFE.rb2701", side="BUY", offset="OPEN", quantity=1))
+        self.assertEqual(ctx.exception.code, "E_WH6_PAUSED")
+
+        # Case B: account mismatch rejected by guard
+        with (
+            patch("bridges.wh6.guard.psutil.Process") as proc_cls,
+            patch("bridges.wh6.guard.win32gui.EnumWindows") as enum_mock,
+            patch("bridges.wh6.guard.win32process.GetWindowThreadProcessId", return_value=(1, 2002)),
+            patch("bridges.wh6.guard.win32gui.IsWindowVisible", return_value=True),
+            patch(
+                "bridges.wh6.guard.read_window_text",
+                return_value="文华财经wh6 ver6.8.964 模拟 9999****00",
+            ),
+        ):
+            proc_cls.return_value.exe.return_value = r"D:\wh6模拟版\mytrader_wh.exe"
+            enum_mock.side_effect = lambda cb, _: cb(12345, None)
+            with self.assertRaises(WH6SafetyError):
+                verify_simulation_process(2002, expected_account="12345678")
+
+    def test_t02_05_post_recovery_requires_readable_account_and_reconcile_before_entry(self) -> None:
+        # Part 1: Bridge recovery keeps paused if account/positions/orders cannot be verified after relaunch
+        bridge = WH6Bridge(
+            pid=1001,
+            dry_run=True,
+            recovery_config=RecoveryConfig(enabled=True, non_trading_silent=False, retry_cooldown_seconds=0.0),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(1001))
+        bridge._recovery._verify = lambda _pid: (_ for _ in ()).throw(WH6SafetyError("exited"))
+        bridge._recovery._launch = lambda **_kw: _fake_proc(2002)
+        bridge._recovery._verify_account = lambda _pid: False
+
+        outcome = bridge._recovery.recover_step()
+        self.assertEqual(outcome, "PAUSED")
+        self.assertTrue(bridge._recovery.state.paused)
+        self.assertFalse(bridge.get_status().ready)
+
+        # Part 2: Strategy Core refuses new entry when account.positions is None (unreconciled snapshot)
+        mock_bridge = MockBridge(auto_fill=True)
+        mock_bridge.connect()
+        st = default_symbol_state()
+        spec = {
+            "contract_id": "SHFE.rb2701",
+            "tick_size": "1",
+            "multiplier": "10",
+            "open_offset": "10",
+            "stop_offset": "5",
+            "profit_offset": "20",
+            "order_volume": 1,
+        }
+        session = SessionWindow(
+            trading_day="2026-12-18",
+            session_open="2026-12-18T09:00:00+08:00",
+            session_close="2026-12-18T15:00:00+08:00",
+            is_opening_session=True,
+            force_close_at_end=True,
+        )
+        unreadable_acct = AccountSnapshot(
+            captured_at="2026-12-18T10:00:00+08:00",
+            equity=Decimal("1000000"),
+            available=Decimal("850000"),
+            risk_ratio=Decimal("0.15"),
+            positions=None,
+            orders=None,
+            trades=None,
+        )
+        out, res = run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.rb2701", 3520.0),
+            account=unreadable_acct,
+            frame={"wall_time": "2026-12-18T10:00:00+08:00"},
+            spec=spec,
+            settings={"block_trading_breaks": False, "geometry_filter_enabled": False},
+            bridge=mock_bridge,
+            session_window=session,
+            contract_id="SHFE.rb2701",
+        )
+        self.assertEqual(out["decision"]["reason"], "ACCOUNT_NOT_READY")
+        self.assertIsNone(res)
+        self.assertEqual(len(mock_bridge.submitted_intents), 0)
 
 
 if __name__ == "__main__":

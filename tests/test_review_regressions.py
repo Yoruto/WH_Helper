@@ -303,6 +303,7 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
         # Simulate process crash -> launch returns new PID 2002
         bridge._recovery._verify = lambda _pid: (_ for _ in ()).throw(WH6SafetyError("process exited"))
         bridge._recovery._launch = lambda **_kw: _fake_proc(2002)
+        bridge._recovery._verify_account = lambda _pid: True
 
         outcome = bridge._recovery.recover_step()
         self.assertEqual(outcome, "RECOVERED")

@@ -240,6 +240,7 @@ class WH6Bridge:
             credentials_file=self.credentials_file,
             pid=self.pid,
             on_process_rebound=self._bind_process,
+            verify_account_fn=self._verify_recovered_account,
         )
         self._watchdog = WH6Watchdog(
             recovery=self._recovery,
@@ -296,6 +297,15 @@ class WH6Bridge:
         self.pid = proc.pid
         self._recovery.pid = proc.pid
         self._executor = WH6Executor(proc.pid)
+
+    def _verify_recovered_account(self, pid: int) -> bool:
+        """Confirm recovered WH6 process exposes readable account positions and orders."""
+        try:
+            snap = read_account_snapshot(pid)
+        except WH6SafetyError:
+            return False
+        self._process = snap.process
+        return snap.positions is not None and snap.orders is not None
 
     def _handle_operation_timeout(self, op_name: str, elapsed: float) -> str:
         """Isolate bridge when a UI operation hangs holding WH6_UI_LOCK so callers fail fast."""
