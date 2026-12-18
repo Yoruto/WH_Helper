@@ -26,6 +26,8 @@ class SessionWindow:
     force_close_at_end: bool
     from_calendar: bool = False
     is_break: bool = False
+    calendar_status: str = "DEFAULT"
+    trading_day_confirmed: bool = True
 
 
 def _contract_prefix(contract_id: str) -> str:
@@ -93,6 +95,8 @@ def resolve_session_window(
                         force_close_at_end=bool(rec["force_close_at_end"]),
                         from_calendar=True,
                         is_break=False,
+                        calendar_status="COMPLETE",
+                        trading_day_confirmed=True,
                     )
                 # Authoritative calendar covers this contract & timestamp and confirms market is closed/break.
                 next_rec = q.get("next_session")
@@ -107,6 +111,8 @@ def resolve_session_window(
                         force_close_at_end=bool(next_rec["force_close_at_end"]),
                         from_calendar=True,
                         is_break=True,
+                        calendar_status="COMPLETE",
+                        trading_day_confirmed=False,
                     )
                 return SessionWindow(
                     trading_day=bj_now.strftime("%Y-%m-%d"),
@@ -116,7 +122,22 @@ def resolve_session_window(
                     force_close_at_end=False,
                     from_calendar=True,
                     is_break=True,
+                    calendar_status="COMPLETE",
+                    trading_day_confirmed=False,
                 )
+            # Calendar was provided, but coverage is incomplete/unknown: NEVER fall back to heuristic open trading.
+            unknown_reason = str((q.get("reasons") or ["CALENDAR_COVERAGE_UNKNOWN"])[0])
+            return SessionWindow(
+                trading_day=bj_now.strftime("%Y-%m-%d"),
+                session_open=bj_now.isoformat(),
+                session_close=bj_now.isoformat(),
+                is_opening_session=False,
+                force_close_at_end=False,
+                from_calendar=True,
+                is_break=True,
+                calendar_status=unknown_reason,
+                trading_day_confirmed=False,
+            )
         elif hasattr(calendar, "session_for"):
             rec = calendar.session_for(contract_id, utc_now)
             if rec is not None:
@@ -159,6 +180,8 @@ def resolve_session_window(
             force_close_at_end=False,
             from_calendar=False,
             is_break=is_holiday_or_weekend_open,
+            calendar_status="DEFAULT",
+            trading_day_confirmed=not is_holiday_or_weekend_open,
         )
 
     is_cffex = exchange == "CFFEX" or prefix in _CFFEX_PREFIXES
@@ -166,14 +189,21 @@ def resolve_session_window(
     open_dt = datetime(bj_now.year, bj_now.month, bj_now.day, open_hour, open_minute, tzinfo=_BEIJING)
     close_dt = datetime(bj_now.year, bj_now.month, bj_now.day, 15, 0, tzinfo=_BEIJING)
     is_non_trading_day = bj_now.date().weekday() >= 5 or bj_now.date() in holiday_set
+    effective_day = (
+        next_china_trading_day(bj_now.date(), holidays=holiday_set).isoformat()
+        if is_non_trading_day
+        else day_str
+    )
     return SessionWindow(
-        trading_day=day_str,
+        trading_day=effective_day,
         session_open=open_dt.isoformat(),
         session_close=close_dt.isoformat(),
         is_opening_session=True,
         force_close_at_end=True,
         from_calendar=False,
         is_break=is_non_trading_day,
+        calendar_status="DEFAULT",
+        trading_day_confirmed=not is_non_trading_day,
     )
 
 

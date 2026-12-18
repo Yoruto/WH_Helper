@@ -224,12 +224,19 @@ def _effective_spec(spec: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _roll_day_if_needed(state: dict[str, Any], trading_day: str) -> None:
+def _roll_day_if_needed(
+    state: dict[str, Any],
+    trading_day: str | None,
+    *,
+    allow_reset: bool = True,
+) -> None:
+    if not allow_reset or not trading_day:
+        return
     prev_day = state.get("trading_day")
     if prev_day is None:
         state["trading_day"] = trading_day
         return
-    if prev_day == trading_day:
+    if trading_day <= prev_day:
         return
     state["trading_day"] = trading_day
     state["last_signal_bar"] = None
@@ -660,8 +667,13 @@ def run_once(
     eff_open = session_open or session.session_open
     eff_close = session_close or session.session_close
     is_night = is_night_session(datetime.fromisoformat(eff_open))
+    calendar_unknown = session.from_calendar and session.calendar_status != "COMPLETE"
+    in_break = session.is_break or (
+        not session.from_calendar and is_in_trading_break(target_contract, wall_dt)
+    )
+    can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
 
-    _roll_day_if_needed(state, session.trading_day)
+    _roll_day_if_needed(state, session.trading_day, allow_reset=can_roll_day)
 
     if snapshot is not None:
         tick = snapshot_to_dsv_tick(snapshot, tick_size=eff_spec.get("tick_size"))
@@ -683,7 +695,7 @@ def run_once(
     if not tick.get("native_time"):
         tick["native_time"] = wall_dt.isoformat()
 
-    if snapshot is not None:
+    if snapshot is not None and not in_break and not calendar_unknown:
         _update_night_reference(state, tick, eff_open, eff_close, trading_day=session.trading_day)
 
     market = build_market_context(
@@ -698,17 +710,24 @@ def run_once(
         pending_margin=pending_margin,
         symbol_margin=symbol_margin,
     )
+    reconcile_day = state.get("trading_day") or session.trading_day
     reconcile_warnings = reconcile_symbol_state(
         state,
         target_contract,
         account,
-        trading_day=session.trading_day,
+        trading_day=reconcile_day,
     )
 
-    if eff_settings.get("block_trading_breaks", True) and (
-        session.is_break
-        or (not session.from_calendar and is_in_trading_break(target_contract, wall_dt))
-    ):
+    if calendar_unknown:
+        return {
+            "decision": {
+                "reason": "CALENDAR_COVERAGE_UNKNOWN",
+                "calendar_status": session.calendar_status,
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
+    if eff_settings.get("block_trading_breaks", True) and in_break:
         return {
             "decision": {
                 "reason": "TRADING_BREAK",

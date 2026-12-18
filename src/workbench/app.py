@@ -249,7 +249,13 @@ class StrategyWorkbench(QMainWindow):
         self.config.setdefault("symbols", [])
         self.pid = pid
         self._market_feed = market_feed
-        self._calendar = calendar or self._load_configured_calendar()
+        self._calendar_diagnostic: str = "未配置 (使用默认中国期货时段)"
+        self._calendar_load_failed: bool = False
+        if calendar is not None:
+            self._calendar: TradingCalendar | None = calendar
+            self._calendar_diagnostic = f"外部注入: {calendar.calendar_id} ({calendar.calendar_version}, complete={calendar.is_complete})"
+        else:
+            self._calendar = self._load_configured_calendar()
         self._auto_refresh_ms = auto_refresh_ms
         self._worker: _EngineWorker | None = None
         self._account_worker: _AccountRefreshWorker | None = None
@@ -274,6 +280,8 @@ class StrategyWorkbench(QMainWindow):
         self._populate_symbols_table()
         self._refresh_session_table()
         self._refresh_diagnostics()
+        if self._calendar_load_failed:
+            self.append_log(f"[ERROR] 交易日历{self._calendar_diagnostic}，已拒绝将未知日历视为可交易时段")
         self.refresh_account_snapshot()
 
         self._refresh_timer = QTimer(self)
@@ -286,20 +294,43 @@ class StrategyWorkbench(QMainWindow):
         self._clock_timer.start(1000)
         self._update_clock()
 
+    @staticmethod
+    def _invalid_calendar_sentinel() -> TradingCalendar:
+        return TradingCalendar.from_record(
+            {
+                "schema_version": "TRADING_CALENDAR/1",
+                "calendar_id": "configured-calendar-load-failed",
+                "calendar_version": "invalid",
+                "complete": False,
+                "coverage_from_utc": "2000-01-01T00:00:00Z",
+                "coverage_to_utc": "2000-01-02T00:00:00Z",
+                "contracts": [],
+            }
+        )
+
     def _load_configured_calendar(self) -> TradingCalendar | None:
         cal_file = self.config.get("calendar_file")
         if not cal_file:
+            self._calendar_diagnostic = "未配置 (使用默认中国期货时段)"
+            self._calendar_load_failed = False
             return None
         path = Path(str(cal_file))
         if not path.is_absolute():
             path = (self.config_path.parent / path).resolve()
         if not path.exists():
-            return None
+            self._calendar_load_failed = True
+            self._calendar_diagnostic = f"加载失败: 文件不存在 ({path})"
+            return self._invalid_calendar_sentinel()
         try:
             record = json.loads(path.read_text(encoding="utf-8-sig"))
-            return TradingCalendar.from_record(record)
-        except Exception:
-            return None
+            cal = TradingCalendar.from_record(record)
+            self._calendar_load_failed = False
+            self._calendar_diagnostic = f"已加载: {cal.calendar_id} ({cal.calendar_version}, complete={cal.is_complete})"
+            return cal
+        except Exception as exc:
+            self._calendar_load_failed = True
+            self._calendar_diagnostic = f"加载失败: {exc} ({path})"
+            return self._invalid_calendar_sentinel()
 
     def _build_ui(self, *, default_bridge: str) -> None:
         panel = QWidget()
@@ -1032,6 +1063,7 @@ class StrategyWorkbench(QMainWindow):
             ("行情前置 (ctp_front)", str(self.config.get("ctp_front", "--"))),
             ("Broker ID", str(self.config.get("broker_id", "--"))),
             ("状态文件 (state_file)", str(self.config.get("state_file", ".local/wh6-bridge/state.json"))),
+            ("交易日历状态", self._calendar_diagnostic),
             ("行情引擎状态", str(self._last_feed_status)),
             ("WH6 自动恢复配置", json.dumps(wh6_cfg.get("recovery", {}), ensure_ascii=False)),
         ]

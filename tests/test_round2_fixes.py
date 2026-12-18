@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -34,7 +36,7 @@ from contracts import (
 from strategy_core.market.market_data import normalize_ctp_depth
 from strategy_core.runtime import run_once
 from strategy_core.runtime.runner import _record_order_outcome
-from strategy_core.scheduling import SessionWindow
+from strategy_core.scheduling import SessionWindow, TradingCalendar, resolve_session_window
 from strategy_core.state import StateStore, default_symbol_state, reconcile_symbol_state
 
 _BJ = timezone(timedelta(hours=8))
@@ -1278,6 +1280,369 @@ class Fix03WatchdogAndIsolationTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             bridge._watchdog.probe_once()
         self.assertEqual(calls, 1)
+
+
+class Fix05TradingDayAndCalendarTests(unittest.TestCase):
+    """FIX-05: Prevent trading-day rollback, premature break reset, and silent calendar fallback."""
+
+    def _spec(self) -> dict:
+        return {
+            "contract_id": "SHFE.au2702",
+            "tick_size": "0.02",
+            "multiplier": "1000",
+            "open_offset": "10",
+            "stop_offset": "5",
+            "profit_offset": "20",
+            "order_volume": 1,
+        }
+
+    def test_t05_01_friday_night_saturday_morning_monday_day_never_rolls_back(self) -> None:
+        bridge = MockBridge(auto_fill=True)
+        bridge.connect()
+        st = default_symbol_state()
+        spec = self._spec()
+
+        # 1) Friday night 2026-12-18 21:05 -> trading_day 2026-12-21
+        fri_dt = datetime(2026, 12, 18, 21, 5, tzinfo=_BJ)
+        run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.au2702", 600.0, time_str="21:05:00", day="20261218"),
+            account=bridge.get_account(),
+            frame={"wall_time": fri_dt.isoformat()},
+            spec=spec,
+            settings={"block_trading_breaks": True, "geometry_filter_enabled": True},
+            bridge=bridge,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(st["trading_day"], "2026-12-21")
+        st["day_stop"] = True
+        st["day_stop_reason"] = "测试保留风控状态"
+        st["stop_streak"] = 2
+        st["net_loss"] = "10"
+
+        # 2) Saturday early morning 2026-12-19 01:05 -> still 2026-12-21
+        sat_early = datetime(2026, 12, 19, 1, 5, tzinfo=_BJ)
+        run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.au2702", 602.0, time_str="01:05:00", day="20261219"),
+            account=bridge.get_account(),
+            frame={"wall_time": sat_early.isoformat()},
+            spec=spec,
+            settings={"block_trading_breaks": True},
+            bridge=bridge,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(st["trading_day"], "2026-12-21")
+        self.assertIsNotNone(st["night_reference"])
+        self.assertFalse(st["night_reference"]["complete"])
+
+        # 3) Saturday morning 2026-12-19 09:00 (forced clock task while pending order filled on broker)
+        st["pending_order"] = {
+            "order_id": "ORD-SAT-1",
+            "native_id": "ORD-SAT-1",
+            "client_order_id": "cli-sat-1",
+            "effect": "OPEN",
+            "direction": "LONG",
+            "original_qty": 1,
+            "filled_qty": 0,
+            "target": {"direction": "LONG", "theory": "602", "stop": "5", "profit": "20"},
+        }
+        sat_morning = datetime(2026, 12, 19, 9, 0, tzinfo=_BJ)
+        acct_with_fill = AccountSnapshot(
+            captured_at=sat_morning.isoformat(),
+            equity=Decimal("1000000"),
+            available=Decimal("850000"),
+            risk_ratio=Decimal("0.15"),
+            positions=[Position(contract="SHFE.au2702", direction="LONG", today_qty=1, yesterday_qty=0, total_qty=1)],
+            orders=[
+                Order(
+                    order_id="ORD-SAT-1",
+                    contract="SHFE.au2702",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    filled_quantity=1,
+                    status=OrderStatus.FILLED,
+                )
+            ],
+            trades=[],
+        )
+        out_sat, res_sat = run_once(
+            state=st,
+            snapshot=None,
+            account=acct_with_fill,
+            frame={"wall_time": sat_morning.isoformat()},
+            spec=spec,
+            settings={"block_trading_breaks": True},
+            bridge=bridge,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(out_sat["decision"]["reason"], "TRADING_BREAK")
+        self.assertIsNone(res_sat)
+        # Trading day and risk/night_reference MUST NOT roll back or reset!
+        self.assertEqual(st["trading_day"], "2026-12-21")
+        self.assertTrue(st["day_stop"])
+        self.assertEqual(st["stop_streak"], 2)
+        self.assertEqual(st["net_loss"], "10")
+        self.assertIsNotNone(st["night_reference"])
+        self.assertFalse(st["night_reference"]["complete"])
+        # Reconciliation STILL ran during break and reconciled the filled order & position!
+        self.assertIsNone(st["pending_order"])
+        self.assertIsNotNone(st["position"])
+        self.assertEqual(st["position"]["owned"], 1)
+
+        # 4) Monday morning 2026-12-21 09:05 -> still 2026-12-21, night_reference preserved and now complete
+        st["position"] = None
+        mon_day = datetime(2026, 12, 21, 9, 5, tzinfo=_BJ)
+        run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.au2702", 603.0, time_str="09:05:00", day="20261221"),
+            account=bridge.get_account(),
+            frame={"wall_time": mon_day.isoformat()},
+            spec=spec,
+            settings={"block_trading_breaks": True},
+            bridge=bridge,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(st["trading_day"], "2026-12-21")
+        self.assertTrue(st["day_stop"])
+        self.assertIsNotNone(st["night_reference"])
+        self.assertTrue(st["night_reference"]["complete"])
+
+    def test_t05_02_normal_consecutive_trading_day_resets_once(self) -> None:
+        bridge = MockBridge(auto_fill=True)
+        bridge.connect()
+        st = default_symbol_state()
+        spec = self._spec()
+
+        d1 = datetime(2026, 12, 16, 10, 0, tzinfo=_BJ)
+        run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.au2702", 600.0, time_str="10:00:00", day="20261216"),
+            account=bridge.get_account(),
+            frame={"wall_time": d1.isoformat()},
+            spec=spec,
+            settings={"block_trading_breaks": True},
+            bridge=bridge,
+            contract_id="SHFE.au2702",
+        )
+        st["day_stop"] = True
+        st["stop_streak"] = 2
+        st["target_count"] = 3
+
+        # Next trading day 2026-12-17 resets daily state
+        d2 = datetime(2026, 12, 17, 9, 5, tzinfo=_BJ)
+        run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.au2702", 600.0, time_str="09:05:00", day="20261217"),
+            account=bridge.get_account(),
+            frame={"wall_time": d2.isoformat()},
+            spec=spec,
+            settings={"block_trading_breaks": True},
+            bridge=bridge,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(st["trading_day"], "2026-12-17")
+        self.assertFalse(st["day_stop"])
+        self.assertEqual(st["stop_streak"], 0)
+        self.assertEqual(st["target_count"], 0)
+
+        # Second call on the same day does NOT reset again
+        st["target_count"] = 1
+        d2_b = datetime(2026, 12, 17, 9, 10, tzinfo=_BJ)
+        run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.au2702", 600.0, time_str="09:10:00", day="20261217"),
+            account=bridge.get_account(),
+            frame={"wall_time": d2_b.isoformat()},
+            spec=spec,
+            settings={"block_trading_breaks": True},
+            bridge=bridge,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(st["target_count"], 1)
+
+    def test_t05_03_authoritative_calendar_closed_break_does_not_roll_day_prematurely(self) -> None:
+        cal = TradingCalendar.from_record(
+            {
+                "schema_version": "TRADING_CALENDAR/1",
+                "calendar_id": "cal-break-test",
+                "calendar_version": "v1",
+                "complete": True,
+                "coverage_from_utc": "2026-12-18T00:00:00Z",
+                "coverage_to_utc": "2026-12-22T00:00:00Z",
+                "contracts": [
+                    {
+                        "contract_id": "SHFE.au2702",
+                        "sessions": [
+                            {
+                                "session_id": "fri-day",
+                                "trading_day": "2026-12-18",
+                                "open_utc": "2026-12-18T01:00:00Z",
+                                "close_utc": "2026-12-18T07:00:00Z",
+                                "is_opening_session": True,
+                                "force_close_at_end": True,
+                            },
+                            {
+                                "session_id": "fri-night",
+                                "trading_day": "2026-12-21",
+                                "open_utc": "2026-12-18T13:00:00Z",
+                                "close_utc": "2026-12-18T18:30:00Z",
+                                "is_opening_session": True,
+                                "force_close_at_end": False,
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+        bridge = MockBridge(auto_fill=True)
+        bridge.connect()
+        st = default_symbol_state()
+        st["trading_day"] = "2026-12-18"
+        st["day_stop"] = True
+        st["net_loss"] = "15"
+
+        # Friday 16:00 BJ (08:00 UTC) is closed break before Friday night (2026-12-21)
+        fri_break = datetime(2026, 12, 18, 16, 0, tzinfo=_BJ)
+        out, res = run_once(
+            state=st,
+            snapshot=None,
+            account=bridge.get_account(),
+            frame={"wall_time": fri_break.isoformat()},
+            spec=self._spec(),
+            settings={"block_trading_breaks": True},
+            bridge=bridge,
+            calendar=cal,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(out["decision"]["reason"], "TRADING_BREAK")
+        self.assertIsNone(res)
+        self.assertEqual(st["trading_day"], "2026-12-18")
+        self.assertTrue(st["day_stop"])
+        self.assertEqual(st["net_loss"], "15")
+
+    def test_t05_04_unknown_coverage_and_broken_calendar_file_diagnose_and_block_entry(self) -> None:
+        # Part A: Out-of-coverage calendar MUST NOT fall back to heuristic open trading
+        cal = TradingCalendar.from_record(
+            {
+                "schema_version": "TRADING_CALENDAR/1",
+                "calendar_id": "short-cal",
+                "calendar_version": "v1",
+                "complete": True,
+                "coverage_from_utc": "2026-12-15T00:00:00Z",
+                "coverage_to_utc": "2026-12-16T00:00:00Z",
+                "contracts": [],
+            }
+        )
+        out_of_cov = datetime(2026, 12, 18, 10, 0, tzinfo=_BJ)
+        sw = resolve_session_window("SHFE.au2702", out_of_cov, calendar=cal)
+        self.assertTrue(sw.from_calendar)
+        self.assertTrue(sw.is_break)
+        self.assertFalse(sw.trading_day_confirmed)
+        self.assertIn(sw.calendar_status, {"CONTRACT_COVERAGE_UNKNOWN", "CALENDAR_COVERAGE_UNKNOWN", "CALENDAR_INCOMPLETE"})
+
+        bridge = MockBridge(auto_fill=True)
+        bridge.connect()
+        st = default_symbol_state()
+        st["trading_day"] = "2026-12-17"
+        st["day_stop"] = True
+        out, res = run_once(
+            state=st,
+            snapshot=_make_quote("SHFE.au2702", 620.0, time_str="10:00:00", day="20261218"),
+            account=bridge.get_account(),
+            frame={"wall_time": out_of_cov.isoformat()},
+            spec=self._spec(),
+            settings={"block_trading_breaks": False, "geometry_filter_enabled": False},
+            bridge=bridge,
+            calendar=cal,
+            contract_id="SHFE.au2702",
+        )
+        self.assertEqual(out["decision"]["reason"], "CALENDAR_COVERAGE_UNKNOWN")
+        self.assertIsNone(res)
+        self.assertEqual(st["trading_day"], "2026-12-17")
+        self.assertTrue(st["day_stop"])
+        self.assertEqual(len(bridge.submitted_intents), 0)
+
+        # Part B: Workbench configured with missing/malformed calendar_file exposes visible diagnostic and fail-closed calendar
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication
+            from workbench import StrategyWorkbench
+        except ImportError:
+            return
+        _app = QApplication.instance() or QApplication([])
+        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
+            cfg["calendar_file"] = "nonexistent_calendar.json"
+            tmp_cfg = Path(tmp) / "symbols_sim.json"
+            tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+            win = StrategyWorkbench(config_path=tmp_cfg, bridge=MockBridge(), auto_refresh_ms=0)
+            try:
+                self.assertIn("加载失败", win._calendar_diagnostic)
+                self.assertIsNotNone(win._calendar)
+                assert win._calendar is not None
+                self.assertFalse(win._calendar.is_complete)
+            finally:
+                win.close()
+
+    def test_t05_05_complete_holiday_calendar_matches_onlinetrader(self) -> None:
+        # Pre-holiday last day 2026-09-30 -> National Day holiday -> post-holiday first day 2026-10-08
+        record = {
+            "schema_version": "TRADING_CALENDAR/1",
+            "calendar_id": "cn-holiday-2026",
+            "calendar_version": "v1",
+            "complete": True,
+            "coverage_from_utc": "2026-09-29T00:00:00Z",
+            "coverage_to_utc": "2026-10-10T00:00:00Z",
+            "contracts": [
+                {
+                    "contract_id": "SHFE.au2702",
+                    "sessions": [
+                        {
+                            "session_id": "pre-hol-day",
+                            "trading_day": "2026-09-30",
+                            "open_utc": "2026-09-30T01:00:00Z",
+                            "close_utc": "2026-09-30T07:00:00Z",
+                            "is_opening_session": True,
+                            "force_close_at_end": True,
+                        },
+                        {
+                            "session_id": "post-hol-day",
+                            "trading_day": "2026-10-08",
+                            "open_utc": "2026-10-08T01:00:00Z",
+                            "close_utc": "2026-10-08T07:00:00Z",
+                            "is_opening_session": True,
+                            "force_close_at_end": True,
+                        },
+                    ],
+                }
+            ],
+        }
+        wh_cal = TradingCalendar.from_record(record)
+        for ts_bj, exp_day, exp_break in [
+            (datetime(2026, 9, 30, 10, 0, tzinfo=_BJ), "2026-09-30", False),
+            (datetime(2026, 10, 3, 10, 0, tzinfo=_BJ), "2026-10-08", True),
+            (datetime(2026, 10, 8, 10, 0, tzinfo=_BJ), "2026-10-08", False),
+        ]:
+            sw = resolve_session_window("SHFE.au2702", ts_bj, calendar=wh_cal)
+            self.assertEqual(sw.trading_day, exp_day)
+            self.assertEqual(sw.is_break, exp_break)
+
+        # Cross-check directly against OnlineTrader TradingCalendar when available
+        ot_src = Path(os.environ.get("ONLINE_TRADER_ROOT", r"E:\online-trader")) / "src"
+        if ot_src.exists():
+            if str(ot_src) not in sys.path:
+                sys.path.append(str(ot_src))
+            from online_trader.scheduling.calendar import TradingCalendar as OTCalendar
+
+            ot_cal = OTCalendar.from_record(record)
+            for utc_z in ("2026-09-30T02:00:00Z", "2026-10-03T02:00:00Z", "2026-10-08T02:00:00Z"):
+                q_wh = wh_cal.query("SHFE.au2702", utc_z)
+                q_ot = ot_cal.query("SHFE.au2702", utc_z)
+                self.assertEqual(q_wh["is_trading"], q_ot["is_trading"])
+                self.assertEqual(q_wh["trading_day"], q_ot["trading_day"])
 
 
 if __name__ == "__main__":
