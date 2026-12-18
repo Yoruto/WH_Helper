@@ -34,7 +34,7 @@ from contracts import (
     Position,
 )
 from strategy_core.market.market_data import normalize_ctp_depth
-from strategy_core.runtime import run_once
+from strategy_core.runtime import MultiSymbolRunner, run_once
 from strategy_core.runtime.runner import _record_order_outcome
 from strategy_core.scheduling import SessionWindow, TradingCalendar, resolve_session_window
 from strategy_core.state import StateStore, default_symbol_state, reconcile_symbol_state
@@ -1643,6 +1643,184 @@ class Fix05TradingDayAndCalendarTests(unittest.TestCase):
                 q_ot = ot_cal.query("SHFE.au2702", utc_z)
                 self.assertEqual(q_wh["is_trading"], q_ot["is_trading"])
                 self.assertEqual(q_wh["trading_day"], q_ot["trading_day"])
+
+
+class _BatchFeed:
+    def __init__(self, batches: list[list]) -> None:
+        self._batches = list(batches)
+
+    def start(self, _contracts) -> None:
+        return None
+
+    def poll_supervision(self) -> None:
+        return None
+
+    def drain_snapshots(self) -> list:
+        return self._batches.pop(0) if self._batches else []
+
+    def status(self) -> dict:
+        return {"state": "CONNECTED"}
+
+    def close(self) -> None:
+        return None
+
+
+class Fix06ClockTaskNoStaleEntryTests(unittest.TestCase):
+    """FIX-06: Clock tasks without a fresh tick must never open new positions or consume signal bars."""
+
+    def test_stale_clock_task_flattening_does_not_open_or_consume_bar_and_fresh_tick_resumes(self) -> None:
+        bridge = MockBridge(auto_fill=False)
+        bridge.connect()
+        # Submit a resting order on A and cancel it externally on broker so reconcile clears pending_order -> flat
+        res_open = bridge.submit_order(
+            OrderIntent(
+                contract="SHFE.rb2701",
+                side="BUY",
+                offset="OPEN",
+                quantity=1,
+                price_type="LIMIT",
+                price="3520",
+                client_order_id="cli-stale-a",
+            )
+        )
+        assert res_open.order_id is not None
+        bridge.cancel_order(res_open.order_id)
+        bridge.auto_fill = True
+
+        # Cached snapshot on A triggers LONG entry (day_low=3500, open_offset=20 -> 3520 <= last=3520)
+        cached_a = _make_quote("SHFE.rb2701", 3520.0, time_str="10:05:00", day="20261218")
+        tick_b = _make_quote("DCE.y2701", 8000.0, time_str="10:05:10", day="20261218")
+        fresh_a = _make_quote("SHFE.rb2701", 3520.0, time_str="10:05:20", day="20261218")
+
+        feed = _BatchFeed([[tick_b], [fresh_a]])
+        symbols = [
+            {
+                "name": "螺纹钢",
+                "contract_id": "SHFE.rb2701",
+                "tick_size": "1",
+                "multiplier": "10",
+                "open_offset": "20",
+                "stop_offset": "10",
+                "profit_offset": "30",
+                "order_volume": 1,
+                "enabled": True,
+            },
+            {
+                "name": "豆油",
+                "contract_id": "DCE.y2701",
+                "tick_size": "2",
+                "multiplier": "10",
+                "open_offset": "500",
+                "stop_offset": "100",
+                "profit_offset": "200",
+                "order_volume": 1,
+                "enabled": True,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = MultiSymbolRunner(
+                symbols=symbols,
+                settings={
+                    "pending_cancel_seconds": 60,
+                    "block_trading_breaks": False,
+                    "geometry_filter_enabled": False,
+                    "morning_open_gap_block_enabled": False,
+                },
+                bridge=bridge,
+                market_feed=feed,
+                state_path=Path(tmp) / "state.json",
+            )
+            runner._last_snapshots["SHFE.rb2701"] = cached_a
+            runner.state_by_symbol["SHFE.rb2701"]["pending_order"] = {
+                "order_id": res_open.order_id,
+                "native_id": res_open.order_id,
+                "client_order_id": "cli-stale-a",
+                "effect": "OPEN",
+                "direction": "LONG",
+                "original_qty": 1,
+                "filled_qty": 0,
+                "submitted_at": time.time() - 120.0,
+                "send_state": "NATIVE_SEEN",
+                "broker_state": "ALIVE",
+            }
+            initial_intents = len(bridge.submitted_intents)
+
+            # Step 1: B streams, A has NO fresh tick -> clock task reconciles A to flat, MUST NOT open or consume bar
+            events1 = runner.step(now=datetime(2026, 12, 18, 10, 5, 10, tzinfo=_BJ))
+            ev_a1 = next(e for e in events1 if e["contract_id"] == "SHFE.rb2701")
+            self.assertEqual(ev_a1["outcome"]["decision"]["reason"], "CLOCK_TASK_NO_FRESH_TICK")
+            self.assertEqual(len(bridge.submitted_intents), initial_intents)
+            self.assertIsNone(runner.state_by_symbol["SHFE.rb2701"]["last_signal_bar"])
+
+            # Clear reject cooldown from canceled open so Step 2 tests fresh-tick recovery cleanly
+            runner.state_by_symbol["SHFE.rb2701"]["reject_cooldown_until"] = 0.0
+
+            # Step 2: A receives a fresh tick in the SAME minute -> normal entry now triggers!
+            events2 = runner.step(now=datetime(2026, 12, 18, 10, 5, 20, tzinfo=_BJ))
+            ev_a2 = next(e for e in events2 if e["contract_id"] == "SHFE.rb2701")
+            self.assertEqual(ev_a2["outcome"]["decision"]["reason"], "NORMAL_ENTRY")
+            self.assertEqual(len(bridge.submitted_intents), initial_intents + 1)
+
+    def test_stale_clock_task_after_position_flattens_blocks_new_open_and_preserves_scheduled_close(self) -> None:
+        bridge = MockBridge(auto_fill=True)
+        bridge.connect()
+        # A's broker position is already flat, while local state thinks A had an exit_retry pending
+        cached_a = _make_quote("SHFE.rb2701", 3520.0, time_str="10:05:00", day="20261218")
+        tick_b = _make_quote("DCE.y2701", 8000.0, time_str="10:05:10", day="20261218")
+        feed = _BatchFeed([[tick_b]])
+        symbols = [
+            {
+                "name": "螺纹钢",
+                "contract_id": "SHFE.rb2701",
+                "tick_size": "1",
+                "multiplier": "10",
+                "open_offset": "20",
+                "stop_offset": "10",
+                "profit_offset": "30",
+                "order_volume": 1,
+                "enabled": True,
+            },
+            {
+                "name": "豆油",
+                "contract_id": "DCE.y2701",
+                "tick_size": "2",
+                "multiplier": "10",
+                "open_offset": "500",
+                "stop_offset": "100",
+                "profit_offset": "200",
+                "order_volume": 1,
+                "enabled": True,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = MultiSymbolRunner(
+                symbols=symbols,
+                settings={
+                    "block_trading_breaks": False,
+                    "geometry_filter_enabled": False,
+                    "morning_open_gap_block_enabled": False,
+                },
+                bridge=bridge,
+                market_feed=feed,
+                state_path=Path(tmp) / "state.json",
+            )
+            runner._last_snapshots["SHFE.rb2701"] = cached_a
+            runner.state_by_symbol["SHFE.rb2701"]["position"] = {
+                "direction": "LONG",
+                "owned": 1,
+                "theory": "3500",
+                "stop": "10",
+                "profit": "30",
+                "peak": "0",
+                "protected": False,
+                "half_stage": 0,
+                "exit_target": 0,
+            }
+            events = runner.step(now=datetime(2026, 12, 18, 10, 5, 10, tzinfo=_BJ))
+            ev_a = next(e for e in events if e["contract_id"] == "SHFE.rb2701")
+            self.assertEqual(ev_a["outcome"]["decision"]["reason"], "CLOCK_TASK_NO_FRESH_TICK")
+            self.assertEqual(len(bridge.submitted_intents), 0)
+            self.assertIsNone(runner.state_by_symbol["SHFE.rb2701"]["last_signal_bar"])
 
 
 if __name__ == "__main__":

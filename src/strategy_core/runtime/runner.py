@@ -654,6 +654,7 @@ def run_once(
     open_symbols: int | None = None,
     pending_margin: str = "0",
     symbol_margin: str = "0",
+    allow_entry: bool = True,
 ) -> tuple[dict[str, Any], ExecutionResult | None]:
     """Evaluate one market snapshot against Strategy Core and dispatch via TradingBridge."""
     eff_settings = _effective_settings(settings)
@@ -695,7 +696,7 @@ def run_once(
     if not tick.get("native_time"):
         tick["native_time"] = wall_dt.isoformat()
 
-    if snapshot is not None and not in_break and not calendar_unknown:
+    if snapshot is not None and allow_entry and not in_break and not calendar_unknown:
         _update_night_reference(state, tick, eff_open, eff_close, trading_day=session.trading_day)
 
     market = build_market_context(
@@ -966,6 +967,14 @@ def run_once(
             "decision": {
                 "reason": events[-1]["reason"] if events else "HOLD_PROTECT",
                 "events": events,
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
+    if not allow_entry:
+        return {
+            "decision": {
+                "reason": "CLOCK_TASK_NO_FRESH_TICK",
                 "warnings": reconcile_warnings,
             }
         }, None
@@ -1378,6 +1387,7 @@ class MultiSymbolRunner:
                     calendar=self.calendar,
                     active_symbols=active_count,
                     open_symbols=open_count,
+                    allow_entry=False,
                 )
                 events.append(
                     {
