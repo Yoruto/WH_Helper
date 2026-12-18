@@ -2,6 +2,20 @@
 
 from contracts.bridge import BridgeError, LaunchableBridge, TradingBridge, WatchlistBridge
 from contracts.market import MarketFeed, MarketQuote
+from contracts.paths import (
+    APP_VERSION,
+    LoadedConfig,
+    app_root,
+    bundle_root,
+    default_config_path,
+    is_frozen,
+    load_app_config,
+    load_build_info,
+    resolve_app_path,
+    save_runtime_config,
+    save_symbols_config,
+    save_trade_config,
+)
 from contracts.models import (
     TERMINAL_ORDER_STATUSES,
     AccountConnectionReport,
@@ -23,6 +37,7 @@ from contracts.models import (
 )
 
 __all__ = [
+    "APP_VERSION",
     "AccountConnectionReport",
     "AccountConnectionState",
     "AccountSnapshot",
@@ -30,6 +45,7 @@ __all__ = [
     "BridgeStatus",
     "ExecutionResult",
     "LaunchableBridge",
+    "LoadedConfig",
     "MarketFeed",
     "MarketQuote",
     "Offset",
@@ -45,5 +61,15 @@ __all__ = [
     "TradingBridge",
     "WatchlistBridge",
     "WatchlistSyncResult",
+    "app_root",
+    "bundle_root",
+    "default_config_path",
+    "is_frozen",
     "is_terminal_order_status",
+    "load_app_config",
+    "load_build_info",
+    "resolve_app_path",
+    "save_runtime_config",
+    "save_symbols_config",
+    "save_trade_config",
 ]

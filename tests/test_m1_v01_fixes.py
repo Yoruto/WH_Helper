@@ -630,10 +630,12 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
                 self.paused = False
                 self.paused_reason = ""
 
-        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        cfg_src = Path(__file__).resolve().parents[1] / "config" / "runtime.json"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_cfg = Path(tmp) / "symbols_sim.json"
-            cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
+            cfg = load_app_config(cfg_src).config
             cfg["state_file"] = str(Path(tmp) / "state.json")
             tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
 

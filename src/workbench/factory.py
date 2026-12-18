@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from bridges.mock import MockBridge
-from contracts import BridgeError, TradingBridge
+from contracts import BridgeError, TradingBridge, resolve_app_path
 
 
 def extract_wh6_contract_map(config: dict[str, Any]) -> dict[str, str]:
@@ -28,6 +29,7 @@ def create_bridge(
     *,
     pid: int | None = None,
     dry_run: bool = False,
+    base_dir: Path | None = None,
 ) -> TradingBridge:
     """Instantiate a TradingBridge by name (defaults to live order execution)."""
     name = bridge_name.strip().lower()
@@ -37,13 +39,17 @@ def create_bridge(
         from bridges.wh6 import WH6Bridge
 
         wh6_cfg = (config.get("bridges") or {}).get("wh6") or {}
+        raw_exe = str(wh6_cfg.get("exe_path") or "").strip() or None
+        raw_cred = str(wh6_cfg.get("credentials_file") or ".local/wh6_credentials.json").strip()
+        resolved_cred = str(resolve_app_path(raw_cred, base=base_dir))
+        raw_expected = str(wh6_cfg.get("expected_account") or "").strip() or None
         return WH6Bridge(
             pid=pid,
             dry_run=dry_run,
             contract_map=extract_wh6_contract_map(config),
-            exe_path=wh6_cfg.get("exe_path"),
-            credentials_file=wh6_cfg.get("credentials_file"),
-            expected_account=wh6_cfg.get("expected_account"),
+            exe_path=raw_exe,
+            credentials_file=resolved_cred,
+            expected_account=raw_expected,
             recovery_config=wh6_cfg.get("recovery"),
         )
     raise BridgeError(f"Unknown bridge: {bridge_name}", code="E_UNKNOWN_BRIDGE")

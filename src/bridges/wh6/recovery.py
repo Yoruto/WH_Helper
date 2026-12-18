@@ -119,7 +119,7 @@ class WH6RecoveryManager:
         self,
         *,
         config: RecoveryConfig | None = None,
-        exe_path: str = r"D:\wh6模拟版\mytrader_wh.exe",
+        exe_path: str = "",
         credentials_file: str = ".local/wh6_credentials.json",
         pid: int | None = None,
         ui_map: WH6UIMap | None = None,

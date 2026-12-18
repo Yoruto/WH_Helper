@@ -207,11 +207,12 @@ class AccountService:
         config: Mapping[str, Any],
         *,
         pid: int | None = None,
+        base_dir: Path | None = None,
     ) -> TradingBridge:
         if self.custom_bridge:
             return self.bridge
         self.bridge.disconnect()
-        self.bridge = create_bridge(bridge_name, dict(config), pid=pid, dry_run=False)
+        self.bridge = create_bridge(bridge_name, dict(config), pid=pid, dry_run=False, base_dir=base_dir)
         return self.bridge
 
     def fetch_snapshot(self, *, timeout: float = 0.05) -> AccountRefreshOutcome:

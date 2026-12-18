@@ -43,6 +43,7 @@ from contracts import (
     Side,
     Trade,
     WatchlistSyncResult,
+    resolve_app_path,
 )
 
 def _to_int(val: Any, default: int = 0) -> int:
@@ -234,8 +235,8 @@ class WH6Bridge:
     ) -> None:
         self.pid = pid
         self.dry_run = dry_run
-        self.exe_path = exe_path or r"D:\wh6模拟版\mytrader_wh.exe"
-        self.credentials_file = credentials_file or ".local/wh6_credentials.json"
+        self.exe_path = str(exe_path).strip() if exe_path else ""
+        self.credentials_file = str(resolve_app_path(credentials_file or ".local/wh6_credentials.json"))
         self.expected_account = expected_account.strip() if expected_account else None
         self._bound_account: str | None = None
         self._contract_map: dict[str, str] = {}

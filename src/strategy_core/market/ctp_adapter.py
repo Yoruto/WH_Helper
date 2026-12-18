@@ -1,27 +1,37 @@
-﻿"""Bridge between OnlineTrader's SubprocessCtpMarketClient and WH_Helper / dsv_core."""
+﻿"""Bridge between read-only SubprocessCtpMarketClient and WH_Helper / dsv_core."""
 
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from typing import Any
 
+from contracts import is_frozen
 from strategy_core.market.ctp_market import SubprocessCtpMarketClient
 from strategy_core.market.market_data import CtpFeedConfig, MarketQuoteSnapshot
 
-_DEFAULT_ONLINE_TRADER_PYTHON = Path(r'E:\online-trader\.venv\Scripts\python.exe')
-
 
 def resolve_ctp_python(preferred: str | Path | None = None) -> str:
-    """Resolve a Python interpreter with `openctp_ctp` installed."""
+    """Resolve the runtime executable for spawning the read-only CTP MdApi worker.
+
+    - Frozen portable mode: returns the frozen ``WH_Helper.exe`` itself (launched via ``--ctp-worker``).
+    - Source mode: honors explicit ``preferred``, ``WH_CTP_PYTHON`` env var, or current ``sys.executable``
+      when ``openctp_ctp`` is importable. Never hardcodes external project paths.
+    """
     if preferred is not None:
         return str(preferred)
+    env_py = os.environ.get('WH_CTP_PYTHON', '').strip()
+    if env_py:
+        return env_py
+    if is_frozen():
+        return str(Path(sys.executable).resolve())
     if importlib.util.find_spec('openctp_ctp') is not None:
         return sys.executable
-    if _DEFAULT_ONLINE_TRADER_PYTHON.exists():
-        return str(_DEFAULT_ONLINE_TRADER_PYTHON)
-    raise RuntimeError('未找到包含 openctp_ctp 的 Python 解释器')
+    raise RuntimeError(
+        '当前 Python 环境未安装 openctp-ctp；请在项目环境安装 openctp-ctp 或通过 WH_CTP_PYTHON 指定包含 openctp-ctp 的解释器'
+    )
 
 
 def create_ctp_market_client(
@@ -33,7 +43,7 @@ def create_ctp_market_client(
     boot_id: str = 'wh-helper-ctp',
     python_executable: str | Path | None = None,
 ) -> SubprocessCtpMarketClient:
-    """Create a SubprocessCtpMarketClient using the resolved CTP Python interpreter."""
+    """Create a SubprocessCtpMarketClient for source or frozen portable execution (no ``python -c``)."""
     config = CtpFeedConfig(
         enabled=True,
         front_profile_id=front_profile_id,
@@ -41,20 +51,32 @@ def create_ctp_market_client(
         broker_id=broker_id,
         credential_reference=credential_reference,
     )
+    if is_frozen() and python_executable is None:
+        exe = str(Path(sys.executable).resolve())
+        worker_cmd = [exe, '--ctp-worker']
+        worker_env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1')
+        return SubprocessCtpMarketClient(
+            config,
+            boot_id=boot_id,
+            worker_command_override=worker_cmd,
+            worker_env_override=worker_env,
+        )
+
     py_exe = resolve_ctp_python(python_executable)
     src_root = str(Path(__file__).resolve().parents[2])
-    worker_cmd = [
-        py_exe,
-        '-X',
-        'utf8',
-        '-c',
-        f"import sys, runpy; sys.path.insert(0, {src_root!r}); runpy.run_module('strategy_core.market.ctp_worker', run_name='__main__')",
-    ]
+    worker_cmd = [py_exe, '-X', 'utf8', '-m', 'strategy_core.market.ctp_worker']
+    worker_env = dict(os.environ)
+    existing_pp = worker_env.get('PYTHONPATH', '')
+    parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    if src_root not in parts:
+        parts.insert(0, src_root)
+    worker_env['PYTHONPATH'] = os.pathsep.join(parts)
     return SubprocessCtpMarketClient(
         config,
         boot_id=boot_id,
         python_executable=py_exe,
         worker_command_override=worker_cmd,
+        worker_env_override=worker_env,
     )
 
 

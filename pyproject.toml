@@ -4,24 +4,32 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wh-helper"
-version = "0.2.0"
-description = "Bridge-pluggable DSV strategy core, terminal adapters, and lightweight workbench"
+version = "0.1.0"
+description = "Bridge-pluggable DSV strategy core, WH6 simulation terminal adapter, and desktop workbench"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+market = [
+    "openctp-ctp>=6.7.0",
+]
 wh6 = [
-    "uiautomation>=2.0.20",
-    "comtypes>=1.2.0",
     "pywin32>=306",
+    "comtypes>=1.2.0",
     "psutil>=5.9.8",
+]
+inspector = [
+    "uiautomation>=2.0.20",
     "pillow>=10.0.0",
 ]
 workbench = [
     "PySide6>=6.6.0",
 ]
+build = [
+    "pyinstaller>=6.10.0",
+]
 all = [
-    "wh-helper[wh6,workbench]",
+    "wh-helper[market,wh6,workbench]",
 ]
 
 [tool.setuptools.packages.find]

@@ -7,7 +7,16 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 
-from contracts import AccountSnapshot, TradingBridge, is_terminal_order_status
+from contracts import (
+    AccountSnapshot,
+    LoadedConfig,
+    TradingBridge,
+    is_terminal_order_status,
+    load_app_config,
+    save_runtime_config,
+    save_symbols_config,
+    save_trade_config,
+)
 from strategy_core.runtime import default_symbol_spec, resolve_contract_id
 from strategy_core.state import StateStore
 from workbench.factory import extract_wh6_contract_map
@@ -15,11 +24,21 @@ from workbench.services.models import ActionLevel, ActionResult
 
 
 class WorkbenchConfigService:
-    """Manages symbols_sim.json persistence, symbol CRUD with open-position guards, and StateStore reads."""
+    """Manages split (runtime/trade/symbols) or legacy single-file config persistence and StateStore reads."""
 
-    def __init__(self, config_path: str | Path) -> None:
-        self.config_path = Path(config_path)
-        self.config: dict[str, Any] = json.loads(self.config_path.read_text(encoding="utf-8"))
+    def __init__(
+        self,
+        config_path: str | Path | None = None,
+        *,
+        symbols_path: str | Path | None = None,
+    ) -> None:
+        self.loaded: LoadedConfig = load_app_config(
+            config_path,
+            symbols_override=symbols_path,
+        )
+        self.config_path = self.loaded.config_path
+        self.base_dir = self.loaded.base_dir
+        self.config: dict[str, Any] = self.loaded.config
         self.config.setdefault("trade", {})
         self.config.setdefault("symbols", [])
 
@@ -32,21 +51,28 @@ class WorkbenchConfigService:
         return self.config.setdefault("trade", {})
 
     def state_file_path(self) -> Path:
-        return Path(self.config.get("state_file", ".local/wh6-bridge/state.json"))
+        return self.loaded.resolve_path(self.config.get("state_file", ".local/wh6-bridge/state.json"))
 
-    def save_config(self, bridge: TradingBridge | None = None) -> None:
-        """Atomically persist config to disk and notify bridge contract map if supported."""
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_path.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(
-            json.dumps(self.config, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        tmp.replace(self.config_path)
+    def _notify_bridge_map(self, bridge: TradingBridge | None) -> None:
         if bridge is not None:
             refresh_fn = getattr(bridge, "refresh_contract_map", None)
             if callable(refresh_fn):
                 refresh_fn(extract_wh6_contract_map(self.config))
+
+    def save_config(self, bridge: TradingBridge | None = None) -> None:
+        """Atomically persist config to disk (split files or single file) and refresh bridge contract map."""
+        if self.loaded.is_split:
+            save_trade_config(self.loaded, self.trade_settings)
+            save_symbols_config(self.loaded, self.symbols)
+            save_runtime_config(self.loaded)
+        else:
+            save_runtime_config(self.loaded)
+        self._notify_bridge_map(bridge)
+
+    def save_symbols(self, bridge: TradingBridge | None = None) -> None:
+        """Atomically persist only the symbols list (symbols.json in split mode, else single file)."""
+        save_symbols_config(self.loaded, self.symbols)
+        self._notify_bridge_map(bridge)
 
     def save_trade_settings(
         self,
@@ -56,8 +82,8 @@ class WorkbenchConfigService:
     ) -> dict[str, Any]:
         """Atomically replace config['trade'] with a fresh snapshot and persist to disk."""
         snapshot = dict(new_trade)
-        self.config["trade"] = snapshot
-        self.save_config(bridge=bridge)
+        save_trade_config(self.loaded, snapshot)
+        self._notify_bridge_map(bridge)
         return snapshot
 
     def load_saved_states(self) -> dict[str, dict[str, Any]]:
@@ -136,7 +162,7 @@ class WorkbenchConfigService:
         for k, v in default_symbol_spec().items():
             normalized.setdefault(k, v)
         self.symbols.append(normalized)
-        self.save_config(bridge=bridge)
+        self.save_symbols(bridge=bridge)
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,
@@ -164,7 +190,7 @@ class WorkbenchConfigService:
         if idx is None:
             return ActionResult(ok=False, level=ActionLevel.WARN, message=f"未找到合约: {contract_id}")
         self.symbols[idx] = dict(updated_spec)
-        self.save_config(bridge=bridge)
+        self.save_symbols(bridge=bridge)
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,
@@ -191,7 +217,7 @@ class WorkbenchConfigService:
             if resolve_contract_id(s) == contract_id:
                 new_val = not bool(s.get("enabled", True))
                 s["enabled"] = new_val
-                self.save_config(bridge=bridge)
+                self.save_symbols(bridge=bridge)
                 return ActionResult(
                     ok=True,
                     level=ActionLevel.INFO,
@@ -221,7 +247,7 @@ class WorkbenchConfigService:
             return ActionResult(ok=False, level=ActionLevel.WARN, message=f"未找到合约: {contract_id}")
         if self.has_open_position_or_order(contract_id, latest_snapshot):
             self.symbols[idx]["enabled"] = False
-            self.save_config(bridge=bridge)
+            self.save_symbols(bridge=bridge)
             return ActionResult(
                 ok=False,
                 level=ActionLevel.INFO,
@@ -233,7 +259,7 @@ class WorkbenchConfigService:
                 ),
             )
         self.symbols.pop(idx)
-        self.save_config(bridge=bridge)
+        self.save_symbols(bridge=bridge)
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,

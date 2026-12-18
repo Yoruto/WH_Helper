@@ -1,0 +1,245 @@
+"""App-root path anchoring, build metadata, and split/legacy configuration loading."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any, Mapping
+
+APP_VERSION = "0.1.0"
+DEFAULT_RUNTIME_CONFIG_REL = Path("config") / "runtime.json"
+LEGACY_SINGLE_CONFIG_REL = Path("config") / "symbols_sim.json"
+
+
+def is_frozen() -> bool:
+    """Return True when running inside a PyInstaller (or similar) frozen executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def app_root() -> Path:
+    """Return the canonical application root directory (never dependent on process CWD).
+
+    Resolution order:
+    1. Explicit ``WH_HELPER_ROOT`` environment variable (useful for tests/custom installs).
+    2. Frozen mode (``sys.frozen``): directory containing ``sys.executable`` (portable package root).
+    3. Source mode: repository root directory (two levels above ``src/contracts/paths.py``).
+    """
+    env_root = os.environ.get("WH_HELPER_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).resolve()
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def bundle_root() -> Path:
+    """Return the directory containing bundled internal package resources (``_internal`` when frozen)."""
+    if is_frozen():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return app_root() / "src"
+
+
+def resolve_app_path(path: str | Path, *, base: Path | None = None) -> Path:
+    """Resolve ``path`` relative to ``base`` (or ``app_root()``), never against arbitrary process CWD."""
+    p = Path(path)
+    if p.is_absolute():
+        return p
+    return ((base if base is not None else app_root()) / p).resolve()
+
+
+def default_config_path(*, base: Path | None = None) -> Path:
+    """Resolve the default runtime config path (preferring split ``config/runtime.json``)."""
+    root = base if base is not None else app_root()
+    split_cfg = (root / DEFAULT_RUNTIME_CONFIG_REL).resolve()
+    if split_cfg.exists():
+        return split_cfg
+    legacy_cfg = (root / LEGACY_SINGLE_CONFIG_REL).resolve()
+    if legacy_cfg.exists():
+        return legacy_cfg
+    return split_cfg
+
+
+def load_build_info() -> dict[str, str]:
+    """Load version and build commit metadata (from bundled ``build_info.json`` when frozen)."""
+    info = {"version": APP_VERSION, "commit": "dev", "built_at": ""}
+    candidates = [
+        bundle_root() / "build_info.json",
+        app_root() / "build_info.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    for key in ("version", "commit", "built_at"):
+                        if raw.get(key):
+                            info[key] = str(raw[key])
+                    break
+            except Exception:
+                continue
+    return info
+
+
+@dataclass(frozen=True)
+class LoadedConfig:
+    """Resolved runtime configuration plus concrete file paths for atomic split/legacy writes."""
+
+    config: dict[str, Any]
+    config_path: Path
+    base_dir: Path
+    trade_path: Path | None = None
+    symbols_path: Path | None = None
+    symbols_wrapped: bool = True
+    trade_file_ref: str | None = None
+    symbols_file_ref: str | None = None
+
+    @property
+    def is_split(self) -> bool:
+        return self.trade_path is not None or self.symbols_path is not None
+
+    def resolve_path(self, raw_path: str | Path) -> Path:
+        return resolve_app_path(raw_path, base=self.base_dir)
+
+
+def _infer_config_base_dir(config_path: Path) -> Path:
+    """Infer root directory for resolving relative paths inside ``config_path``.
+
+    - Files inside a ``config/`` directory anchor to its parent (e.g. portable root or repo root).
+    - Standalone config files (e.g. temp unit-test files) anchor to their own directory.
+    """
+    resolved = config_path.resolve()
+    if resolved.parent.name.lower() == "config":
+        return resolved.parent.parent
+    return resolved.parent
+
+
+def _read_json_file(path: Path, *, label: str) -> Any:
+    if not path.exists():
+        raise FileNotFoundError(f"未找到{label}: {path}")
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def load_app_config(
+    config_path: str | Path | None = None,
+    *,
+    symbols_override: str | Path | None = None,
+    base_dir: Path | None = None,
+) -> LoadedConfig:
+    """Load split (``runtime.json`` + ``trade.json`` + ``symbols.json``) or legacy single-file config."""
+    resolved_cfg_path = (
+        resolve_app_path(config_path, base=base_dir)
+        if config_path is not None
+        else default_config_path(base=base_dir)
+    )
+    anchor_dir = base_dir.resolve() if base_dir is not None else _infer_config_base_dir(resolved_cfg_path)
+    raw = _read_json_file(resolved_cfg_path, label="主配置文件")
+    if not isinstance(raw, dict):
+        raise ValueError(f"主配置文件格式无效（期望 JSON 对象）: {resolved_cfg_path}")
+
+    effective: dict[str, Any] = dict(raw)
+    trade_path: Path | None = None
+    symbols_path: Path | None = None
+    symbols_wrapped = True
+
+    raw_trade_file = raw.get("trade_file")
+    trade_file_ref = str(raw_trade_file) if raw_trade_file else None
+    effective.pop("trade_file", None)
+    if raw_trade_file:
+        trade_path = resolve_app_path(str(raw_trade_file), base=anchor_dir)
+        trade_data = _read_json_file(trade_path, label="策略参数配置文件")
+        if isinstance(trade_data, dict) and isinstance(trade_data.get("trade"), dict) and set(trade_data.keys()) <= {"trade", "schema_version"}:
+            trade_dict = dict(trade_data["trade"])
+        elif isinstance(trade_data, dict):
+            trade_dict = dict(trade_data)
+        else:
+            raise ValueError(f"策略参数配置格式无效（期望 JSON 对象）: {trade_path}")
+        # Inline overrides in runtime.json (if any) layer cleanly over trade_file
+        inline_trade = raw.get("trade")
+        if isinstance(inline_trade, dict):
+            trade_dict.update(inline_trade)
+        effective["trade"] = trade_dict
+    else:
+        effective["trade"] = dict(raw.get("trade") or {})
+
+    raw_symbols_file = symbols_override if symbols_override is not None else raw.get("symbols_file")
+    symbols_file_ref = str(raw.get("symbols_file")) if raw.get("symbols_file") else None
+    effective.pop("symbols_file", None)
+    if raw_symbols_file:
+        symbols_path = resolve_app_path(str(raw_symbols_file), base=anchor_dir)
+        sym_data = _read_json_file(symbols_path, label="合约清单配置文件")
+        if isinstance(sym_data, list):
+            symbols_list = [dict(s) for s in sym_data]
+            symbols_wrapped = False
+        elif isinstance(sym_data, dict) and isinstance(sym_data.get("symbols"), list):
+            symbols_list = [dict(s) for s in sym_data["symbols"]]
+            symbols_wrapped = True
+        else:
+            raise ValueError(f"合约清单配置格式无效（期望数组或含 symbols 数组的对象）: {symbols_path}")
+        effective["symbols"] = symbols_list
+    else:
+        effective["symbols"] = [dict(s) for s in (raw.get("symbols") or [])]
+
+    return LoadedConfig(
+        config=effective,
+        config_path=resolved_cfg_path,
+        base_dir=anchor_dir,
+        trade_path=trade_path,
+        symbols_path=symbols_path,
+        symbols_wrapped=symbols_wrapped,
+        trade_file_ref=trade_file_ref,
+        symbols_file_ref=symbols_file_ref,
+    )
+
+
+def save_trade_config(loaded: LoadedConfig, trade: Mapping[str, Any]) -> None:
+    """Persist ``trade`` settings to ``trade.json`` (split mode) or the monolithic config file."""
+    snapshot = dict(trade)
+    loaded.config["trade"] = snapshot
+    if loaded.trade_path is not None:
+        _atomic_write_json(loaded.trade_path, snapshot)
+        return
+    _atomic_write_json(loaded.config_path, loaded.config)
+
+
+def save_symbols_config(loaded: LoadedConfig, symbols: list[dict[str, Any]]) -> None:
+    """Persist ``symbols`` list to ``symbols.json`` (split mode) or the monolithic config file."""
+    copied = [dict(s) for s in symbols]
+    loaded.config["symbols"] = copied
+    if loaded.symbols_path is not None:
+        payload: Any = {"symbols": copied} if loaded.symbols_wrapped else copied
+        _atomic_write_json(loaded.symbols_path, payload)
+        return
+    _atomic_write_json(loaded.config_path, loaded.config)
+
+
+def save_runtime_config(loaded: LoadedConfig) -> None:
+    """Persist runtime config (stripping inline trade/symbols when backed by split files)."""
+    if loaded.is_split:
+        runtime_doc = dict(loaded.config)
+        if loaded.trade_path is not None:
+            runtime_doc.pop("trade", None)
+            if loaded.trade_file_ref:
+                runtime_doc["trade_file"] = loaded.trade_file_ref
+        if loaded.symbols_path is not None:
+            runtime_doc.pop("symbols", None)
+            if loaded.symbols_file_ref:
+                runtime_doc["symbols_file"] = loaded.symbols_file_ref
+        _atomic_write_json(loaded.config_path, runtime_doc)
+        return
+    _atomic_write_json(loaded.config_path, loaded.config)

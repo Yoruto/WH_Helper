@@ -91,9 +91,11 @@ def main() -> int:
     try:
         proc = verify_simulation_process()
     except WH6SafetyError:
+        from contracts import resolve_app_path
+
         proc = launch_and_login_wh6(
-            exe_path=r"D:\wh6模拟版\mytrader_wh.exe",
-            credentials_file=r"E:\WH_Helper\.local\wh6_credentials.json",
+            exe_path=None,
+            credentials_file=resolve_app_path(".local/wh6_credentials.json"),
         )
         time.sleep(1.0)
 

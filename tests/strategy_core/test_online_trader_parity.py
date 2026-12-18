@@ -50,8 +50,10 @@ def _make_snap(contract_id: str, last: float, bid1: float, ask1: float, tick_siz
 
 class OnlineTraderParityTests(unittest.TestCase):
     def setUp(self) -> None:
-        cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
-        self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        from contracts import load_app_config
+
+        cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
+        self.cfg = load_app_config(cfg_path).config
 
     def test_shfe_split_close_today_and_historical_via_close_routes(self) -> None:
         bridge = MockBridge(auto_fill=True)

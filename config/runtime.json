@@ -1,0 +1,23 @@
+{
+  "bridge": "wh6",
+  "ctp_front": "tcp://182.254.243.31:30011",
+  "broker_id": "9999",
+  "state_file": ".local/wh6-bridge/state.json",
+  "trade_file": "config/trade.json",
+  "symbols_file": "config/symbols.json",
+  "bridges": {
+    "wh6": {
+      "exe_path": "",
+      "credentials_file": ".local/wh6_credentials.json",
+      "expected_account": "",
+      "recovery": {
+        "enabled": true,
+        "check_interval_seconds": 2.0,
+        "max_retries": 3,
+        "retry_cooldown_seconds": 5.0,
+        "operation_timeout_seconds": 25.0,
+        "non_trading_silent": true
+      }
+    }
+  }
+}

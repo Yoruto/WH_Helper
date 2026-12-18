@@ -81,10 +81,12 @@ class ServicesZeroQtTests(unittest.TestCase):
         self.assertTrue(deps["first_minute_observation_seconds"])
 
     def test_config_service_crud_atomic_trade_save_and_soft_disable(self) -> None:
-        cfg_src = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        base_cfg = load_app_config(Path(__file__).resolve().parents[2] / "config" / "runtime.json").config
         with tempfile.TemporaryDirectory() as tmp:
             tmp_cfg = Path(tmp) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_src.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
 
             svc = WorkbenchConfigService(tmp_cfg)
             old_trade = svc.config["trade"]

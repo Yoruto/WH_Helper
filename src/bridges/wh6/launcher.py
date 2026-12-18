@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -17,7 +18,7 @@ import win32process
 
 from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, read_window_text, verify_simulation_process
 from bridges.wh6.window import restore_and_focus
-from contracts import BridgeError
+from contracts import BridgeError, resolve_app_path
 
 _ACCT_EDIT_ID = 1001
 _PWD_EDIT_ID = 1967
@@ -35,15 +36,55 @@ class WH6Credentials:
 
 def load_wh6_credentials(path: str | Path) -> WH6Credentials:
     """Load WH6 simulation login credentials from a local gitignored JSON file."""
-    p = Path(path)
+    p = resolve_app_path(path)
     if not p.exists():
-        raise BridgeError(f"Credentials file not found: {p}", code="E_CREDENTIALS_MISSING")
-    raw = json.loads(p.read_text(encoding="utf-8"))
+        raise BridgeError(
+            f"未找到本地 WH6 模拟凭证文件: {p}（可参考 config/wh6_credentials.example.json 创建）",
+            code="E_CREDENTIALS_MISSING",
+        )
+    raw = json.loads(p.read_text(encoding="utf-8-sig"))
     acct = str(raw.get("wh6_account") or "").strip()
     pwd = str(raw.get("wh6_password") or "")
     if not acct or not pwd:
         raise BridgeError("Credentials file must define wh6_account and wh6_password", code="E_CREDENTIALS_INVALID")
     return WH6Credentials(wh6_account=acct, wh6_password=pwd)
+
+
+def resolve_wh6_exe_path(
+    exe_path: str | Path | None = None,
+    *,
+    credentials_file: str | Path | None = None,
+) -> Path | None:
+    """Resolve WH6 simulation executable path without relying on hardcoded dev-machine paths.
+
+    Resolution order:
+    1. Explicit ``exe_path`` argument (e.g. ``bridges.wh6.exe_path`` in ``config/runtime.json``).
+    2. ``WH6_EXE_PATH`` environment variable.
+    3. Optional ``exe_path`` field inside the local credentials file (``.local/wh6_credentials.json``).
+    4. Executable path of an already running ``mytrader_wh.exe`` process.
+    """
+    if exe_path is not None and str(exe_path).strip():
+        return Path(str(exe_path).strip())
+    env_exe = os.environ.get("WH6_EXE_PATH", "").strip()
+    if env_exe:
+        return Path(env_exe)
+    if credentials_file is not None and str(credentials_file).strip():
+        cred_path = resolve_app_path(credentials_file)
+        if cred_path.is_file():
+            try:
+                raw = json.loads(cred_path.read_text(encoding="utf-8-sig"))
+                cred_exe = str(raw.get("exe_path") or "").strip() if isinstance(raw, dict) else ""
+                if cred_exe:
+                    return Path(cred_exe)
+            except Exception:
+                pass
+    for proc in psutil.process_iter(["name", "exe"]):
+        try:
+            if (proc.info.get("name") or "").lower() == "mytrader_wh.exe" and proc.info.get("exe"):
+                return Path(str(proc.info["exe"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return None
 
 
 def _find_wh6_pids() -> list[int]:
@@ -152,14 +193,14 @@ def _fill_win32_edit(edit_hwnd: int, text: str) -> None:
 
 def launch_and_login_wh6(
     *,
-    exe_path: str | Path,
-    credentials_file: str | Path,
+    exe_path: str | Path | None = None,
+    credentials_file: str | Path = ".local/wh6_credentials.json",
     pid: int | None = None,
     timeout: float = 45.0,
 ) -> WH6ProcessInfo:
     """Ensure WH6 simulation terminal is running and logged in."""
     creds: WH6Credentials | None = None
-    cred_path = Path(credentials_file)
+    cred_path = resolve_app_path(credentials_file)
     if cred_path.exists():
         creds = load_wh6_credentials(cred_path)
 
@@ -173,10 +214,6 @@ def launch_and_login_wh6(
     if creds is None:
         creds = load_wh6_credentials(cred_path)
     expected_acct = creds.wh6_account
-
-    exe = Path(exe_path)
-    if not exe.exists():
-        raise BridgeError(f"WH6 executable not found: {exe}", code="E_WH6_EXE_NOT_FOUND")
 
     existing_pids = _find_wh6_pids()
     target_pid: int | None
@@ -193,6 +230,16 @@ def launch_and_login_wh6(
         if len(existing_pids) == 1:
             target_pid = existing_pids[0]
         else:
+            exe = resolve_wh6_exe_path(exe_path, credentials_file=cred_path)
+            if exe is None or not exe.exists():
+                raise BridgeError(
+                    "未配置或未找到 WH6 模拟版可执行文件 (mytrader_wh.exe)："
+                    "请在 config/runtime.json 的 bridges.wh6.exe_path、"
+                    ".local/wh6_credentials.json 的 exe_path 或环境变量 WH6_EXE_PATH 中指定，"
+                    "或先手动启动文华6模拟版。"
+                    + (f" (当前配置: {exe})" if exe is not None else ""),
+                    code="E_WH6_EXE_NOT_FOUND",
+                )
             subprocess.Popen([str(exe)], cwd=str(exe.parent))
             target_pid = None
 

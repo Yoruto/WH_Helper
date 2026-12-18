@@ -11,6 +11,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from contracts import load_app_config
 from strategy_core.market.ctp_adapter import create_ctp_market_client
 from strategy_core.runtime import BarAggregator, MultiSymbolRunner
 from workbench.factory import create_bridge
@@ -18,21 +19,23 @@ from workbench.factory import create_bridge
 _BEIJING = timezone(timedelta(hours=8))
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bridge", default=None, help="交易桥接器 (wh6 | mock，默认读取配置文件)")
     parser.add_argument("--pid", type=int, default=None, help="WH6 模拟版进程 PID（默认自动识别唯一模拟进程）")
-    parser.add_argument("--config", default="config/symbols_sim.json", help="多品种配置文件路径")
+    parser.add_argument("--config", default=None, help="运行配置路径（默认 config/runtime.json，兼容旧单文件配置）")
+    parser.add_argument("--symbols", default=None, help="覆盖合约清单配置路径（如 config/symbols_night.json）")
     parser.add_argument("--ctp-front", default=None, help="覆盖 CTP 行情前置地址")
     parser.add_argument("--broker-id", default=None, help="覆盖 CTP BrokerID")
     parser.add_argument("--contract", default=None, help="单合约观察模式，如 CFFEX.IF2612")
     parser.add_argument("--seconds", type=float, default=30.0, help="运行时长（秒），0 表示持续运行直至 Ctrl+C")
     parser.add_argument("--live-sim", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    loaded = load_app_config(args.config, symbols_override=args.symbols)
+    cfg = loaded.config
     bridge_name = args.bridge or cfg.get("bridge", "wh6")
-    bridge = create_bridge(bridge_name, cfg, pid=args.pid, dry_run=False)
+    bridge = create_bridge(bridge_name, cfg, pid=args.pid, dry_run=False, base_dir=loaded.base_dir)
     status = bridge.connect()
     acct = bridge.get_account()
     check_fn = getattr(bridge, "check_account_connection", None)
@@ -101,7 +104,7 @@ def main() -> int:
         symbols=cfg["symbols"],
         settings=cfg["trade"],
         bridge=bridge,
-        state_path=cfg.get("state_file", ".local/wh6-bridge/state.json"),
+        state_path=loaded.resolve_path(cfg.get("state_file", ".local/wh6-bridge/state.json")),
         broker_id=broker_id,
     )
     runner.start()

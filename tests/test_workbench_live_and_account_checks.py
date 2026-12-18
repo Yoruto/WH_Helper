@@ -28,8 +28,10 @@ from workbench import create_bridge
 
 class LiveModeDefaultTests(unittest.TestCase):
     def test_defaults_are_live_execution_across_factory_models_and_wh6(self) -> None:
-        cfg_path = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        from contracts import load_app_config
+
+        cfg_path = Path(__file__).resolve().parents[1] / "config" / "runtime.json"
+        cfg = load_app_config(cfg_path).config
 
         mock_bridge = create_bridge("mock", cfg)
         self.assertFalse(mock_bridge.dry_run)
@@ -280,11 +282,13 @@ class WorkbenchScalingLiveAndAccountCheckTests(unittest.TestCase):
         if qt is None:
             return
         app, QRect, QWidget, StrategyWorkbench = qt
-        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        base_cfg = load_app_config(Path(__file__).resolve().parents[1] / "config" / "runtime.json").config
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_cfg = Path(tmp) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_src.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
 
             win = StrategyWorkbench(config_path=tmp_cfg, bridge_name="mock", auto_refresh_ms=0)
             try:
@@ -332,7 +336,9 @@ class WorkbenchScalingLiveAndAccountCheckTests(unittest.TestCase):
         if qt is None:
             return
         app, _QRect, _QWidget, StrategyWorkbench = qt
-        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        base_cfg = load_app_config(Path(__file__).resolve().parents[1] / "config" / "runtime.json").config
 
         class _UnconnectedBridge(MockBridge):
             def connect(self) -> BridgeStatus:
@@ -340,7 +346,7 @@ class WorkbenchScalingLiveAndAccountCheckTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_cfg = Path(tmp) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_src.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
 
             win = StrategyWorkbench(config_path=tmp_cfg, bridge=_UnconnectedBridge(), auto_refresh_ms=0)
             try:
@@ -362,13 +368,15 @@ class WorkbenchScalingLiveAndAccountCheckTests(unittest.TestCase):
         if qt is None:
             return
         app, _QRect, _QWidget, StrategyWorkbench = qt
-        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        base_cfg = load_app_config(Path(__file__).resolve().parents[1] / "config" / "runtime.json").config
 
         # Connected terminal with empty account_id -> NOT_LOGGED_IN
         bridge = MockBridge(account_id="")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_cfg = Path(tmp) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_src.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
 
             win = StrategyWorkbench(config_path=tmp_cfg, bridge=bridge, auto_refresh_ms=0)
             try:

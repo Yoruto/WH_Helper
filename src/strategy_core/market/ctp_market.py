@@ -261,13 +261,11 @@ class InMemoryAuxMarketFeedClient:
 def resolve_ctp_worker_command(python_executable: str | None = None) -> list[str]:
     """Build the read-only CTP worker launch command for source and frozen EXE builds."""
     if python_executable is not None:
-        return [python_executable, '-m', 'strategy_core.market.ctp_worker']
+        return [python_executable, '-X', 'utf8', '-m', 'strategy_core.market.ctp_worker']
     if getattr(sys, 'frozen', False):
         exe = Path(sys.executable).resolve()
-        cli_candidate = exe.with_name('OnlineTraderCLI.exe')
-        launcher = cli_candidate if cli_candidate.is_file() else exe
-        return [str(launcher), '--ctp-md-worker']
-    return [sys.executable, '-m', 'strategy_core.market.ctp_worker']
+        return [str(exe), '--ctp-worker']
+    return [sys.executable, '-X', 'utf8', '-m', 'strategy_core.market.ctp_worker']
 
 
 class SubprocessCtpMarketClient:
@@ -285,12 +283,14 @@ class SubprocessCtpMarketClient:
         boot_id: str,
         python_executable: str | None = None,
         worker_command_override: list[str] | None = None,
+        worker_env_override: dict[str, str] | None = None,
         clock_mono_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         self.config = config
         self.boot_id = str(boot_id)
         self._python_override = python_executable
         self._command_override = list(worker_command_override) if worker_command_override else None
+        self._env_override = dict(worker_env_override) if worker_env_override is not None else None
         self._clock_mono_ns = clock_mono_ns
         self._mailbox = LatestSlotMailbox(max_contracts=min(512, max(64, config.max_queue_size)))
         self._lock = threading.Lock()
@@ -335,15 +335,21 @@ class SubprocessCtpMarketClient:
         self._state = 'CONNECTING'
         self._reason = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding='utf-8',
-                bufsize=1,
-            )
+            popen_kwargs: dict[str, Any] = {
+                'stdin': subprocess.PIPE,
+                'stdout': subprocess.PIPE,
+                'stderr': subprocess.DEVNULL,
+                'text': True,
+                'encoding': 'utf-8',
+                'bufsize': 1,
+            }
+            if self._env_override is not None:
+                popen_kwargs['env'] = dict(self._env_override)
+            elif getattr(sys, 'frozen', False):
+                popen_kwargs['env'] = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1')
+            if os.name == 'nt':
+                popen_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             self._proc = None
             self._ctrl_queue = None

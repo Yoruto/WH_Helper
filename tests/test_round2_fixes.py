@@ -1606,10 +1606,12 @@ class Fix05TradingDayAndCalendarTests(unittest.TestCase):
             from workbench import StrategyWorkbench
         except ImportError:
             return
+        from contracts import load_app_config
+
         _app = QApplication.instance() or QApplication([])
-        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        cfg_src = Path(__file__).resolve().parents[1] / "config" / "runtime.json"
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
+            cfg = load_app_config(cfg_src).config
             cfg["calendar_file"] = "nonexistent_calendar.json"
             tmp_cfg = Path(tmp) / "symbols_sim.json"
             tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
@@ -1911,8 +1913,10 @@ class Fix07SafeShutdownTests(unittest.TestCase):
             self.skipTest("PySide6 is not installed")
             return
 
+        from contracts import load_app_config
+
         app = QApplication.instance() or QApplication([])
-        cfg_src = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        base_cfg = load_app_config(Path(__file__).resolve().parents[1] / "config" / "runtime.json").config
 
         class _ClosableBridge(MockBridge):
             def __init__(self, *, disconnect_ok: bool = True) -> None:
@@ -1948,7 +1952,7 @@ class Fix07SafeShutdownTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_cfg = Path(tmp) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_src.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
 
             # Case 1: Account refresh thread times out -> MUST NOT disconnect bridge or accept close yet;
             # after unblocking, deferred close finishes cleanly!

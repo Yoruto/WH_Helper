@@ -29,6 +29,8 @@ from contracts import (
     MarketFeed,
     TradingBridge,
     WatchlistSyncResult,
+    load_build_info,
+    resolve_app_path,
 )
 from strategy_core.runtime import resolve_contract_id
 from strategy_core.scheduling import TradingCalendar, resolve_session_window
@@ -86,8 +88,9 @@ class StrategyWorkbench(QMainWindow):
 
     def __init__(
         self,
-        config_path: str | Path = "config/symbols_sim.json",
+        config_path: str | Path | None = None,
         *,
+        symbols_path: str | Path | None = None,
         bridge_name: str | None = None,
         pid: int | None = None,
         bridge: TradingBridge | None = None,
@@ -96,7 +99,7 @@ class StrategyWorkbench(QMainWindow):
         auto_refresh_ms: int = 3000,
     ) -> None:
         super().__init__()
-        self._config_service = WorkbenchConfigService(config_path)
+        self._config_service = WorkbenchConfigService(config_path, symbols_path=symbols_path)
         self.config_path = self._config_service.config_path
         self.config = self._config_service.config
         self.pid = pid
@@ -108,12 +111,14 @@ class StrategyWorkbench(QMainWindow):
             self.config,
             pid=pid,
             dry_run=False,
+            base_dir=self._config_service.base_dir,
         )
         self._account_service = AccountService(active_bridge, custom_bridge=self._custom_bridge)
 
         self._engine_ctrl = WorkbenchEngineController(
             self.config,
             self.config_path,
+            base_dir=self._config_service.base_dir,
             market_feed=market_feed,
             calendar=calendar,
             parent=self,
@@ -139,12 +144,18 @@ class StrategyWorkbench(QMainWindow):
         self._last_logged_reason: dict[str, str] = {}
         log_cfg = self.config.get("log_file")
         self._log_file: Path | None = (
-            Path(log_cfg)
+            resolve_app_path(log_cfg, base=self._config_service.base_dir)
             if log_cfg
-            else (None if os.environ.get("QT_QPA_PLATFORM") == "offscreen" else Path(".local/workbench_runtime.log"))
+            else (
+                None
+                if os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+                else resolve_app_path(".local/workbench_runtime.log", base=self._config_service.base_dir)
+            )
         )
 
-        self.setWindowTitle("WH_Helper 策略工作台 (DSV)")
+        build_info = load_build_info()
+        ver_tag = f"v{build_info['version']}"
+        self.setWindowTitle(f"WH_Helper 策略工作台 (DSV {ver_tag})")
         resolved_bridge_name = (
             self._bridge.get_status().bridge_name
             if self._custom_bridge
@@ -661,7 +672,12 @@ class StrategyWorkbench(QMainWindow):
         self._latest_snapshot = None
         self._latest_account_report = None
         self._last_account_state = None
-        self._account_service.switch_bridge(bridge_name, self.config, pid=self.pid)
+        self._account_service.switch_bridge(
+            bridge_name,
+            self.config,
+            pid=self.pid,
+            base_dir=self._config_service.base_dir,
+        )
         self.append_log(f"切换 Bridge -> {bridge_name} (实单执行)")
         self.refresh_account_snapshot()
         self._refresh_diagnostics()
@@ -969,8 +985,9 @@ class StrategyWorkbench(QMainWindow):
 
 
 def launch_workbench(
-    config_path: str | Path = "config/symbols_sim.json",
+    config_path: str | Path | None = None,
     *,
+    symbols_path: str | Path | None = None,
     bridge_name: str | None = None,
     pid: int | None = None,
     auto_start: bool = False,
@@ -980,7 +997,12 @@ def launch_workbench(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
     app = QApplication.instance() or QApplication(sys.argv)
-    win = StrategyWorkbench(config_path=config_path, bridge_name=bridge_name, pid=pid)
+    win = StrategyWorkbench(
+        config_path=config_path,
+        symbols_path=symbols_path,
+        bridge_name=bridge_name,
+        pid=pid,
+    )
     win.show()
     if auto_start:
         def _auto_prepare_and_start() -> None:

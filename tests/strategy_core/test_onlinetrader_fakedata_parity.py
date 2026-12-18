@@ -511,8 +511,10 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "Strict parity check requires OnlineTrader fakedata fixture DB "
                 f"(resolved: {_FAKE_DB_PATH})"
             )
-        cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
-        self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        from contracts import load_app_config
+
+        cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
+        self.cfg = load_app_config(cfg_path).config
 
     def _verify_online_trader_baseline_sha(self) -> None:
         if _ONLINE_TRADER_ROOT is None or not _ONLINE_TRADER_ROOT.exists():

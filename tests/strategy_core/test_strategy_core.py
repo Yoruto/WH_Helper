@@ -251,13 +251,9 @@ class StrategyCoreTests(unittest.TestCase):
         self.assertIsNone(st["pending_order"])
 
     def test_multi_symbol_runner_with_fake_feed_and_mock_bridge(self) -> None:
-        import json
+        from contracts import load_app_config
 
-        cfg = json.loads(
-            (Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        cfg = load_app_config(Path(__file__).resolve().parents[2] / "config" / "runtime.json").config
         bridge = MockBridge(auto_fill=True)
         feed = _FakeMarketFeed([[_make_ctp_snap(3980.0, 3979.8, 3980.2)]])
         with tempfile.TemporaryDirectory() as tmp:

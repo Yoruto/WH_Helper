@@ -71,9 +71,31 @@ class WH6UIMap:
 
 
 def load_ui_map(path: str | Path | None = None) -> WH6UIMap:
-    """Load WH6 UI map JSON from default package resource or explicit path."""
-    target = Path(path) if path is not None else Path(__file__).with_name("wh6_ui_map.json")
-    raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
+    """Load WH6 UI map JSON from explicit path, package resource, or frozen bundle root."""
+    checked: list[Path] = []
+    target: Path | None = None
+    if path is not None:
+        cand = Path(path)
+        checked.append(cand)
+        if cand.is_file():
+            target = cand
+    else:
+        from contracts.paths import bundle_root
+
+        for cand in (
+            Path(__file__).with_name("wh6_ui_map.json"),
+            bundle_root() / "bridges" / "wh6" / "ui_tree" / "wh6_ui_map.json",
+        ):
+            checked.append(cand)
+            if cand.is_file():
+                target = cand
+                break
+    if target is None:
+        raise FileNotFoundError(
+            "缺少 WH6 UI 控件映射资源文件 wh6_ui_map.json，已检查路径: "
+            + ", ".join(str(p) for p in checked)
+        )
+    raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8-sig"))
 
     nodes: dict[str, ScreenNode] = {}
     for nid, n_raw in (raw.get("nodes") or {}).items():

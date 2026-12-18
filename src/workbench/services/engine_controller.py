@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from contracts import BridgeError, MarketFeed, TradingBridge
+from contracts import BridgeError, MarketFeed, TradingBridge, resolve_app_path
 from strategy_core.runtime import MultiSymbolRunner
 from strategy_core.scheduling import TradingCalendar
 from workbench.services.account_service import AccountService
@@ -36,6 +36,7 @@ def load_trading_calendar(
     config: Mapping[str, Any],
     config_path: Path,
     *,
+    base_dir: Path | None = None,
     injected_calendar: TradingCalendar | None = None,
 ) -> tuple[TradingCalendar | None, str, bool]:
     """Load configured TradingCalendar with fail-closed sentinel and diagnostic summary."""
@@ -52,7 +53,9 @@ def load_trading_calendar(
 
     path = Path(str(cal_file))
     if not path.is_absolute():
-        path = (config_path.parent / path).resolve()
+        cand_cfg = (config_path.parent / path).resolve()
+        cand_base = resolve_app_path(path, base=base_dir)
+        path = cand_cfg if cand_cfg.exists() else cand_base
     if not path.exists():
         return invalid_calendar_sentinel(), f"加载失败: 文件不存在 ({path})", True
 
@@ -105,6 +108,7 @@ class EngineWorker(QThread):
         bridge: TradingBridge,
         market_feed: MarketFeed | None = None,
         calendar: TradingCalendar | None = None,
+        base_dir: Path | None = None,
     ) -> None:
         super().__init__()
         # Copy immutable snapshots so UI edits never race with the strategy thread.
@@ -116,6 +120,7 @@ class EngineWorker(QThread):
         self.bridge = bridge
         self.market_feed = market_feed
         self.calendar = calendar
+        self.base_dir = base_dir
         self._stop_flag = False
         self._runner_lock = threading.Lock()
         self._runner: MultiSymbolRunner | None = None
@@ -146,7 +151,10 @@ class EngineWorker(QThread):
                 bridge=self.bridge,
                 market_feed=self.market_feed,
                 calendar=self.calendar,
-                state_path=self.config.get("state_file", ".local/wh6-bridge/state.json"),
+                state_path=resolve_app_path(
+                    self.config.get("state_file", ".local/wh6-bridge/state.json"),
+                    base=self.base_dir,
+                ),
                 broker_id=self.config.get("broker_id", "9999"),
                 check_execution_allowed=lambda: (not self._stop_flag, "STRATEGY_STOPPED"),
             )
@@ -213,15 +221,18 @@ class WorkbenchEngineController(QObject):
         config: Mapping[str, Any],
         config_path: Path,
         *,
+        base_dir: Path | None = None,
         market_feed: MarketFeed | None = None,
         calendar: TradingCalendar | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        self.base_dir = base_dir
         self.market_feed = market_feed
         self.calendar, self.calendar_diagnostic, self.calendar_load_failed = load_trading_calendar(
             config,
             config_path,
+            base_dir=base_dir,
             injected_calendar=calendar,
         )
         self.engine_worker: EngineWorker | None = None
@@ -242,6 +253,7 @@ class WorkbenchEngineController(QObject):
             bridge=bridge,
             market_feed=self.market_feed,
             calendar=self.calendar,
+            base_dir=self.base_dir,
         )
         worker.tick_events.connect(self.tick_events)
         worker.feed_status.connect(self.feed_status)

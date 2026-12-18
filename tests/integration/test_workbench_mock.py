@@ -16,8 +16,10 @@ from workbench import create_bridge, extract_wh6_contract_map
 
 class WorkbenchIntegrationTests(unittest.TestCase):
     def test_config_and_bridge_factory(self) -> None:
-        cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        from contracts import load_app_config
+
+        cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
+        cfg = load_app_config(cfg_path).config
 
         mapping = extract_wh6_contract_map(cfg)
         self.assertEqual(mapping["CFFEX.IF2701"], "IF2701")
@@ -40,11 +42,14 @@ class WorkbenchIntegrationTests(unittest.TestCase):
         bridge = MockBridge(auto_fill=True)
         bridge.seed_position("CFFEX.IF2701", "LONG", today_qty=2, avg_price="3980.0")
 
-        cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
+        base_cfg = load_app_config(cfg_path).config
         import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_cfg = Path(tmpdir) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
             win = StrategyWorkbench(
                 config_path=tmp_cfg,
                 bridge=bridge,
@@ -143,12 +148,15 @@ class WorkbenchIntegrationTests(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         bridge = MockBridge(auto_fill=True)
-        cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
+        base_cfg = load_app_config(cfg_path).config
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_cfg = Path(tmpdir) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
             win = StrategyWorkbench(
                 config_path=tmp_cfg,
                 bridge=bridge,
@@ -262,14 +270,16 @@ class WorkbenchIntegrationTests(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         bridge = MockBridge(auto_fill=True)
-        cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
+        from contracts import load_app_config
+
+        cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             bad_state = Path(tmpdir) / "corrupt_state.json"
             bad_state.write_text("{not-valid-json", encoding="utf-8")
 
             tmp_cfg = Path(tmpdir) / "symbols_sim.json"
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg = load_app_config(cfg_path).config
             cfg["state_file"] = str(bad_state)
             tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 

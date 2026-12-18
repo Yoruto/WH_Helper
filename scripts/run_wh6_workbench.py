@@ -16,15 +16,17 @@ if _SRC_DIR not in _existing_pp.split(os.pathsep):
 from workbench import launch_workbench
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="config/symbols_sim.json", help="多品种配置文件路径")
+    parser.add_argument("--config", default=None, help="运行配置路径（默认 config/runtime.json，兼容旧单文件配置）")
+    parser.add_argument("--symbols", default=None, help="覆盖合约清单配置路径（如 config/symbols_night.json）")
     parser.add_argument("--bridge", default=None, help="覆盖配置中的 Bridge 类型 (wh6 | mock)")
     parser.add_argument("--pid", type=int, default=None, help="WH6 模拟版进程 PID")
     parser.add_argument("--auto-start", action="store_true", help="启动工作台后自动检测账户并启动策略引擎")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return launch_workbench(
         config_path=args.config,
+        symbols_path=args.symbols,
         bridge_name=args.bridge,
         pid=args.pid,
         auto_start=args.auto_start,

@@ -11,10 +11,13 @@ This worker strictly handles market-data subscription only:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import ctypes
 import importlib
 import json
 import os
+from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -22,6 +25,79 @@ import time
 from typing import Any, Callable, Iterable
 
 from strategy_core.market.ctp_market import _IPC_PROTOCOL_VERSION, probe_ctp_md_binding
+
+
+def _windows_short_path(path: Path) -> str | None:
+    """Convert a Windows path to its 8.3 short path (ASCII-safe) when supported by the volume."""
+    if os.name != 'nt':
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        get_short = kernel32.GetShortPathNameW
+        get_short.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        get_short.restype = ctypes.c_uint
+        raw = str(path)
+        buf_len = get_short(raw, None, 0)
+        if buf_len <= 0:
+            return None
+        buf = ctypes.create_unicode_buffer(buf_len + 1)
+        written = get_short(raw, buf, buf_len + 1)
+        if 0 < written < buf_len + 1:
+            return buf.value
+    except Exception:
+        return None
+    return None
+
+
+def _create_ascii_flow_dir(base_temp: str | Path | None = None) -> tuple[Path, str]:
+    """Create a temporary flow directory whose path for C++ ``CreateFtdcMdApi`` is strictly ASCII.
+
+    On Windows machines with non-ASCII usernames (e.g. Chinese ``%TEMP%``), CTP C++
+    ``CreateFtdcMdApi`` fails on UTF-8 paths. This helper tries:
+    1. Standard temp dir (directly if ASCII, else via Windows ``GetShortPathNameW``).
+    2. ASCII-safe fallback roots (``PUBLIC``, ``SystemRoot\\Temp``, drive anchor).
+    """
+    primary_dir = Path(tempfile.mkdtemp(prefix='wh-ctp-md-', dir=str(base_temp) if base_temp else None))
+    primary_str = str(primary_dir)
+    if primary_str.isascii():
+        return primary_dir, primary_str
+
+    short_primary = _windows_short_path(primary_dir)
+    if short_primary and short_primary.isascii():
+        return primary_dir, short_primary
+
+    # Short names disabled or non-ASCII: remove initial dir and try ASCII fallback roots
+    shutil.rmtree(primary_dir, ignore_errors=True)
+    fallback_roots: list[Path] = []
+    if os.name == 'nt':
+        pub = os.environ.get('PUBLIC', r'C:\Users\Public').strip()
+        if pub:
+            fallback_roots.append(Path(pub) / 'wh_ctp_flow')
+        sys_root = os.environ.get('SystemRoot', r'C:\Windows').strip()
+        if sys_root:
+            fallback_roots.append(Path(sys_root) / 'Temp' / 'wh_ctp_flow')
+        anchor = Path(sys.executable).resolve().anchor
+        if anchor:
+            fallback_roots.append(Path(anchor) / 'wh_ctp_flow')
+    else:
+        fallback_roots.append(Path('/tmp/wh_ctp_flow'))
+
+    for root in fallback_roots:
+        if not str(root).isascii():
+            continue
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            created = Path(tempfile.mkdtemp(prefix='wh-ctp-md-', dir=str(root)))
+            created_str = str(created)
+            if created_str.isascii():
+                return created, created_str
+            shutil.rmtree(created, ignore_errors=True)
+        except OSError:
+            continue
+
+    raise RuntimeError(
+        f'无法创建纯 ASCII 的 CTP 行情流文件目录（当前临时目录含非 ASCII 字符: {primary_str}）'
+    )
 
 
 _BEIJING = timezone(timedelta(hours=8))
@@ -175,7 +251,7 @@ class OpenCtpMdDriver:
         self._closed = False
         self._inst_to_contract: dict[str, str] = {}
         self._subscribed_insts: set[str] = set()
-        self._flow_dir = tempfile.TemporaryDirectory(prefix='ot-ctp-md-')
+        self._flow_actual_dir, self._flow_ascii_path = _create_ascii_flow_dir()
         self._api: Any = None
         self._spi: Any = None
 
@@ -229,7 +305,7 @@ class OpenCtpMdDriver:
 
     def start(self, contracts: Iterable[str]) -> None:
         self._update_contract_map(contracts)
-        flow_path = self._flow_dir.name + os.sep
+        flow_path = self._flow_ascii_path.rstrip('\\/') + os.sep
         api = self._mdapi.CThostFtdcMdApi.CreateFtdcMdApi(flow_path)
         spi = self._build_spi()
         self._api = api
@@ -380,12 +456,18 @@ class OpenCtpMdDriver:
             except Exception:
                 pass
         try:
-            self._flow_dir.cleanup()
+            shutil.rmtree(self._flow_actual_dir, ignore_errors=True)
         except OSError:
             pass
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stdout):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8')
+            except Exception:
+                pass
     boot_id = ''
     worker_epoch = 0
     driver: OpenCtpMdDriver | None = None

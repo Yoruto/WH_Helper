@@ -614,8 +614,10 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
             self.skipTest("PySide6 is not installed")
             return
 
+        from contracts import load_app_config
+
         app = QApplication.instance() or QApplication([])
-        cfg_path = Path(__file__).resolve().parents[1] / "config" / "symbols_sim.json"
+        base_cfg = load_app_config(Path(__file__).resolve().parents[1] / "config" / "runtime.json").config
 
         class _TrackedBridge(MockBridge):
             def __init__(self) -> None:
@@ -632,7 +634,7 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_cfg = Path(tmp) / "symbols_sim.json"
-            tmp_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+            tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")
             bridge = _TrackedBridge()
             win = StrategyWorkbench(config_path=tmp_cfg, bridge=bridge, auto_refresh_ms=0)
 
