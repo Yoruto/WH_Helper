@@ -287,6 +287,224 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_real_workbench_engine_end_to_end_lifecycle_and_restart_no_replay(self) -> None:
+        """End-to-end verification through real StrategyWorkbench -> EngineWorker -> MultiSymbolRunner -> MockBridge."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication
+            from workbench import StrategyWorkbench
+        except ImportError:
+            self.skipTest("PySide6 is not installed")
+            return
+
+        from datetime import datetime, timedelta, timezone
+        import tempfile
+        import time
+        from unittest.mock import patch
+        from strategy_core.market.market_data import normalize_ctp_depth
+        from strategy_core.state import StateStore
+
+        bj = timezone(timedelta(hours=8))
+
+        class _LiveScriptedFeed:
+            def __init__(self, batches: list[list]) -> None:
+                self._batches = list(batches)
+                self.started_contracts: list[str] = []
+                self.received = 0
+
+            def start(self, contracts) -> None:
+                self.started_contracts = list(contracts)
+
+            def poll_supervision(self) -> None:
+                return None
+
+            def drain_snapshots(self) -> list:
+                if not self._batches:
+                    return []
+                batch = self._batches.pop(0)
+                self.received += len(batch)
+                return batch
+
+            def status(self) -> dict:
+                return {"state": "SUBSCRIBED", "mailbox": {"received_count": self.received}}
+
+            def close(self) -> None:
+                return None
+
+        def _q(cid: str, hhmmss: str, px: float, hi: float, lo: float, open_px: float, seq: int):
+            exch, sym = cid.split(".", 1)
+            return normalize_ctp_depth(
+                {
+                    "InstrumentID": sym,
+                    "ExchangeID": exch,
+                    "ActionDay": "20261218",
+                    "TradingDay": "20261218",
+                    "UpdateTime": hhmmss,
+                    "UpdateMillisec": 0,
+                    "LastPrice": px,
+                    "OpenPrice": open_px,
+                    "HighestPrice": hi,
+                    "LowestPrice": lo,
+                    "BidPrice1": px,
+                    "AskPrice1": px,
+                    "UpperLimitPrice": px + 500.0,
+                    "LowerLimitPrice": px - 500.0,
+                },
+                contract_id=cid,
+                source_epoch=1,
+                recv_seq=seq,
+                received_mono_ns=time.monotonic_ns(),
+                tick_size="1",
+                source_time_utc=f"2026-12-18T{hhmmss}+08:00",
+            )
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "e2e_state.json"
+            tmp_cfg = Path(tmpdir) / "symbols_e2e.json"
+            cfg = {
+                "bridge": "mock",
+                "state_file": str(state_path),
+                "trade": {
+                    "block_trading_breaks": False,
+                    "geometry_filter_enabled": False,
+                    "first_minute_jump_block_enabled": False,
+                    "first_minute_hysteresis_enabled": False,
+                    "morning_open_gap_block_enabled": True,
+                    "morning_open_gap_ratio": "0.03",
+                    "near_limit_block_enabled": False,
+                    "take_profit_limit_block_enabled": False,
+                    "no_open_after_open": False,
+                    "no_open_before_close_minutes": "0",
+                    "close_before_seconds": 0,
+                    "max_quote_age_seconds": "0",
+                    "min_days_to_expiry": 5,
+                    "half_close_enabled": True,
+                    "protect_80_enabled": True,
+                    "protect_80_ratio": "0.8",
+                    "protect_keep_ratio": "0.5",
+                    "stop_day_on_profit": True,
+                },
+                "symbols": [
+                    {
+                        "name": "螺纹",
+                        "contract_id": "SHFE.rb2701",
+                        "wh6_code": "rb2701",
+                        "tick_size": "1",
+                        "multiplier": "10",
+                        "open_offset": "20",
+                        "stop_offset": "10",
+                        "profit_offset": "30",
+                        "half_close_ratio": "0.5",
+                        "order_volume": 2,
+                        "expiry_date": "2027-01-15",
+                        "enabled": True,
+                    },
+                    {
+                        "name": "临期豆油",
+                        "contract_id": "DCE.y2701",
+                        "wh6_code": "y2701",
+                        "tick_size": "1",
+                        "multiplier": "10",
+                        "open_offset": "20",
+                        "stop_offset": "10",
+                        "profit_offset": "30",
+                        "half_close_ratio": "0.5",
+                        "order_volume": 1,
+                        "expiry_date": "2026-12-20",
+                        "enabled": True,
+                    },
+                ],
+            }
+            tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Batch 1: rb2701 NORMAL_ENTRY (2 lots) + y2701 EXPIRY_ENTRY_BLOCK (2 days <= 5)
+            # Batch 2: rb2701 PARTIAL_STAGE_1 (close 1 lot)
+            # Batch 3: rb2701 PROTECTION_ACTIVATED
+            # Batch 4: rb2701 TAKE_PROFIT (close remaining 1 lot -> day_stop=True)
+            batches = [
+                [
+                    _q("SHFE.rb2701", "09:10:00", 3520.0, 3520.0, 3500.0, 3505.0, 1),
+                    _q("DCE.y2701", "09:10:00", 8020.0, 8020.0, 8000.0, 8005.0, 2),
+                ],
+                [_q("SHFE.rb2701", "09:11:00", 3535.0, 3535.0, 3500.0, 3505.0, 3)],
+                [_q("SHFE.rb2701", "09:12:00", 3544.0, 3544.0, 3500.0, 3505.0, 4)],
+                [_q("SHFE.rb2701", "09:13:00", 3551.0, 3551.0, 3500.0, 3505.0, 5)],
+            ]
+            bridge = MockBridge(auto_fill=True)
+            bridge.connect()
+            feed = _LiveScriptedFeed(batches)
+
+            class _FixedDayDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    base = datetime(2026, 12, 18, 9, 15, 0, tzinfo=bj)
+                    return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+            with patch("strategy_core.runtime.runner.datetime", _FixedDayDatetime):
+                win = StrategyWorkbench(
+                    config_path=tmp_cfg,
+                    bridge=bridge,
+                    market_feed=feed,
+                    auto_refresh_ms=0,
+                )
+                try:
+                    self.assertTrue(win.start_engine(interactive=False))
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        app.processEvents()
+                        if len(bridge.submitted_intents) >= 3 and not feed._batches:
+                            break
+                        time.sleep(0.05)
+                    win.stop_engine()
+                    assert win._worker is not None
+                    self.assertTrue(win._worker.wait(5000))
+                    app.processEvents()
+                finally:
+                    win.close()
+                    app.processEvents()
+
+            # Real workbench engine path executed OPEN 2 -> CLOSE_TODAY 1 -> CLOSE_TODAY 1 on rb2701; 0 orders on y2701
+            self.assertEqual(
+                [(i.contract, i.side, i.offset, i.quantity) for i in bridge.submitted_intents],
+                [
+                    ("SHFE.rb2701", "BUY", "OPEN", 2),
+                    ("SHFE.rb2701", "SELL", "CLOSE_TODAY", 1),
+                    ("SHFE.rb2701", "SELL", "CLOSE_TODAY", 1),
+                ],
+            )
+            persisted = StateStore(state_path).load()
+            self.assertTrue(persisted["SHFE.rb2701"]["day_stop"])
+            self.assertIsNone(persisted["SHFE.rb2701"]["position"])
+            self.assertEqual(persisted["DCE.y2701"]["expiry_days_checked"], 2)
+
+            # Restart Workbench on same StateStore with same entry signal -> MUST NOT replay old entry!
+            count_before_restart = len(bridge.submitted_intents)
+            feed2 = _LiveScriptedFeed([[_q("SHFE.rb2701", "09:20:00", 3520.0, 3520.0, 3500.0, 3505.0, 6)]])
+            with patch("strategy_core.runtime.runner.datetime", _FixedDayDatetime):
+                win2 = StrategyWorkbench(
+                    config_path=tmp_cfg,
+                    bridge=bridge,
+                    market_feed=feed2,
+                    auto_refresh_ms=0,
+                )
+                try:
+                    self.assertTrue(win2.start_engine(interactive=False))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        app.processEvents()
+                        if not feed2._batches:
+                            break
+                        time.sleep(0.05)
+                    win2.stop_engine()
+                    assert win2._worker is not None
+                    self.assertTrue(win2._worker.wait(5000))
+                    app.processEvents()
+                finally:
+                    win2.close()
+                    app.processEvents()
+            self.assertEqual(len(bridge.submitted_intents), count_before_restart)
+
 
 if __name__ == "__main__":
     unittest.main()

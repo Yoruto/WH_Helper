@@ -38,17 +38,41 @@ _OT_TO_WH_OFFSET: dict[str, str] = {
     "CLOSEYESTERDAY": "CLOSE_YESTERDAY",
 }
 
-_ONLINE_TRADER_ROOT = Path(os.environ.get("ONLINE_TRADER_ROOT", r"E:\online-trader"))
 _ONLINE_TRADER_BASELINE_COMMIT = "dde3f10148a11b7e8507a871ce0e46f686e1149d"
-_FAKE_DB_PATH = (
-    _ONLINE_TRADER_ROOT
-    / "qa"
-    / "fixtures"
-    / "market"
-    / "synthetic"
-    / "2026-11-25-fullmarket-v1"
-    / "market_fixture.sqlite3"
+_STRICT_PARITY_REQUIRED = (
+    os.environ.get("WH_REQUIRE_PARITY", "").strip().lower() in {"1", "true", "yes"}
+    or bool(os.environ.get("ONLINE_TRADER_ROOT", "").strip())
+    or bool(os.environ.get("ONLINE_TRADER_FIXTURE_DB", "").strip())
 )
+
+
+def _resolve_online_trader_root() -> Path | None:
+    env_root = os.environ.get("ONLINE_TRADER_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    sibling = Path(__file__).resolve().parents[3] / "online-trader"
+    return sibling if sibling.exists() else None
+
+
+def _resolve_fake_db_path(root: Path | None) -> Path | None:
+    env_db = os.environ.get("ONLINE_TRADER_FIXTURE_DB", "").strip()
+    if env_db:
+        return Path(env_db)
+    if root is None:
+        return None
+    return (
+        root
+        / "qa"
+        / "fixtures"
+        / "market"
+        / "synthetic"
+        / "2026-11-25-fullmarket-v1"
+        / "market_fixture.sqlite3"
+    )
+
+
+_ONLINE_TRADER_ROOT = _resolve_online_trader_root()
+_FAKE_DB_PATH = _resolve_fake_db_path(_ONLINE_TRADER_ROOT)
 _BJ = timezone(timedelta(hours=8))
 
 
@@ -64,6 +88,7 @@ class _FakeQuote:
     tick_size: str | None
     lower_limit: str | None
     upper_limit: str | None
+    open: str | None = None
 
 
 class _FakeFeed:
@@ -102,6 +127,10 @@ class _SimpleRecordingPort:
 
 
 def _load_ot_runtime():
+    if _ONLINE_TRADER_ROOT is None or not _ONLINE_TRADER_ROOT.exists():
+        raise AssertionError(
+            "OnlineTrader reference repo unavailable; set ONLINE_TRADER_ROOT to the pinned reference checkout."
+        )
     ot_src = _ONLINE_TRADER_ROOT / "src"
     if str(ot_src) not in sys.path:
         sys.path.append(str(ot_src))
@@ -113,6 +142,8 @@ def _load_ot_runtime():
 
 
 def _load_ticks(symbol: str, *, limit: int = 3000, stride: int = 10) -> list[dict]:
+    if _FAKE_DB_PATH is None or not _FAKE_DB_PATH.exists():
+        raise AssertionError(f"OnlineTrader fakedata fixture unavailable: {_FAKE_DB_PATH}")
     conn = sqlite3.connect(str(_FAKE_DB_PATH))
     try:
         rows = conn.execute(
@@ -462,15 +493,30 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
             self.assertEqual(out["decision"]["reason"], expected_reason)
 
 
-@unittest.skipUnless(_FAKE_DB_PATH.exists(), "E:\\online-trader fakedata fixture not available")
+@unittest.skipUnless(
+    (_FAKE_DB_PATH is not None and _FAKE_DB_PATH.exists()) or _STRICT_PARITY_REQUIRED,
+    "OnlineTrader fixture not configured; set ONLINE_TRADER_ROOT or WH_REQUIRE_PARITY=1 for strict parity",
+)
 class OnlineTraderFakeDataParityTests(unittest.TestCase):
     baseline_commit = _ONLINE_TRADER_BASELINE_COMMIT
 
     def setUp(self) -> None:
+        if _ONLINE_TRADER_ROOT is None or not _ONLINE_TRADER_ROOT.exists():
+            self.fail(
+                "Strict parity check requires ONLINE_TRADER_ROOT pointing to an existing OnlineTrader repo "
+                f"(resolved: {_ONLINE_TRADER_ROOT})"
+            )
+        if _FAKE_DB_PATH is None or not _FAKE_DB_PATH.exists():
+            self.fail(
+                "Strict parity check requires OnlineTrader fakedata fixture DB "
+                f"(resolved: {_FAKE_DB_PATH})"
+            )
         cfg_path = Path(__file__).resolve().parents[2] / "config" / "symbols_sim.json"
         self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
     def _verify_online_trader_baseline_sha(self) -> None:
+        if _ONLINE_TRADER_ROOT is None or not _ONLINE_TRADER_ROOT.exists():
+            self.fail(f"OnlineTrader repo path missing: {_ONLINE_TRADER_ROOT}")
         proc = subprocess.run(
             ["git", "-C", str(_ONLINE_TRADER_ROOT), "rev-parse", "HEAD"],
             capture_output=True,
@@ -485,6 +531,11 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             _ONLINE_TRADER_BASELINE_COMMIT,
             f"OnlineTrader HEAD mismatch: expected {_ONLINE_TRADER_BASELINE_COMMIT}, got {actual_sha}",
         )
+
+    def test_parity_00_reference_repo_and_fixture_baseline_verified(self) -> None:
+        self._verify_online_trader_baseline_sha()
+        assert _FAKE_DB_PATH is not None
+        self.assertTrue(_FAKE_DB_PATH.exists(), f"Missing fixture DB: {_FAKE_DB_PATH}")
 
     def _run_dsv_session_parity(
         self,
@@ -889,8 +940,8 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             )
             try:
                 session.command({"id": "start", "action": "START"})
+                active_ot_day = trading_day
                 for idx, step in enumerate(steps, start=1):
-                    ot_seq += 1
                     bj_dt = datetime.fromisoformat(step["bj_iso"])
                     utc_iso = bj_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
                     cur_session: SessionWindow = step["session"]
@@ -917,10 +968,15 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                         tick_size=str(spec["tick_size"]),
                         lower_limit=str(step.get("lower_limit", "1000")),
                         upper_limit=str(step.get("upper_limit", "9000")),
+                        open=str(step["open"]) if step.get("open") is not None else None,
                     )
                     wh_frame: dict = {"wall_time": step["bj_iso"]}
                     if step.get("opening_observation"):
                         wh_frame["wall_reads"] = {"opening_observation": step["bj_iso"]}
+                    if "morning_open_price" in step:
+                        wh_frame["morning_open_price"] = step["morning_open_price"]
+                    if "days_to_expiry" in step:
+                        wh_frame["days_to_expiry"] = step["days_to_expiry"]
                     wh_out, _ = run_once(
                         state=wh_state,
                         snapshot=quote,
@@ -938,22 +994,23 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                     )
                     wh_reasons.append(wh_out["decision"].get("reason", ""))
 
+                    ot_tick: dict = {
+                        "native_time": utc_iso,
+                        "candle_id": step["candle_id"],
+                        "last": str(step["last"]),
+                        "day_high": str(step["day_high"]),
+                        "day_low": str(step["day_low"]),
+                        "bid1": str(step.get("bid1", step["last"])),
+                        "ask1": str(step.get("ask1", step["last"])),
+                        "tick_size": str(spec["tick_size"]),
+                        "lower_limit": str(step.get("lower_limit", "1000")),
+                        "upper_limit": str(step.get("upper_limit", "9000")),
+                    }
+                    if step.get("open") is not None:
+                        ot_tick["open"] = str(step["open"])
                     ot_mkt: dict = {
                         "contract_id": symbol,
-                        "ticks": [
-                            {
-                                "native_time": utc_iso,
-                                "candle_id": step["candle_id"],
-                                "last": str(step["last"]),
-                                "day_high": str(step["day_high"]),
-                                "day_low": str(step["day_low"]),
-                                "bid1": str(step.get("bid1", step["last"])),
-                                "ask1": str(step.get("ask1", step["last"])),
-                                "tick_size": str(spec["tick_size"]),
-                                "lower_limit": str(step.get("lower_limit", "1000")),
-                                "upper_limit": str(step.get("upper_limit", "9000")),
-                            }
-                        ],
+                        "ticks": [ot_tick],
                         "opening_session": cur_session.is_opening_session,
                         "session_open": open_utc,
                         "session_close": close_utc,
@@ -979,11 +1036,38 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                         ot_mkt["wall_reads"] = {"opening_observation": utc_iso}
                     if step.get("night_boundary_utc"):
                         ot_mkt["night_boundary"] = step["night_boundary_utc"]
+                    if "morning_open_price" in step:
+                        ot_mkt["morning_open_price"] = step["morning_open_price"]
+                    if "days_to_expiry" in step:
+                        ot_mkt["days_to_expiry"] = step["days_to_expiry"]
 
+                    if cur_session.trading_day != active_ot_day:
+                        ot_seq += 1
+                        roll_mkt = dict(ot_mkt)
+                        roll_mkt["ticks"] = []
+                        session.apply_round(
+                            {
+                                "id": f"sroll-{ot_seq}",
+                                "sequence": ot_seq,
+                                "session_id": "scripted-parity",
+                                "trading_day": cur_session.trading_day,
+                                "synchronized": True,
+                                "wall_time": utc_iso,
+                                "monotonic_ms": ot_seq * 1000,
+                                "market": [roll_mkt],
+                                "native": pending_facts,
+                            }
+                        )
+                        pending_facts = []
+                        active_ot_day = cur_session.trading_day
+                        session.command({"id": f"start-{active_ot_day}-{ot_seq}", "action": "START"})
+
+                    ot_seq += 1
                     ot_frame = {
                         "id": f"sround-{ot_seq}",
                         "sequence": ot_seq,
                         "session_id": "scripted-parity",
+                        "trading_day": active_ot_day,
                         "wall_time": utc_iso,
                         "monotonic_ms": ot_seq * 1000,
                         "market": [ot_mkt],
@@ -1840,6 +1924,539 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 self.assertEqual(wh_state["fills"][0]["quantity"], 1)
             finally:
                 ot_sess.close()
+
+    def test_parity_08_open_close_limits_morning_gap_expiry_trailing_and_day_rollover(self) -> None:
+        day1 = SessionWindow("2026-12-18", "2026-12-18T09:00:00+08:00", "2026-12-18T15:00:00+08:00", True, False)
+        day2 = SessionWindow("2026-12-21", "2026-12-21T09:00:00+08:00", "2026-12-21T15:00:00+08:00", True, False)
+        spec = {
+            "contract_id": "SHFE.rb2701",
+            "tick_size": "1",
+            "multiplier": "10",
+            "open_offset": "20",
+            "stop_offset": "10",
+            "profit_offset": "30",
+            "half_close_ratio": "0.5",
+            "order_volume": 2,
+        }
+
+        # Subcase A: Opening wait + normal entry + protect_80 activation + protected floor + pre-close window
+        res_limits = self._run_scripted_parity(
+            symbol="SHFE.rb2701",
+            spec=spec,
+            trading_day="2026-12-18",
+            trade_overrides={
+                "no_open_after_open": True,
+                "no_open_after_open_minutes": 5,
+                "no_open_before_close_minutes": 10,
+                "protect_80_enabled": True,
+                "protect_80_ratio": 0.8,
+                "protect_keep_ratio": 0.5,
+            },
+            steps=[
+                {"bj_iso": "2026-12-18T09:02:00+08:00", "candle_id": "2026-12-18 09:02", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T09:06:00+08:00", "candle_id": "2026-12-18 09:06", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3545, "day_high": 3545, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T09:12:00+08:00", "candle_id": "2026-12-18 09:12", "last": 3534, "day_high": 3545, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T14:52:00+08:00", "candle_id": "2026-12-18 14:52", "last": 3520, "day_high": 3545, "day_low": 3500, "session": day1},
+            ],
+        )
+        self.assertEqual(
+            res_limits["reasons"],
+            ["OPENING_WAIT", "NORMAL_ENTRY", "PROTECTION_ACTIVATED", "PROTECTED_FLOOR", "CLOSE_ENTRY_WINDOW"],
+        )
+        self.assertEqual(
+            [(i.side, i.offset, i.quantity) for i in res_limits["wh_intents"]],
+            [("BUY", "OPEN", 2), ("SELL", "CLOSE_TODAY", 2)],
+        )
+
+        # Subcase B: Morning open gap protection via real tick.open (missing -> unavailable, gap -> block, clean -> allow)
+        res_gap = self._run_scripted_parity(
+            symbol="SHFE.rb2701",
+            spec=spec,
+            trading_day="2026-12-18",
+            trade_overrides={
+                "morning_open_gap_block_enabled": True,
+                "morning_open_gap_ratio": 0.03,
+                "chase_window_minutes": 1,
+            },
+            steps=[
+                {"bj_iso": "2026-12-18T09:00:10+08:00", "candle_id": "2026-12-18 09:00", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T09:00:20+08:00", "candle_id": "2026-12-18 09:00", "last": 3520, "day_high": 3522, "day_low": 3500, "open": 3525, "session": day1},
+                {"bj_iso": "2026-12-18T09:00:40+08:00", "candle_id": "2026-12-18 09:01", "last": 3520, "day_high": 3522, "day_low": 3500, "open": 3520, "session": day1},
+            ],
+        )
+        self.assertEqual(
+            res_gap["reasons"],
+            ["MORNING_OPEN_PRICE_UNAVAILABLE", "MORNING_OPEN_GAP_BLOCK", "NORMAL_ENTRY"],
+        )
+        self.assertEqual(len(res_gap["wh_intents"]), 1)
+
+        # Subcase C: min_days_to_expiry block vs allow
+        res_exp_block = self._run_scripted_parity(
+            symbol="SHFE.rb2701",
+            spec=spec,
+            trading_day="2026-12-18",
+            trade_overrides={"min_days_to_expiry": 5},
+            steps=[
+                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3520, "day_high": 3522, "day_low": 3500, "days_to_expiry": 3, "session": day1},
+            ],
+        )
+        self.assertEqual(res_exp_block["reasons"], ["EXPIRY_ENTRY_BLOCK"])
+        self.assertEqual(len(res_exp_block["wh_intents"]), 0)
+
+        res_exp_allow = self._run_scripted_parity(
+            symbol="SHFE.rb2701",
+            spec=spec,
+            trading_day="2026-12-18",
+            trade_overrides={"min_days_to_expiry": 5},
+            steps=[
+                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3520, "day_high": 3522, "day_low": 3500, "days_to_expiry": 10, "session": day1},
+            ],
+        )
+        self.assertEqual(res_exp_allow["reasons"], ["NORMAL_ENTRY"])
+        self.assertEqual(len(res_exp_allow["wh_intents"]), 1)
+
+        # Subcase D: Trailing stop -> day_stop -> DAY_STOP -> trading-day rollover clears day_stop & re-enters
+        res_trail_roll = self._run_scripted_parity(
+            symbol="SHFE.rb2701",
+            spec=spec,
+            trading_day="2026-12-18",
+            trade_overrides={
+                "protect_80_enabled": False,
+                "trailing_activate_ratio": 0.8,
+                "trailing_pullback_ratio": 0.1,
+                "stop_day_on_trailing": True,
+            },
+            steps=[
+                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T09:11:00+08:00", "candle_id": "2026-12-18 09:11", "last": 3545, "day_high": 3545, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T09:12:00+08:00", "candle_id": "2026-12-18 09:12", "last": 3541, "day_high": 3545, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-18T09:15:00+08:00", "candle_id": "2026-12-18 09:15", "last": 3520, "day_high": 3545, "day_low": 3500, "session": day1},
+                {"bj_iso": "2026-12-21T09:10:00+08:00", "candle_id": "2026-12-21 09:10", "last": 3620, "day_high": 3622, "day_low": 3600, "session": day2},
+            ],
+        )
+        self.assertEqual(
+            res_trail_roll["reasons"],
+            ["NORMAL_ENTRY", "HOLD_PROTECT", "TRAILING_STOP", "DAY_STOP", "NORMAL_ENTRY"],
+        )
+        self.assertFalse(res_trail_roll["wh_state"]["day_stop"])
+        self.assertEqual(
+            [(i.side, i.offset, i.quantity) for i in res_trail_roll["wh_intents"]],
+            [("BUY", "OPEN", 2), ("SELL", "CLOSE_TODAY", 2), ("BUY", "OPEN", 2)],
+        )
+
+    def test_parity_09_multisymbol_runner_path_matches_onlinetrader_sequence(self) -> None:
+        """Verify real MultiSymbolRunner (+CTP OpenPrice, expiry_date, BarAggregator, StateStore) matches DsvSession."""
+        self._verify_online_trader_baseline_sha()
+        load_confirmed_baseline, DsvProfile, DsvSession = _load_ot_runtime()
+
+        trade_overrides = {
+            "aggressive_mode": False,
+            "passive_entry_first": False,
+            "max_risk_ratio": 0.85,
+            "total_margin_cap": 0.7,
+            "risk_per_trade_ratio": 0.002,
+            "max_volume": 30,
+            "min_one_lot_fallback": True,
+            "max_daily_orders": 200,
+            "max_net_loss_stops": 0,
+            "month_stop_days": 0,
+            "max_symbols_enabled": False,
+            "participate_auction": False,
+            "no_open_after_open": False,
+            "no_open_after_open_minutes": 0,
+            "no_open_before_close_minutes": 0,
+            "close_before_seconds": 0,
+            "max_quote_age_seconds": 0,
+            "min_days_to_expiry": 5,
+            "geometry_filter_enabled": False,
+            "first_minute_jump_block_enabled": False,
+            "first_minute_hysteresis_enabled": False,
+            "morning_open_gap_block_enabled": True,
+            "morning_open_gap_ratio": 0.03,
+            "chase_window_minutes": 1,
+            "near_limit_block_enabled": False,
+            "take_profit_limit_block_enabled": False,
+            "stop_cooldown_enabled": False,
+            "require_trigger_update": False,
+            "no_chase_after_act": False,
+            "continuation_entry": False,
+            "protect_80_enabled": True,
+            "protect_80_ratio": 0.8,
+            "protect_keep_ratio": 0.5,
+            "protect_stop_day": False,
+            "stop_day_on_trailing": False,
+            "stop_day_on_profit": True,
+            "half_close_enabled": True,
+            "half_stage2": False,
+            "trailing_activate_ratio": 0.8,
+            "trailing_pullback_ratio": 0.1,
+        }
+        base_settings = load_confirmed_baseline()[0].to_settings()
+        base_settings["trade"].update(trade_overrides)
+        base_settings["symbols"] = [
+            {
+                "name": "SHFE.rb2701",
+                "code": "SHFE.rb2701",
+                "open_offset": 20.0,
+                "stop_offset": 10.0,
+                "profit_offset": 40.0,
+                "order_volume": 2,
+                "half_close_ratio": 0.5,
+                "hysteresis_points": 0.0,
+            },
+            {
+                "name": "CFFEX.IF2701",
+                "code": "CFFEX.IF2701",
+                "open_offset": 15.0,
+                "stop_offset": 8.0,
+                "profit_offset": 25.0,
+                "order_volume": 1,
+                "half_close_ratio": 0.5,
+                "hysteresis_points": 0.0,
+            },
+            {
+                "name": "DCE.i2701",
+                "code": "DCE.i2701",
+                "open_offset": 10.0,
+                "stop_offset": 5.0,
+                "profit_offset": 20.0,
+                "order_volume": 1,
+                "half_close_ratio": 0.5,
+                "hysteresis_points": 0.0,
+            },
+        ]
+        profile = DsvProfile.from_settings(base_settings)
+        port = _SimpleRecordingPort()
+
+        wh_symbols = [
+            {
+                "name": "螺纹",
+                "contract_id": "SHFE.rb2701",
+                "tick_size": "1",
+                "multiplier": "10",
+                "open_offset": "20",
+                "stop_offset": "10",
+                "profit_offset": "40",
+                "half_close_ratio": "0.5",
+                "order_volume": 2,
+                "expiry_date": "2027-01-15",
+                "enabled": True,
+            },
+            {
+                "name": "股指",
+                "contract_id": "CFFEX.IF2701",
+                "tick_size": "0.2",
+                "multiplier": "300",
+                "open_offset": "15",
+                "stop_offset": "8",
+                "profit_offset": "25",
+                "half_close_ratio": "0.5",
+                "order_volume": 1,
+                "expiry_date": "2027-01-15",
+                "enabled": True,
+            },
+            {
+                "name": "铁矿近月",
+                "contract_id": "DCE.i2701",
+                "tick_size": "0.5",
+                "multiplier": "100",
+                "open_offset": "10",
+                "stop_offset": "5",
+                "profit_offset": "20",
+                "half_close_ratio": "0.5",
+                "order_volume": 1,
+                "expiry_date": "2026-12-20",  # days_to_expiry = 2 <= 5 -> EXPIRY_ENTRY_BLOCK
+                "enabled": True,
+            },
+        ]
+
+        # Four synchronized rounds on 2026-12-18 (Friday):
+        #  R1 (09:00:20): rb gap-blocked (OpenPrice=3525 > 3520+0.6); IF outside session (09:30 open); i expiry-blocked (2d <= 5d)
+        #  R2 (09:35:00): rb NORMAL_ENTRY (2 lots); IF NORMAL_ENTRY (1 lot); i EXPIRY_ENTRY_BLOCK
+        #  R3 (09:36:00): rb PARTIAL_STAGE_1 (CLOSE_TODAY 1 lot); IF STOP_LOSS (CLOSE 1 lot); i EXPIRY_ENTRY_BLOCK
+        #  R4 (09:37:00): rb TAKE_PROFIT (CLOSE_TODAY 1 lot, day_stop=True); IF TRIGGER_NOT_REACHED; i EXPIRY_ENTRY_BLOCK
+        rounds = [
+            {
+                "bj_time": datetime(2026, 12, 18, 9, 0, 20, tzinfo=_BJ),
+                "quotes": {
+                    "SHFE.rb2701": {"last": 3520, "high": 3522, "low": 3500, "open": 3525, "low_lim": 3200, "up_lim": 3800},
+                    "CFFEX.IF2701": {"last": 4005, "high": 4008, "low": 4000, "open": 4002, "low_lim": 3600, "up_lim": 4400},
+                    "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
+                },
+            },
+            {
+                "bj_time": datetime(2026, 12, 18, 9, 35, 0, tzinfo=_BJ),
+                "quotes": {
+                    "SHFE.rb2701": {"last": 3520, "high": 3522, "low": 3500, "open": 3520, "low_lim": 3200, "up_lim": 3800},
+                    "CFFEX.IF2701": {"last": 4015, "high": 4016, "low": 4000, "open": 4015, "low_lim": 3600, "up_lim": 4400},
+                    "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
+                },
+            },
+            {
+                "bj_time": datetime(2026, 12, 18, 9, 36, 0, tzinfo=_BJ),
+                "quotes": {
+                    "SHFE.rb2701": {"last": 3542, "high": 3542, "low": 3500, "open": 3520, "low_lim": 3200, "up_lim": 3800},
+                    "CFFEX.IF2701": {"last": 4005, "high": 4016, "low": 4000, "open": 4015, "low_lim": 3600, "up_lim": 4400},
+                    "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
+                },
+            },
+            {
+                "bj_time": datetime(2026, 12, 18, 9, 37, 0, tzinfo=_BJ),
+                "quotes": {
+                    "SHFE.rb2701": {"last": 3560, "high": 3560, "low": 3500, "open": 3520, "low_lim": 3200, "up_lim": 3800},
+                    "CFFEX.IF2701": {"last": 4008, "high": 4016, "low": 4000, "open": 4015, "low_lim": 3600, "up_lim": 4400},
+                    "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
+                },
+            },
+        ]
+
+        tick_sizes = {"SHFE.rb2701": "1", "CFFEX.IF2701": "0.2", "DCE.i2701": "0.5"}
+        multipliers = {"SHFE.rb2701": "10", "CFFEX.IF2701": "300", "DCE.i2701": "100"}
+        days_exp = {"SHFE.rb2701": 28, "CFFEX.IF2701": 28, "DCE.i2701": 2}
+        feed_batches = []
+        seq_counter = 0
+        for rnd in rounds:
+            bj_dt = rnd["bj_time"]
+            batch = []
+            for cid, q in rnd["quotes"].items():
+                seq_counter += 1
+                exch, inst = cid.split(".", 1)
+                batch.append(
+                    normalize_ctp_depth(
+                        {
+                            "InstrumentID": inst,
+                            "ExchangeID": exch,
+                            "ActionDay": bj_dt.strftime("%Y%m%d"),
+                            "TradingDay": "20261218",
+                            "UpdateTime": bj_dt.strftime("%H:%M:%S"),
+                            "UpdateMillisec": 0,
+                            "LastPrice": q["last"],
+                            "OpenPrice": q["open"],
+                            "BidPrice1": q["last"],
+                            "AskPrice1": q["last"],
+                            "HighestPrice": q["high"],
+                            "LowestPrice": q["low"],
+                            "UpperLimitPrice": q["up_lim"],
+                            "LowerLimitPrice": q["low_lim"],
+                        },
+                        contract_id=cid,
+                        source_epoch=1,
+                        recv_seq=seq_counter,
+                        received_mono_ns=seq_counter * 1_000_000,
+                        tick_size=tick_sizes[cid],
+                    )
+                )
+            feed_batches.append(batch)
+
+        bridge = MockBridge(equity="1000000", available="850000", risk_ratio="0.15", auto_fill=True)
+        wh_reasons_by_cid: dict[str, list[str]] = {cid: [] for cid in tick_sizes}
+        ot_reasons_by_cid: dict[str, list[str]] = {cid: [] for cid in tick_sizes}
+        ot_pos = {cid: {"long": 0, "short": 0} for cid in tick_sizes}
+        pending_facts: list[dict] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "runner_state.json"
+            runner = MultiSymbolRunner(
+                symbols=wh_symbols,
+                settings=base_settings["trade"] | {"block_trading_breaks": False, "pending_cancel_seconds": 5},
+                bridge=bridge,
+                market_feed=_FakeFeed(feed_batches),
+                state_path=state_path,
+            )
+            runner.start()
+            session = DsvSession(
+                Path(tmp) / "multi_facts.db",
+                account_key="DEV:multi-runner-parity",
+                provider="OFFLINE",
+                trading_day="2026-12-18",
+                profile=profile,
+                port=port,
+            )
+            try:
+                session.command({"id": "start", "action": "START"})
+                ot_seq = 0
+                for r_idx, rnd in enumerate(rounds, start=1):
+                    bj_dt = rnd["bj_time"]
+                    utc_iso = bj_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                    candle_id = bj_dt.strftime("%Y-%m-%d %H:%M")
+
+                    events = runner.step(now=bj_dt)
+                    by_cid = {ev["contract_id"]: ev for ev in events}
+                    for cid in tick_sizes:
+                        wh_reasons_by_cid[cid].append(by_cid[cid]["outcome"]["decision"]["reason"])
+
+                    ot_markets = []
+                    for cid, q in rnd["quotes"].items():
+                        sess_win = resolve_session_window(cid, bj_dt)
+                        open_utc = (
+                            datetime.fromisoformat(sess_win.session_open)
+                            .astimezone(timezone.utc)
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+                        close_utc = (
+                            datetime.fromisoformat(sess_win.session_close)
+                            .astimezone(timezone.utc)
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+                        ot_markets.append(
+                            {
+                                "contract_id": cid,
+                                "ticks": [
+                                    {
+                                        "native_time": utc_iso,
+                                        "candle_id": candle_id,
+                                        "last": str(q["last"]),
+                                        "open": str(q["open"]),
+                                        "day_high": str(q["high"]),
+                                        "day_low": str(q["low"]),
+                                        "bid1": str(q["last"]),
+                                        "ask1": str(q["last"]),
+                                        "tick_size": tick_sizes[cid],
+                                        "lower_limit": str(q["low_lim"]),
+                                        "upper_limit": str(q["up_lim"]),
+                                    }
+                                ],
+                                "opening_session": sess_win.is_opening_session,
+                                "session_open": open_utc,
+                                "session_close": close_utc,
+                                "entry_close": close_utc,
+                                "days_to_expiry": days_exp[cid],
+                                "long_qty": ot_pos[cid]["long"],
+                                "short_qty": ot_pos[cid]["short"],
+                                "long_today": ot_pos[cid]["long"],
+                                "long_historical": 0,
+                                "short_today": ot_pos[cid]["short"],
+                                "short_historical": 0,
+                                "available": "850000",
+                                "equity": "1000000",
+                                "risk_ratio": "0.15",
+                                "margin": "150000",
+                                "frozen_margin": "0",
+                                "pending_margin": "0",
+                                "symbol_margin": "0",
+                                "multiplier": multipliers[cid],
+                            }
+                        )
+                    ot_seq += 1
+                    ot_frame = {
+                        "id": f"mr-{ot_seq}",
+                        "sequence": ot_seq,
+                        "session_id": "multi-runner",
+                        "wall_time": utc_iso,
+                        "monotonic_ms": ot_seq * 1000,
+                        "market": ot_markets,
+                        "native": pending_facts,
+                    }
+                    receipt = session.apply_round(ot_frame)
+                    pending_facts = []
+                    dec_by_cid = {d["contract_id"]: d["reason"] for d in receipt["decisions"] if "contract_id" in d}
+                    if any(r == "PROTECTION_EXIT_SYNCHRONIZED" for r in dec_by_cid.values()):
+                        ot_seq += 1
+                        postsync = session.apply_round(
+                            ot_frame | {"id": f"mr-{ot_seq}-postsync", "sequence": ot_seq, "monotonic_ms": ot_seq * 1000, "native": []}
+                        )
+                        post_dec = {d["contract_id"]: d["reason"] for d in postsync["decisions"] if "contract_id" in d}
+                        for cid in tick_sizes:
+                            if dec_by_cid[cid] == "PROTECTION_EXIT_SYNCHRONIZED":
+                                dec_by_cid[cid] = post_dec[cid]
+                        receipt = {"decisions": receipt["decisions"] + postsync["decisions"], "effects": receipt["effects"] + postsync["effects"]}
+                    for cid in tick_sizes:
+                        ot_reasons_by_cid[cid].append(dec_by_cid[cid])
+
+                    for eff in receipt["effects"]:
+                        if eff["kind"] == "SEND":
+                            cid = eff["contract_id"]
+                            child_id = eff["child_order_id"]
+                            qty = int(eff["quantity"])
+                            pending_facts.append(
+                                {
+                                    "kind": "ORDER",
+                                    "child_order_id": child_id,
+                                    "native_order_id": f"{child_id}|n",
+                                    "status": "FILLED",
+                                    "filled_qty": qty,
+                                }
+                            )
+                            pending_facts.append(
+                                {
+                                    "kind": "TRADE",
+                                    "child_order_id": child_id,
+                                    "native_order_id": f"{child_id}|n",
+                                    "native_trade_id": f"trd-{r_idx}-{child_id}",
+                                    "quantity": qty,
+                                    "price": str(rnd["quotes"][cid]["last"]),
+                                }
+                            )
+                            if eff["native_offset"] == "OPEN":
+                                if eff["direction"] == "BUY":
+                                    ot_pos[cid]["long"] += qty
+                                else:
+                                    ot_pos[cid]["short"] += qty
+                            else:
+                                ot_pos[cid]["long"] = max(0, ot_pos[cid]["long"] - qty)
+
+                ot_snap = session.snapshot()
+            finally:
+                session.close()
+                runner.stop()
+
+            self.assertEqual(wh_reasons_by_cid, ot_reasons_by_cid)
+            self.assertEqual(
+                wh_reasons_by_cid["SHFE.rb2701"],
+                ["MORNING_OPEN_GAP_BLOCK", "NORMAL_ENTRY", "PARTIAL_STAGE_1", "TAKE_PROFIT"],
+            )
+            self.assertEqual(
+                wh_reasons_by_cid["CFFEX.IF2701"],
+                ["OUTSIDE_SESSION", "NORMAL_ENTRY", "STOP_LOSS", "TRIGGER_NOT_REACHED"],
+            )
+            self.assertEqual(
+                wh_reasons_by_cid["DCE.i2701"],
+                ["EXPIRY_ENTRY_BLOCK", "EXPIRY_ENTRY_BLOCK", "EXPIRY_ENTRY_BLOCK", "EXPIRY_ENTRY_BLOCK"],
+            )
+
+            wh_orders_sorted = sorted(
+                bridge.submitted_intents,
+                key=lambda i: (i.contract, i.side, i.offset, int(i.quantity)),
+            )
+            ot_orders_sorted = sorted(
+                port.orders,
+                key=lambda o: (
+                    o["contract_id"],
+                    o["direction"],
+                    _OT_TO_WH_OFFSET.get(o["native_offset"], o["native_offset"]),
+                    int(o["quantity"]),
+                ),
+            )
+            self.assertEqual(len(wh_orders_sorted), len(ot_orders_sorted))
+            for wh_i, ot_o in zip(wh_orders_sorted, ot_orders_sorted):
+                ot_off = _OT_TO_WH_OFFSET.get(ot_o["native_offset"], ot_o["native_offset"])
+                self.assertEqual(
+                    (wh_i.contract, wh_i.side, wh_i.offset, int(wh_i.quantity)),
+                    (ot_o["contract_id"], ot_o["direction"], ot_off, int(ot_o["quantity"])),
+                )
+                if wh_i.price_type == "LIMIT" and ot_o.get("limit_price") is not None:
+                    self.assertEqual(Decimal(str(wh_i.price)), Decimal(str(ot_o["limit_price"])))
+                else:
+                    # Urgent STOP_LOSS uses WH6 OPPONENT price mode (matching OnlineTrader opponent bid1)
+                    self.assertEqual(wh_i.price_type, "OPPONENT")
+                    self.assertIsNone(wh_i.price)
+                    self.assertEqual(Decimal(str(ot_o["limit_price"])), Decimal("4005"))
+
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(persisted["SHFE.rb2701"]["day_stop"])
+            for cid in ("SHFE.rb2701", "CFFEX.IF2701", "DCE.i2701"):
+                self.assertEqual(
+                    bool(persisted[cid]["day_stop"]),
+                    bool(ot_snap["symbols"][cid]["day_stop"]),
+                )
+                self.assertEqual(
+                    persisted[cid].get("last_signal_bar"),
+                    ot_snap["symbols"][cid].get("last_signal_bar"),
+                )
+            self.assertEqual(persisted["DCE.i2701"]["expiry_days_checked"], 2)
 
 
 if __name__ == "__main__":
