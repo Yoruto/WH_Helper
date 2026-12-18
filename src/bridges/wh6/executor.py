@@ -21,6 +21,8 @@ except (AttributeError, OSError):
 
 from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
 from bridges.wh6.reader import AccountSnapshot, read_account_snapshot
+from bridges.wh6.status import parse_row_filled_qty, parse_wh6_order_status
+from contracts import OrderStatus
 from bridges.wh6.ui_tree import (
     PopupCategory,
     PopupDecision,
@@ -737,15 +739,7 @@ class WH6Executor:
 
     @staticmethod
     def _parse_row_filled_qty(row: dict[str, Any] | None) -> int | None:
-        if not row:
-            return None
-        for key in ('已成交', '成交手数', '成交数量', '成交'):
-            raw = row.get(key)
-            if raw is not None and str(raw).strip():
-                digits = ''.join(ch for ch in str(raw) if ch.isdigit())
-                if digits:
-                    return int(digits)
-        return 0
+        return parse_row_filled_qty(row)
 
     def _reconcile_cancel_status(
         self,
@@ -792,7 +786,8 @@ class WH6Executor:
             if filled_qty is not None:
                 last_filled = filled_qty
 
-            if '撤' in status_after:
+            parsed_status = parse_wh6_order_status(status_after)
+            if parsed_status == OrderStatus.CANCELED:
                 return ExecutionResult(
                     True,
                     dry_run,
@@ -801,7 +796,7 @@ class WH6Executor:
                     reconciled_status=status_after,
                     filled_quantity=last_filled,
                 )
-            if '全成' in status_after or ('成交' in status_after and '部' not in status_after):
+            if parsed_status == OrderStatus.FILLED:
                 return ExecutionResult(
                     False,
                     dry_run,
@@ -810,7 +805,7 @@ class WH6Executor:
                     reconciled_status=status_after,
                     filled_quantity=last_filled,
                 )
-            if '废' in status_after or '拒' in status_after:
+            if parsed_status == OrderStatus.REJECTED:
                 return ExecutionResult(
                     False,
                     dry_run,
@@ -870,7 +865,8 @@ class WH6Executor:
             )
             status_after = str((row_after or {}).get('状态') or '').strip()
             filled_qty = self._parse_row_filled_qty(row_after)
-            if '撤' in status_after:
+            parsed_status = parse_wh6_order_status(status_after)
+            if parsed_status == OrderStatus.CANCELED:
                 return ExecutionResult(
                     True,
                     dry_run,
@@ -879,11 +875,20 @@ class WH6Executor:
                     reconciled_status=status_after,
                     filled_quantity=filled_qty,
                 )
-            if '全成' in status_after or ('成交' in status_after and '部' not in status_after):
+            if parsed_status == OrderStatus.FILLED:
                 return ExecutionResult(
                     False,
                     dry_run,
                     f'FILLED:{status_after}',
+                    [],
+                    reconciled_status=status_after,
+                    filled_quantity=filled_qty,
+                )
+            if parsed_status == OrderStatus.REJECTED:
+                return ExecutionResult(
+                    False,
+                    dry_run,
+                    f'CANCEL_REJECTED:{status_after}',
                     [],
                     reconciled_status=status_after,
                     filled_quantity=filled_qty,

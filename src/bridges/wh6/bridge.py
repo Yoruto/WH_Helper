@@ -15,6 +15,7 @@ from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, verify_simulation_
 from bridges.wh6.launcher import launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
 from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager
+from bridges.wh6.status import parse_row_filled_qty, parse_wh6_order_status
 from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
 from contracts import (
@@ -32,26 +33,6 @@ from contracts import (
     Trade,
     WatchlistSyncResult,
 )
-
-_STATUS_MAP: dict[str, OrderStatus] = {
-    "部成已撤": OrderStatus.CANCELED,
-    "部成部撤": OrderStatus.CANCELED,
-    "全撤": OrderStatus.CANCELED,
-    "已撤": OrderStatus.CANCELED,
-    "已撤单": OrderStatus.CANCELED,
-    "部撤": OrderStatus.CANCELED,
-    "废单": OrderStatus.REJECTED,
-    "已拒绝": OrderStatus.REJECTED,
-    "全成": OrderStatus.FILLED,
-    "全部成交": OrderStatus.FILLED,
-    "部成": OrderStatus.PARTIAL,
-    "部分成交": OrderStatus.PARTIAL,
-    "已报": OrderStatus.SUBMITTED,
-    "待报": OrderStatus.SUBMITTED,
-    "未成交": OrderStatus.SUBMITTED,
-    "排队中": OrderStatus.SUBMITTED,
-}
-
 
 def _to_int(val: Any, default: int = 0) -> int:
     if val is None:
@@ -81,15 +62,7 @@ def _to_decimal(val: Any) -> Decimal | None:
 
 def map_wh6_order_status(raw_status: str | None) -> OrderStatus:
     """Map WH6 Chinese order status string to normalized OrderStatus."""
-    text = (raw_status or "").strip()
-    if not text:
-        return OrderStatus.UNKNOWN
-    if text in _STATUS_MAP:
-        return _STATUS_MAP[text]
-    for key, status in _STATUS_MAP.items():
-        if key in text:
-            return status
-    return OrderStatus.UNKNOWN
+    return parse_wh6_order_status(raw_status)
 
 
 def intent_to_wh6_action(side: Side, offset: Offset) -> str:
@@ -179,7 +152,8 @@ def normalize_wh6_orders(
             continue
         contract = rev.get(raw_contract.upper(), raw_contract)
         qty = _to_int(r.get("委托量") or r.get("委托数量") or r.get("手数") or r.get("数量"), 0)
-        filled = _to_int(r.get("已成交") or r.get("成交数量") or r.get("已成"), 0)
+        parsed_filled = parse_row_filled_qty(r)
+        filled = 0 if parsed_filled is None else parsed_filled
         raw_status = (r.get("状态") or "").strip()
         result.append(
             Order(
@@ -592,7 +566,7 @@ class WH6Bridge:
         if reason_upper.startswith("FILLED"):
             return OrderStatus.FILLED, "FILLED"
         if reason_upper == "CANCEL_REQUESTED":
-            return OrderStatus.SUBMITTED, "CANCEL_REQUESTED"
+            return OrderStatus.UNKNOWN, "CANCEL_REQUESTED"
         if res.ok and reason_upper in {"CANCELED", "CANCEL_CONFIRMED_NO_DIALOG"}:
             return OrderStatus.CANCELED, "CANCELED"
         return OrderStatus.UNKNOWN, "UNKNOWN"
