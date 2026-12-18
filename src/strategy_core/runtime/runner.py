@@ -78,9 +78,11 @@ def build_market_context(
     liquidation_at: str | None = None,
     pending_margin: str = "0",
     symbol_margin: str = "0",
+    wall_reads: dict[str, str] | None = None,
+    morning_open_price: str | None = None,
 ) -> dict[str, Any]:
     """Combine normalized AccountSnapshot with live tick into a dsv_core market dict."""
-    return {
+    ctx: dict[str, Any] = {
         "tick": tick,
         "session_open": session_open,
         "session_close": session_close,
@@ -97,6 +99,11 @@ def build_market_context(
         "multiplier": multiplier,
         "margin_per_lot": margin_per_lot,
     }
+    if wall_reads is not None:
+        ctx["wall_reads"] = dict(wall_reads)
+    if morning_open_price is not None:
+        ctx["morning_open_price"] = str(morning_open_price)
+    return ctx
 
 
 def _canonical_policy_market(tick: dict[str, Any]) -> dict[str, Any]:
@@ -699,6 +706,11 @@ def run_once(
     if snapshot is not None and allow_entry and not in_break and not calendar_unknown:
         _update_night_reference(state, tick, eff_open, eff_close, trading_day=session.trading_day)
 
+    eff_wall_reads = (
+        dict(frame["wall_reads"])
+        if "wall_reads" in frame and isinstance(frame["wall_reads"], dict)
+        else {"opening_observation": wall_dt.isoformat()}
+    )
     market = build_market_context(
         account,
         tick,
@@ -710,6 +722,8 @@ def run_once(
         liquidation_at=eff_close if session.force_close_at_end else None,
         pending_margin=pending_margin,
         symbol_margin=symbol_margin,
+        wall_reads=eff_wall_reads,
+        morning_open_price=frame.get("morning_open_price"),
     )
     reconcile_day = state.get("trading_day") or session.trading_day
     reconcile_warnings = reconcile_symbol_state(
