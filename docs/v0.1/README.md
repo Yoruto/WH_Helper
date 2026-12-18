@@ -27,6 +27,8 @@
 - [运行时与交易流程](runtime.md)：启动、行情、交易、状态协调、停止与恢复的执行合同。
 - [Bridge 自恢复](bridge-recovery.md)：UI 步骤、前后校验、最早失效点回退、安全发送边界、异常矩阵。
 - [实施与验收](delivery-testing.md)：代码整改、测试映射、打包、发布门槛。
+- [发布前复审整改](review-remediation.md)：基于 c0db8f8 的缺陷复审、最小修复与延期裁决。
+- [复审回归与发布清单](review-release-checklist.md)：新增回归、实际 EXE 行情与模拟端验收；全部待执行。
 - [既有 WH6 操作手册](../wh6-operation-manual.md) 与 [UI 空间树](../wh6-ui-tree.md)：现场控件及操作依据，不重复维护控件 ID。
 
 若旧说明与本规范冲突，v0.1 开发以本目录的行为要求为准；WH6 控件事实仍以现场验证为准。策略语义以确认的 OnlineTrader 基准为准，不从 UI 恢复机制反推策略规则。
