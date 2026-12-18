@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from typing import Any, Callable
@@ -40,6 +41,15 @@ class WH6Watchdog:
         self._op_lock = threading.Lock()
         self._op_name: str | None = None
         self._op_started_at: float | None = None
+        self._op_timed_out: bool = False
+        try:
+            sig = inspect.signature(run_serialized)
+            self._run_serialized_accepts_timeout = (
+                "timeout" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            self._run_serialized_accepts_timeout = False
 
     @property
     def is_running(self) -> bool:
@@ -49,11 +59,15 @@ class WH6Watchdog:
         with self._op_lock:
             self._op_name = op_name
             self._op_started_at = time.monotonic()
+            self._op_timed_out = False
 
-    def mark_operation_end(self) -> None:
+    def mark_operation_end(self) -> bool:
         with self._op_lock:
+            was_timed_out = self._op_timed_out
             self._op_name = None
             self._op_started_at = None
+            self._op_timed_out = False
+            return was_timed_out
 
     def start(self) -> None:
         if not self.config.enabled or self.is_running:
@@ -74,34 +88,38 @@ class WH6Watchdog:
 
     def _invoke_serialized_recovery(self) -> str:
         try:
-            return self._run_serialized(
-                self.recovery.recover_step,
-                timeout=self._lock_acquire_timeout,
-            )
-        except TypeError:
-            # Backward compatibility for custom callables that do not accept `timeout`.
+            if self._run_serialized_accepts_timeout:
+                return self._run_serialized(
+                    self.recovery.recover_step,
+                    timeout=self._lock_acquire_timeout,
+                )
             return self._run_serialized(self.recovery.recover_step)
         except TimeoutError:
+            timed_out_op: tuple[str, float] | None = None
             with self._op_lock:
-                op_name = self._op_name or "unknown_ui_op"
-                elapsed = (
-                    (time.monotonic() - self._op_started_at)
-                    if self._op_started_at is not None
-                    else self._lock_acquire_timeout
-                )
-            msg = f"WH6 UI 锁获取超时 ({self._lock_acquire_timeout:.1f}s)，当前占用操作: {op_name}"
+                if self._op_name is not None and self._op_started_at is not None:
+                    elapsed = time.monotonic() - self._op_started_at
+                    if elapsed > self.config.operation_timeout_seconds:
+                        self._op_timed_out = True
+                        timed_out_op = (self._op_name, elapsed)
+            if timed_out_op is None:
+                # Lock contention alone does NOT prove a hang; defer this probe cycle cleanly.
+                self.recovery.state.last_action = "LOCK_BUSY_DEFERRED"
+                return "LOCK_BUSY_DEFERRED"
+            op_name, elapsed = timed_out_op
+            msg = f"WH6 操作超时警告: {op_name} 已持续 {elapsed:.1f}s (UI 锁竞争)"
             self.recovery.state.healthy = False
-            self.recovery.state.last_action = "LOCK_CONTENDED_TIMEOUT"
+            self.recovery.state.last_action = "OPERATION_TIMEOUT"
             self.recovery.state.last_error = msg
             self.recovery.state.record_alert(msg)
             if self._on_operation_timeout is not None:
                 res = self._on_operation_timeout(op_name, elapsed)
                 if res:
                     return res
-            return "LOCK_TIMEOUT"
+            return "OPERATION_TIMEOUT"
 
     def probe_once(self) -> str:
-        """Perform one lightweight check; isolate hung operations and delegate recovery with bounded lock wait."""
+        """Perform one lightweight check; skip normal in-flight ops and isolate real timeouts."""
         if not self.config.enabled:
             return "DISABLED"
         if self.recovery.state.paused:
@@ -112,7 +130,11 @@ class WH6Watchdog:
             if self._op_name is not None and self._op_started_at is not None:
                 elapsed = time.monotonic() - self._op_started_at
                 if elapsed > self.config.operation_timeout_seconds:
+                    self._op_timed_out = True
                     timed_out_op = (self._op_name, elapsed)
+                else:
+                    # Normal operation in progress within timeout budget; Executor owns its dialogs.
+                    return "OP_IN_PROGRESS_SKIPPED"
 
         if timed_out_op is not None:
             op_name, elapsed = timed_out_op

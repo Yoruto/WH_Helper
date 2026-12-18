@@ -83,6 +83,8 @@ class RecoveryState:
     healthy: bool = True
     paused: bool = False
     requires_manual: bool = False
+    reconcile_required: bool = False
+    in_flight_uncertain: bool = False
     paused_reason: str | None = None
     last_action: str = "NONE"
     last_error: str | None = None
@@ -165,9 +167,12 @@ class WH6RecoveryManager:
         """Clear manual pause latch after operator resolves captcha/unknown blocker."""
         self.state.paused = False
         self.state.requires_manual = False
+        self.state.reconcile_required = False
+        self.state.in_flight_uncertain = False
         self.state.paused_reason = None
         self.state.retry_count = 0
         self.state.last_error = None
+        self.state.healthy = True
 
     def _complete_rebound_recovery(
         self,

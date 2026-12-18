@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -1006,6 +1007,277 @@ class Fix02StalePidAndRecoveryTests(unittest.TestCase):
         self.assertEqual(out["decision"]["reason"], "ACCOUNT_NOT_READY")
         self.assertIsNone(res)
         self.assertEqual(len(mock_bridge.submitted_intents), 0)
+
+
+class Fix03WatchdogAndIsolationTests(unittest.TestCase):
+    """FIX-03: Avoid false Watchdog pauses during normal ops, distinguish lock-busy vs timeout, bound post-isolation calls."""
+
+    def test_t03_01_normal_order_with_confirm_dialog_below_timeout_is_skipped_not_paused(self) -> None:
+        bridge = WH6Bridge(
+            pid=3001,
+            dry_run=False,
+            recovery_config=RecoveryConfig(
+                enabled=True,
+                operation_timeout_seconds=15.0,
+                non_trading_silent=False,
+            ),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(3001))
+        bridge._watchdog._lock_acquire_timeout = 0.05
+        bridge._watchdog._verify = lambda _pid: _fake_proc(3001)
+
+        confirm_dlg = DialogObservation(
+            hwnd=901,
+            title="操作确认",
+            class_name="#32770",
+            body_texts=("买入开仓 rb2701 1手",),
+            buttons={"确定": 1, "取消": 2},
+        )
+        dismissed: list[int] = []
+        bridge._watchdog._collect_dialogs = lambda _pid: [confirm_dlg]
+        bridge._recovery._collect_dialogs = lambda _pid: [confirm_dlg]
+        bridge._recovery._dismiss = lambda dlg, _btn: dismissed.append(dlg.hwnd) is None or True
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _normal_submit() -> None:
+            with bridge._ui_lock:
+                bridge._watchdog.mark_operation_start("submit_order:SHFE.rb2701")
+                entered.set()
+                release.wait(timeout=2.0)
+                bridge._watchdog.mark_operation_end()
+
+        t = threading.Thread(target=_normal_submit, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+        try:
+            time.sleep(0.10)  # Exceeds 0.05s lock timeout, well under 15s operation timeout
+            res = bridge._watchdog.probe_once()
+            self.assertEqual(res, "OP_IN_PROGRESS_SKIPPED")
+            self.assertFalse(bridge._recovery.state.paused)
+            self.assertTrue(bridge._recovery.state.healthy)
+            self.assertEqual(dismissed, [])
+            self.assertTrue(bridge.get_status().ready)
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+    def test_t03_02_brief_lock_contention_defers_probe_without_pausing(self) -> None:
+        bridge = WH6Bridge(
+            pid=3002,
+            dry_run=True,
+            recovery_config=RecoveryConfig(
+                enabled=True,
+                operation_timeout_seconds=15.0,
+                non_trading_silent=False,
+            ),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(3002))
+        bridge._watchdog._lock_acquire_timeout = 0.04
+        bridge._watchdog._verify = lambda _pid: _fake_proc(3002)
+        safe_dlg = DialogObservation(
+            hwnd=902,
+            title="温馨提示",
+            class_name="#32770",
+            body_texts=("公告",),
+            buttons={"关闭": 1},
+        )
+        bridge._watchdog._collect_dialogs = lambda _pid: [safe_dlg]
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _brief_refresh() -> None:
+            with bridge._ui_lock:
+                entered.set()
+                release.wait(timeout=2.0)
+
+        t = threading.Thread(target=_brief_refresh, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+        try:
+            res = bridge._watchdog.probe_once()
+            self.assertEqual(res, "LOCK_BUSY_DEFERRED")
+            self.assertFalse(bridge._recovery.state.paused)
+            self.assertTrue(bridge._recovery.state.healthy)
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+    def test_t03_03_and_04_real_timeout_isolates_and_subsequent_calls_return_bounded(self) -> None:
+        bridge = WH6Bridge(
+            pid=3003,
+            dry_run=False,
+            recovery_config=RecoveryConfig(
+                enabled=True,
+                operation_timeout_seconds=0.05,
+                non_trading_silent=False,
+            ),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(3003))
+        bridge._lock_wait_timeout = 0.08
+        bridge._watchdog._lock_acquire_timeout = 0.05
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _hung_submit() -> None:
+            with bridge._ui_lock:
+                bridge._watchdog.mark_operation_start("submit_order:SHFE.rb2701")
+                entered.set()
+                release.wait(timeout=3.0)
+                bridge._watchdog.mark_operation_end()
+
+        t = threading.Thread(target=_hung_submit, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+        try:
+            time.sleep(0.08)
+            t0 = time.monotonic()
+            res = bridge._watchdog.probe_once()
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertEqual(res, "OPERATION_TIMEOUT_ISOLATED")
+            self.assertTrue(bridge._recovery.state.paused)
+            self.assertFalse(bridge.get_status().ready)
+
+            # T03-04: submit_order, cancel_order, get_account MUST NOT deadlock while hung thread holds lock
+            t_sub = time.monotonic()
+            with self.assertRaises(BridgeError) as ctx_sub:
+                bridge.submit_order(OrderIntent(contract="SHFE.rb2701", side="BUY", offset="OPEN", quantity=1))
+            self.assertLess(time.monotonic() - t_sub, 0.5)
+            self.assertEqual(ctx_sub.exception.code, "E_WH6_PAUSED")
+
+            t_can = time.monotonic()
+            with self.assertRaises(BridgeError) as ctx_can:
+                bridge.cancel_order("ORD-1")
+            self.assertLess(time.monotonic() - t_can, 0.5)
+            self.assertEqual(ctx_can.exception.code, "E_WH6_PAUSED")
+
+            t_acc = time.monotonic()
+            with self.assertRaises(BridgeError) as ctx_acc:
+                bridge.get_account()
+            self.assertLess(time.monotonic() - t_acc, 0.5)
+            self.assertIn(ctx_acc.exception.code, {"E_WH6_LOCK_TIMEOUT", "E_WH6_PAUSED"})
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+    def test_t03_05_timed_out_submit_returning_late_requires_reconcile_before_resume(self) -> None:
+        bridge = WH6Bridge(
+            pid=3005,
+            dry_run=False,
+            recovery_config=RecoveryConfig(
+                enabled=True,
+                operation_timeout_seconds=0.05,
+                non_trading_silent=False,
+            ),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(3005))
+
+        started = threading.Event()
+        unblock = threading.Event()
+        submit_result: dict = {}
+
+        class _SlowExecutor:
+            pid = 3005
+
+            def submit_order(self, _intent) -> WH6ExecResult:
+                started.set()
+                unblock.wait(timeout=3.0)
+                return WH6ExecResult(
+                    ok=True,
+                    dry_run=False,
+                    reason="CONFIRMED",
+                    dialog_texts=[],
+                    reconciled_status="ORDER:已报:ORD-LATE-1",
+                )
+
+        bridge._executor = _SlowExecutor()  # type: ignore[assignment]
+
+        def _call_submit() -> None:
+            submit_result["res"] = bridge.submit_order(
+                OrderIntent(contract="SHFE.rb2701", side="BUY", offset="OPEN", quantity=1)
+            )
+
+        t = threading.Thread(target=_call_submit, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(timeout=1.0))
+        time.sleep(0.08)
+        self.assertEqual(bridge._watchdog.probe_once(), "OPERATION_TIMEOUT_ISOLATED")
+
+        # Hung order now finishes and returns late
+        unblock.set()
+        t.join(timeout=2.0)
+        res = submit_result["res"]
+        self.assertTrue(res.raw_details.get("timed_out_during_execution"))
+        self.assertTrue(bridge._recovery.state.paused)
+        self.assertTrue(bridge.get_watchdog_status().get("reconcile_required"))
+
+        # Cannot blindly reset pause before reading/reconciling actual account state
+        with self.assertRaises(BridgeError) as ctx_reset:
+            bridge.reset_recovery_pause()
+        self.assertEqual(ctx_reset.exception.code, "E_RECONCILE_REQUIRED")
+
+        # After reading account snapshot (confirming real orders/positions), pause can be cleared cleanly
+        with patch.object(
+            bridge,
+            "_read_raw_account",
+            return_value=_raw_snap([{"合同号": "ORD-LATE-1", "合约": "rb2701", "状态": "已报"}], pid=3005),
+        ):
+            snap = bridge.get_account()
+        self.assertEqual(len(snap.orders or []), 1)
+        self.assertFalse(bridge.get_watchdog_status().get("reconcile_required"))
+        bridge.reset_recovery_pause()
+        self.assertFalse(bridge._recovery.state.paused)
+        self.assertTrue(bridge.get_status().ready)
+
+    def test_t03_06_idle_safe_popup_dismissed_and_internal_typeerror_not_retried(self) -> None:
+        bridge = WH6Bridge(
+            pid=3006,
+            dry_run=True,
+            recovery_config=RecoveryConfig(enabled=True, non_trading_silent=False),
+            auto_start_watchdog=False,
+        )
+        bridge._bind_process(_fake_proc(3006))
+
+        safe_dlg = DialogObservation(
+            hwnd=906,
+            title="版本更新提示",
+            class_name="#32770",
+            body_texts=("发现最新版本",),
+            buttons={"关闭": 1},
+        )
+        dialogs = [safe_dlg]
+        dismissed: list[int] = []
+        bridge._watchdog._verify = lambda _pid: _fake_proc(3006)
+        bridge._watchdog._collect_dialogs = lambda _pid: list(dialogs)
+        bridge._recovery._verify = lambda _pid: _fake_proc(3006)
+        bridge._recovery._collect_dialogs = lambda _pid: list(dialogs)
+        dismiss_fn = lambda dlg, _btn: (dismissed.append(dlg.hwnd), dialogs.clear()) is not None
+        bridge._recovery._dismiss = dismiss_fn
+        bridge._recovery.popup_guard._dismiss_fn = dismiss_fn
+
+        self.assertEqual(bridge._watchdog.probe_once(), "HEALTHY")
+        self.assertEqual(dismissed, [906])
+
+        # Internal TypeError inside recover_step MUST NOT execute recover_step a second time
+        calls = 0
+
+        def _buggy_recover() -> str:
+            nonlocal calls
+            calls += 1
+            raise TypeError("internal bug inside recover_step")
+
+        bridge._recovery.recover_step = _buggy_recover  # type: ignore[method-assign]
+        bridge._watchdog._collect_dialogs = lambda _pid: [safe_dlg]
+        with self.assertRaises(TypeError):
+            bridge._watchdog.probe_once()
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":

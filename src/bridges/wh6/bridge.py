@@ -234,6 +234,7 @@ class WH6Bridge:
             if isinstance(recovery_config, RecoveryConfig)
             else RecoveryConfig.from_dict(recovery_config)
         )
+        self._lock_wait_timeout = max(1.0, min(5.0, float(self._recovery_config.operation_timeout_seconds)))
         self._recovery = WH6RecoveryManager(
             config=self._recovery_config,
             exe_path=self.exe_path,
@@ -262,6 +263,11 @@ class WH6Bridge:
         self._watchdog.stop()
 
     def reset_recovery_pause(self) -> None:
+        if self._recovery.state.reconcile_required:
+            raise BridgeError(
+                "超时隔离后须先读取并协调账户/委托/持仓状态，再解除暂停",
+                code="E_RECONCILE_REQUIRED",
+            )
         self._recovery.reset_pause()
 
     def get_watchdog_status(self) -> dict[str, Any]:
@@ -272,6 +278,8 @@ class WH6Bridge:
             "healthy": st.healthy,
             "paused": st.paused,
             "requires_manual": st.requires_manual,
+            "reconcile_required": st.reconcile_required,
+            "in_flight_uncertain": st.in_flight_uncertain,
             "paused_reason": st.paused_reason,
             "last_action": st.last_action,
             "last_error": st.last_error,
@@ -307,13 +315,23 @@ class WH6Bridge:
         self._process = snap.process
         return snap.positions is not None and snap.orders is not None
 
+    def _acquire_ui_lock_bounded(self, op_name: str, *, timeout: float | None = None) -> None:
+        wait = self._lock_wait_timeout if timeout is None else timeout
+        if not self._ui_lock.acquire(timeout=wait):
+            raise BridgeError(
+                f"WH6 UI 锁等待超时 ({wait:.2f}s): {op_name}",
+                code="E_WH6_LOCK_TIMEOUT",
+            )
+
     def _handle_operation_timeout(self, op_name: str, elapsed: float) -> str:
         """Isolate bridge when a UI operation hangs holding WH6_UI_LOCK so callers fail fast."""
-        reason = f"WH6 操作超时隔离 ({op_name}, {elapsed:.1f}s)，已暂停新委托等待恢复"
+        reason = f"WH6 操作超时隔离 ({op_name}, {elapsed:.1f}s)，已暂停新委托等待协调与恢复"
         st = self._recovery.state
         st.healthy = False
         st.paused = True
         st.requires_manual = True
+        st.reconcile_required = True
+        st.in_flight_uncertain = True
         st.paused_reason = reason
         st.last_error = reason
         st.last_action = "OPERATION_TIMEOUT_ISOLATED"
@@ -425,9 +443,14 @@ class WH6Bridge:
             self._ui_lock.release()
 
     def get_account(self) -> AccountSnapshot:
-        with self._ui_lock:
-            raw = self._read_raw_account()
-            return AccountSnapshot(
+        self._acquire_ui_lock_bounded("get_account")
+        try:
+            self._watchdog.mark_operation_start("get_account")
+            try:
+                raw = self._read_raw_account()
+            finally:
+                self._watchdog.mark_operation_end()
+            snap = AccountSnapshot(
                 captured_at=raw.captured_at,
                 equity=_to_decimal(raw.funds.get("equity")),
                 available=_to_decimal(raw.funds.get("available")),
@@ -447,6 +470,16 @@ class WH6Bridge:
                     "account_window_minimized": raw.account_window_minimized,
                 },
             )
+            if (
+                self._recovery.state.reconcile_required
+                and snap.positions is not None
+                and snap.orders is not None
+            ):
+                self._recovery.state.reconcile_required = False
+                self._recovery.state.in_flight_uncertain = False
+            return snap
+        finally:
+            self._ui_lock.release()
 
     def get_positions(self) -> list[Position]:
         return self.get_account().positions or []
@@ -458,7 +491,13 @@ class WH6Bridge:
         return self.get_account().trades or []
 
     def submit_order(self, intent: OrderIntent) -> ExecutionResult:
-        with self._ui_lock:
+        if self._recovery.state.paused:
+            raise BridgeError(
+                self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
+                code="E_WH6_PAUSED",
+            )
+        self._acquire_ui_lock_bounded(f"submit_order:{intent.contract}")
+        try:
             if self._recovery.state.paused:
                 raise BridgeError(
                     self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
@@ -476,12 +515,18 @@ class WH6Bridge:
                 dry_run=self.dry_run,
             )
             self._watchdog.mark_operation_start(f"submit_order:{intent.contract}")
+            was_timed_out = False
             try:
                 res: WH6ExecutionResult = executor.submit_order(wh6_intent)
             except WH6SafetyError as exc:
                 raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
             finally:
-                self._watchdog.mark_operation_end()
+                was_timed_out = self._watchdog.mark_operation_end()
+
+            if was_timed_out:
+                self._recovery.state.paused = True
+                self._recovery.state.reconcile_required = True
+                self._recovery.state.in_flight_uncertain = True
 
             status = self._map_execution_status(res)
             order_id: str | None = None
@@ -489,6 +534,14 @@ class WH6Bridge:
                 parts = res.reconciled_status.split(":", 2)
                 if len(parts) == 3 and parts[2].strip():
                     order_id = parts[2].strip()
+            raw_details: dict[str, Any] = {
+                "dry_run": res.dry_run,
+                "dialog_texts": res.dialog_texts,
+                "contract_readback": res.contract_readback,
+                "reconciled_status": res.reconciled_status,
+            }
+            if was_timed_out:
+                raw_details["timed_out_during_execution"] = True
             return ExecutionResult(
                 ok=res.ok,
                 status=status,
@@ -496,16 +549,19 @@ class WH6Bridge:
                 order_id=order_id,
                 client_order_id=intent.client_order_id or None,
                 contract=intent.contract,
-                raw_details={
-                    "dry_run": res.dry_run,
-                    "dialog_texts": res.dialog_texts,
-                    "contract_readback": res.contract_readback,
-                    "reconciled_status": res.reconciled_status,
-                },
+                raw_details=raw_details,
             )
+        finally:
+            self._ui_lock.release()
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
-        with self._ui_lock:
+        if self._recovery.state.paused:
+            raise BridgeError(
+                self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
+                code="E_WH6_PAUSED",
+            )
+        self._acquire_ui_lock_bounded(f"cancel_order:{order_id}")
+        try:
             if self._recovery.state.paused:
                 raise BridgeError(
                     self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
@@ -513,27 +569,38 @@ class WH6Bridge:
                 )
             executor = self._ensure_connected()
             self._watchdog.mark_operation_start(f"cancel_order:{order_id}")
+            was_timed_out = False
             try:
                 res = executor.cancel_order(order_id, dry_run=self.dry_run)
             except WH6SafetyError as exc:
                 raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
             finally:
-                self._watchdog.mark_operation_end()
+                was_timed_out = self._watchdog.mark_operation_end()
+
+            if was_timed_out:
+                self._recovery.state.paused = True
+                self._recovery.state.reconcile_required = True
+                self._recovery.state.in_flight_uncertain = True
 
             status, cancel_state = self._map_cancel_status(res)
+            raw_details: dict[str, Any] = {
+                "dry_run": res.dry_run,
+                "dialog_texts": res.dialog_texts,
+                "reconciled_status": res.reconciled_status,
+                "filled_quantity": res.filled_quantity,
+                "cancel_state": cancel_state,
+            }
+            if was_timed_out:
+                raw_details["timed_out_during_execution"] = True
             return ExecutionResult(
                 ok=(status == OrderStatus.CANCELED),
                 status=status,
                 reason=res.reason,
                 order_id=order_id,
-                raw_details={
-                    "dry_run": res.dry_run,
-                    "dialog_texts": res.dialog_texts,
-                    "reconciled_status": res.reconciled_status,
-                    "filled_quantity": res.filled_quantity,
-                    "cancel_state": cancel_state,
-                },
+                raw_details=raw_details,
             )
+        finally:
+            self._ui_lock.release()
 
     def get_watchlist(self) -> list[str]:
         with self._ui_lock:
