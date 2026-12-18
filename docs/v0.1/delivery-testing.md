@@ -6,18 +6,19 @@
 
 ## 1. 代码整改清单
 
-基线 56ea3bc。下列定位用于指导开发，行号可能随提交变化。
+基线 fe1636f（含 `8ea8dd0` 工作台重构）。下列定位用于指导开发，行号可能随提交变化；为避免与历史 Round-2 `FIX-03..07` 编号冲突，本规范统一采用 `V01-FIX-*`。
 
 | ID | 必须处理的实际问题 | 最小实现 | 代码入口 |
 | --- | --- | --- | --- |
-| FIX-01 | PARTIAL 或没有实际快照时可能启动策略 | trading_ready 门禁覆盖 GUI、CLI、auto-start；实际快照及身份校验 | workbench/app.py、scripts/run_wh6_sim.py、bridges/wh6/bridge.py |
-| FIX-02 | 委托无合同号时匹配历史相似订单 | 记录提交前事实，仅唯一有证据的新增记录绑定，否则 UNKNOWN | bridges/wh6/executor.py、strategy_core/state/reconcile.py |
-| FIX-03 | 可能发送后异常被视作失败；读取列表即解除未知 | 区分未发送和可能发送；复用 pending 与现有状态文件；结果确认后才解除隔离 | executor.py、bridge.py、recovery.py、runtime/runner.py |
-| FIX-04 | 用户操作导致焦点或参数失效 | Check/Execute/Verify、最早失效点回退、有界恢复；精确确认框字段 | executor.py、ui_tree |
-| FIX-05 | 多品种使用同一旧资金/持仓快照 | 风险增加前刷新或保留未确认占用；优先处理可确认安全的退出 | strategy_core/runtime/runner.py |
-| FIX-06 | 打包依赖开发机路径、CTP Python 子进程与未声明资源 | 便携路径、独立行情 Worker、资源收集及启动入口 | pyproject.toml、ctp_adapter.py、scripts、发布构建配置 |
+| V01-FIX-01 | PARTIAL 或没有实际快照时可能启动策略；`check_account_connection` 无锁清理绑定；运行期手工单并发 | trading_ready 门禁覆盖 GUI、CLI、auto-start；绑定状态变更纳入 `WH6_UI_LOCK`；策略运行期间锁定工作台手工平仓/撤单 | workbench/services/account_service.py、workbench/app.py、scripts/run_wh6_sim.py、bridges/wh6/bridge.py |
+| V01-FIX-02 | 委托无合同号时匹配历史相似订单；`_prepare()` 过早采集 `before_orders` | 在 S06 紧贴 S07 前采集基线（合同号集合 + 无合同号行签名 + 时间戳），仅唯一有证据的新增记录绑定，否则 UNKNOWN | bridges/wh6/executor.py、strategy_core/state/reconcile.py |
+| V01-FIX-03 | 可能发送前未落盘（拖到 `step()` 末尾）；边界后异常视作拒单；读表即解除隔离；工作台无暂停告警与解除入口 | Core 在 S07 边界前原子落盘 `SEND_POSSIBLE`；按正向白名单区分未发送与可能发送；确认结果后才解除隔离；工作台显著展示 `paused`/`UNKNOWN`/`UNTRACKED_POS` 并提供人工核对后 `reset_recovery_pause` 入口 | executor.py、bridge.py、recovery.py、runtime/runner.py、workbench/app.py、workbench/view_state.py |
+| V01-FIX-04 | 用户操作导致焦点或参数失效；确认框子串匹配；恢复耗时与 Watchdog 15s 超时冲突 | Check/Execute/Verify、最早失效点回退、精确标签解析确认框；单一单调截止点并与 Watchdog `operation_timeout_seconds` 配套对齐 | executor.py、ui_tree、recovery.py、config/symbols_sim.json |
+| V01-FIX-05 | 多品种共用旧资金/持仓快照；`runner.py` 将不可读 `risk_ratio`/`margin`/`frozen_margin` 静默兜底为 `"0"` | 风险增加前刷新或保留未确认占用；禁止将 `None` 伪装为零风险；优先处理可确认安全的退出 | strategy_core/runtime/runner.py、bridges/wh6/bridge.py |
+| V01-FIX-06 | 已启用策略配置缺少运行期输入（`morning_open_gap_block_enabled` 缺 `OpenPrice`、`min_days_to_expiry` 无输入）；SHFE/INE 平今/平昨在 WH6 被塌缩 | 接入 CTP `OpenPrice`/`morning_open_price`；明确补齐或显式关闭 `min_days_to_expiry`（杜绝有配置无执行）；闭环或显式限定 SHFE/INE 平今/平昨路由语义，防止拆分意图重复点击同一平仓按钮 | strategy_core/market/ctp_worker.py、ctp_adapter.py、runtime/runner.py、bridges/wh6/bridge.py、executor.py |
+| V01-FIX-07 | 打包依赖开发机路径、CWD 相对路径、CTP `python -c` 子进程、中文用户名 `%TEMP%` 路径与未声明资源 | 应用根目录锚定路径、移除硬编码 `D:\wh6模拟版\mytrader_wh.exe`、独立子模式/共享依赖 Worker、CTP ASCII/短路径 flow 目录、资源与依赖完整声明 | pyproject.toml、ctp_adapter.py、ctp_worker.py、bridges/wh6/bridge.py、scripts、发布构建配置 |
 
-保留 2026-12-18 已完成的部分成交保护、PID 重绑定、统一状态解析、交易日切换、时钟禁开、线程退出修复，加入回归，不无理由重写。FIX-01 至 FIX-05 与 [Bridge 恢复合同](bridge-recovery.md) 的所有安全要求共同构成代码最低线。
+保留 2026-12-18 已完成的部分成交保护、PID 重绑定、统一状态解析、交易日切换、时钟禁开、线程退出修复，加入回归，不无理由重写。V01-FIX-01 至 V01-FIX-06 与 [Bridge 恢复合同](bridge-recovery.md) 的所有安全要求共同构成代码最低线。
 
 ## 2. 策略一致性
 
@@ -46,15 +47,15 @@
 | R09 | 确认框 1/10 手、方向、合约或限价不符 | 不确认；仅在明确未发送时回退 |
 | R10 | 确认框消失但委托已提交 | 关联实际委托，发送次数为 1 |
 | R11 | 超时、无合同号或延迟回报；有同方向历史订单 | UNKNOWN 不误绑、不重复提交；迟到证据可协调 |
-| R12 | 持续焦点干扰或重试耗尽 | 有界返回或暂停，不无限循环 |
+| R12 | 持续焦点干扰、合法恢复耗时或重试耗尽 | 单一截止点有界返回或暂停，不无限循环，合法恢复不触发 Watchdog 误隔离 |
 | R13 | 恢复期间普通开仓信号过期/策略停止 | 不提交旧意图；Core 重新评估 |
 | R14 | 用户改变撤单目标行；原委托已全成/部分成交 | 精确合同号复核；正确终态及累计成交 |
 | R15 | 终端退出/PID 变化，恢复时账户不同或快照不可读 | 不恢复交易；原责任保留 |
-| R16 | 超时后账户列表可读但未知委托未确定 | 保留未知标记；不因可读解除暂停 |
-| R17 | 多合约同轮触发且第一笔占用未回报 | 第二笔不使用无效风险数据 |
-| R18 | 用户停止、程序退出或崩溃后重启 | 未知发送责任可恢复；不重复提交；旧线程未退出不得新发送 |
+| R16 | 超时后账户列表可读但未知委托未确定 | 保留未知标记，工作台显著展示暂停告警，不因可读解除暂停；仅在核对后允许人工解除 |
+| R17 | 多合约同轮触发且第一笔占用未回报，或风险字段为 None | 第二笔不使用无效/零值伪装风险数据 |
+| R18 | 用户停止、S07 边界前落盘后程序崩溃或退出重启 | 未知发送责任可从磁盘恢复；不重复提交；旧线程未退出不得新发送 |
 | R19 | 部分成交后撤单、迟到成交、重复快照 | 累计量不回退、不重复入账，保护状态不丢失 |
-| R20 | 部分就绪或未取得快照、auto-start、直接 Bridge 调用错误账户 | 不开启交易/不执行错误账户委托 |
+| R20 | 部分就绪或未取得快照、auto-start、错误账户调用、运行期误点手工平撤 | 不开启交易/不执行错误账户委托；运行期手工平撤被锁定 |
 
 Windows 模拟盘现场最低验证：R02、R03、R04/R05、R07、R08、R09、R10/R11（使用可控模拟或故障注入，禁止真实账户）、R14、R15、R19。其他用例允许用可复现 Mock/回归完成。对于现场难以安全制造的条件，记录替代验证及局限，不能假报实机通过。
 
@@ -76,9 +77,9 @@ WH_Helper_v0.1.0/
 
 - 明确 Python、PySide6、pywin32、uiautomation/comtypes、psutil、Pillow、openctp_ctp 等实际运行依赖与兼容版本；构建时冻结依赖清单。
 - 打包并验证 wh6_ui_map.json、Qt 插件、CTP 原生库和其他运行资源；缺失应清晰报错。
-- 解决 ctp_adapter.py 对 E:\\online-trader\\.venv 和 Python -c 启动模式的依赖：可用独立 Worker 可执行文件或随包解释器；冻结后的主 exe 不直接假装 Python 解释器。行情 Worker 继续仅提供 MdApi。
-- 文华6本体由用户单独安装；启动路径、模拟账户和本地凭证可配置。包中不得包含私人凭证、真实账户配置、个人运行状态或日志。
-- 默认启动工作台，显式启动策略；保留 Mock 离线诊断。版本标记统一为 v0.1.0-rc.N 或 v0.1.0，并记录构建 commit SHA；更新仓库版本号（当前 0.2.0）与 README 的现有入口说明。
+- 解决 ctp_adapter.py 对 `E:\online-trader\.venv` 和 `python -c` 启动模式的依赖：优先采用同一 `_internal/` 下的主 exe 子模式（如 `WH_Helper.exe --ctp-worker`）或 PyInstaller 共享依赖双入口，避免复制两份运行环境或随包塞入完整 Python 解释器，且冻结主 exe 不直接假装 Python 解释器。行情 Worker 继续仅提供 MdApi。注意 Windows 中文用户名会导致 `%TEMP%` 含非 ASCII 字符，CTP C++ `CreateFtdcMdApi` 建流目录须使用纯 ASCII 路径或 Windows 短路径（`GetShortPathNameW`）兜底。
+- 文华6本体由用户单独安装；启动路径、模拟账户和本地凭证可配置，移除 `bridge.py` / 默认配置中硬编码的 `D:\wh6模拟版\mytrader_wh.exe`，并将 `.local/`、`config/` 等相对路径统一锚定到便携包根目录（冻结态为 `sys.executable` 所在目录）而非进程当前工作目录（CWD）。包中不得包含私人凭证、真实账户配置、个人运行状态或日志。
+- 默认启动工作台，显式启动策略；保留 Mock 离线诊断。版本标记统一为 v0.1.0-rc.N 或 v0.1.0，并记录构建 commit SHA；发布前统一仓库版本号（当前 `pyproject.toml` 为 0.2.0）并核对根 README 启动说明。
 - 打包前确认 config/symbols_sim.json 的策略参数（最新提交调整过开仓偏移与撤单时间）；将其视为使用者配置，不擅自改策略。
 - 在无开发环境的 Windows 目标环境检查解压、启动、行情、配置、日志、状态保存；建议至少验证一个含空格/中文的路径。允许依赖已安装的 WH6 模拟版与系统运行库，不允许隐式依赖 OnlineTrader 工作目录或本机 Python。
 
@@ -87,10 +88,10 @@ WH_Helper_v0.1.0/
 - [ ] A01 便携包在目标 Windows 环境解压并启动，无开发机依赖。
 - [ ] A02 可验证同一 WH6 模拟账户，资金/持仓/委托实际可读，未就绪不启动交易。
 - [ ] A03 CTP 行情正常，断开/无新行情不产生错误新开仓，必要时钟任务运行。
-- [ ] A04 确认的 OnlineTrader 基准与核心策略一致性通过，关键测试无跳过。
-- [ ] A05 配置合约同步、正常开仓/平仓、止损/止盈、撤单、部分成交及委托状态协调可用。
+- [ ] A04 确认的 OnlineTrader 基准与核心策略一致性通过，关键测试无跳过；已启用策略配置均具备真实运行期输入（无有配置无执行），SHFE/INE 平今/平昨行为与规范一致。
+- [ ] A05 配置合约同步、正常开仓/平仓、止损/止盈、撤单、部分成交及委托状态协调可用；策略运行期间手工报撤单受控锁定。
 - [ ] A06 R01-R20 的核心恢复与安全测试通过，操作异常不误报、不重复报撤单。
-- [ ] A07 已知弹窗处理、终端恢复及无法处理时的安全暂停可用。
+- [ ] A07 已知弹窗处理、终端恢复及无法处理时的安全暂停、工作台显著告警与人工核对后解除暂停可用。
 - [ ] A08 停止、退出、重启及状态恢复符合运行时合同，不重放旧委托。
 - [ ] A09 包内配置、资源、依赖及说明完整，无私人凭证；版本与构建 SHA 可追溯。
 
