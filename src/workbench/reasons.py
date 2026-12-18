@@ -52,6 +52,10 @@ ENTRY_MESSAGES: dict[str, str] = {
     "EXIT_RETRY_COOLDOWN": "平仓重试冷却中，稍后继续",
     "TRADING_BREAK": "当前处于休盘时段，暂停发单",
     "REJECT_COOLDOWN": "连续拒单/废单冷却中，暂停开仓",
+    "PENDING_OCCUPANCY_UNCONFIRMED": "前笔开仓委托尚未反映至账户，暂缓新开仓",
+    "ACCOUNT_NOT_READY": "账户资金/风险度/持仓/委托未完整可读，暂停开仓",
+    "CLOCK_TASK_NO_FRESH_TICK": "时钟检查无新行情，仅处理退出与撤单",
+    "CALENDAR_COVERAGE_UNKNOWN": "交易日历覆盖无效或不完整，禁止开仓",
 }
 
 

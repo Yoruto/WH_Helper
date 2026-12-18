@@ -71,6 +71,9 @@ def snapshot_to_dsv_tick(snapshot: MarketQuoteSnapshot, *, tick_size: str | None
         'lower_limit': snapshot.lower_limit,
         'native_time': snapshot.source_time_utc,
     }
+    open_price = getattr(snapshot, 'open', None)
+    if open_price is not None:
+        tick['open'] = open_price
     effective_tick = tick_size if tick_size is not None else snapshot.tick_size
     if effective_tick is not None:
         tick['tick_size'] = effective_tick

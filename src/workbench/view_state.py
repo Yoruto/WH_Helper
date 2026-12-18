@@ -220,6 +220,122 @@ class FundsStripState:
     margin_text: str
 
 
+@dataclass(frozen=True)
+class AlertBannerState:
+    """Top-level risk/isolation alert strip shown above the workspace when attention is needed."""
+
+    visible: bool
+    level: str  # "error" | "warn"
+    text: str
+    tooltip: str = ""
+    can_resume_pause: bool = False
+
+
+def derive_alert_banner(
+    *,
+    status: BridgeStatus,
+    report: AccountConnectionReport | None = None,
+    snapshot: AccountSnapshot | None = None,
+    warnings_by_contract: Mapping[str, Sequence[str]] | None = None,
+    saved_states: Mapping[str, Mapping[str, Any]] | None = None,
+    latest_events: Mapping[str, Mapping[str, Any]] | None = None,
+    engine_running: bool = False,
+) -> AlertBannerState:
+    """Derive explicit UI risk/pause/unknown-order alerts (zero Qt dependencies)."""
+    wd = (status.details or {}).get("watchdog") or {}
+    paused = bool(wd.get("paused"))
+    reconcile_req = bool(wd.get("reconcile_required"))
+    in_flight_unc = bool(wd.get("in_flight_uncertain"))
+    paused_reason = str(wd.get("paused_reason") or "").strip()
+
+    if paused or reconcile_req or in_flight_unc:
+        detail = paused_reason or "存在超时隔离或未确认委托"
+        prefix = "Bridge 已异常暂停（自动止损/止盈保护已中断）" if paused else "存在未确认隔离状态"
+        return AlertBannerState(
+            visible=True,
+            level="error",
+            text=f"{prefix}：{detail} — 请先核对实际持仓与委托后点击「核对并解除暂停」",
+            tooltip=detail,
+            can_resume_pause=True,
+        )
+
+    # Collect UNKNOWN / uncertain pending orders and reconciliation warnings across contracts
+    unknown_contracts: list[str] = []
+    untracked_warnings: list[str] = []
+    tracked_open_pos = 0
+    tracked_pending = 0
+
+    all_cids: set[str] = set()
+    if saved_states:
+        all_cids.update(saved_states.keys())
+    if latest_events:
+        all_cids.update(latest_events.keys())
+
+    for cid in sorted(all_cids):
+        ev = (latest_events or {}).get(cid)
+        st = (ev.get("strategy_state") if isinstance(ev, Mapping) else None) or (saved_states or {}).get(cid) or {}
+        if st.get("position") is not None:
+            tracked_open_pos += 1
+        pending = st.get("pending_order")
+        if isinstance(pending, Mapping):
+            tracked_pending += 1
+            if (
+                str(pending.get("status") or "").upper() == "UNKNOWN"
+                or str(pending.get("send_state") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+            ):
+                unknown_contracts.append(cid)
+
+    for cid, warns in (warnings_by_contract or {}).items():
+        for w in warns:
+            if w.startswith(("UNTRACKED_POS:", "PENDING_AMBIGUOUS:", "PENDING_UNCONFIRMED:", "PENDING_UNKNOWN:")):
+                untracked_warnings.append(f"{cid}({w})")
+
+    if unknown_contracts:
+        joined = ", ".join(unknown_contracts)
+        return AlertBannerState(
+            visible=True,
+            level="error",
+            text=f"存在未确认委托 (UNKNOWN): {joined} — 已禁止重复发单，请核对文华终端实际委托",
+            tooltip=f"未确认合约: {joined}",
+            can_resume_pause=False,
+        )
+
+    if untracked_warnings:
+        joined = "; ".join(untracked_warnings[:4])
+        return AlertBannerState(
+            visible=True,
+            level="warn",
+            text=f"检测到无法自动匹配的持仓或委托：{joined}",
+            tooltip="; ".join(untracked_warnings),
+            can_resume_pause=False,
+        )
+
+    real_pos_count = sum(1 for p in (snapshot.positions or []) if p.total_qty > 0) if snapshot is not None else 0
+    if not engine_running and (real_pos_count > 0 or tracked_open_pos > 0 or tracked_pending > 0):
+        pos_cnt = max(real_pos_count, tracked_open_pos)
+        return AlertBannerState(
+            visible=True,
+            level="warn",
+            text=(
+                f"策略已停止（当前无自动止损/止盈保护）：仍有 {pos_cnt} 个持仓 / {tracked_pending} 笔待确认委托，"
+                "请确认是否手动管理或重新启动策略"
+            ),
+            tooltip="策略停止状态下不会自动执行止损、止盈或收盘强平",
+            can_resume_pause=False,
+        )
+
+    if report is not None and not report.trading_ready and engine_running:
+        return AlertBannerState(
+            visible=True,
+            level="warn",
+            text=f"账户状态异常 ({report.state.value})：{report.message}",
+            tooltip=report.message,
+            can_resume_pause=False,
+        )
+
+    return AlertBannerState(visible=False, level="warn", text="", tooltip="", can_resume_pause=False)
+
+
 DISCONNECTED_FUNDS_STRIP = FundsStripState(
     funds_text="权益: -- | 可用: -- | 风险度: --",
     margin_text="保证金: -- | 冻结: --",
@@ -594,6 +710,27 @@ def derive_diagnostics_rows(
         match_text = "--"
         acct_id_text = status.account_id or "--"
 
+    wd = (status.details or {}).get("watchdog") or {}
+    wd_state_text = (
+        f"paused={wd.get('paused', False)} | reconcile_required={wd.get('reconcile_required', False)} | "
+        f"in_flight_uncertain={wd.get('in_flight_uncertain', False)}"
+    )
+    if wd.get("paused_reason"):
+        wd_state_text += f" | 原因: {wd['paused_reason']}"
+
+    trade_cfg = config.get("trade") or {}
+    min_exp = int(trade_cfg.get("min_days_to_expiry", 0) or 0)
+    missing_expiry = [
+        resolve_contract_id(dict(s))
+        for s in (config.get("symbols") or [])
+        if s.get("enabled", True) and not s.get("expiry_date") and s.get("days_to_expiry") is None
+    ]
+    input_check_text = (
+        f"min_days_to_expiry={min_exp} 但未配置 expiry_date: {', '.join(missing_expiry)}"
+        if min_exp > 0 and missing_expiry
+        else "已启用策略参数输入完整"
+    )
+
     return [
         ("用户账户连接状态", acct_state_text),
         ("账户检测说明", acct_detail_text),
@@ -604,6 +741,8 @@ def derive_diagnostics_rows(
         ("账户数据可读性", read_text),
         ("Bridge 类型", status.bridge_name),
         ("Bridge 连接状态", f"{'已连接' if status.connected else '未连接'} (ready={status.ready})"),
+        ("Watchdog / 隔离状态", wd_state_text),
+        ("策略输入完整性", input_check_text),
         ("执行模式", "实单执行 (LIVE)"),
         ("行情前置 (ctp_front)", str(config.get("ctp_front", "--"))),
         ("Broker ID", str(config.get("broker_id", "--"))),

@@ -119,6 +119,7 @@ def _copy_depth_payload(depth: Any) -> dict[str, Any]:
         'UpdateTime': _as_text(getattr(depth, 'UpdateTime', '')),
         'UpdateMillisec': getattr(depth, 'UpdateMillisec', None),
         'LastPrice': getattr(depth, 'LastPrice', None),
+        'OpenPrice': getattr(depth, 'OpenPrice', None),
         'HighestPrice': getattr(depth, 'HighestPrice', None),
         'LowestPrice': getattr(depth, 'LowestPrice', None),
         'BidPrice1': getattr(depth, 'BidPrice1', None),

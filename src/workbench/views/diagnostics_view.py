@@ -26,6 +26,7 @@ class DiagnosticsSectionView(QTabWidget):
 
     check_account_requested = Signal()
     refresh_diagnostics_requested = Signal()
+    resume_pause_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -61,10 +62,14 @@ class DiagnosticsSectionView(QTabWidget):
         diag_btn_row = QHBoxLayout()
         self.check_account_btn = QPushButton("检测用户账户连接")
         self.check_account_btn.clicked.connect(lambda _c=False: self.check_account_requested.emit())
+        self.resume_pause_btn = QPushButton("核对并解除暂停")
+        self.resume_pause_btn.setEnabled(False)
+        self.resume_pause_btn.clicked.connect(lambda _c=False: self.resume_pause_requested.emit())
         refresh_diag_btn = QPushButton("刷新诊断")
         refresh_diag_btn.clicked.connect(lambda _c=False: self.refresh_diagnostics_requested.emit())
         diag_btn_row.addStretch(1)
         diag_btn_row.addWidget(self.check_account_btn)
+        diag_btn_row.addWidget(self.resume_pause_btn)
         diag_btn_row.addWidget(refresh_diag_btn)
         diag_card.addLayout(diag_btn_row)
         self.addTab(diag_page, "连接诊断")
@@ -74,3 +79,6 @@ class DiagnosticsSectionView(QTabWidget):
 
     def render_diagnostics(self, rows: Sequence[tuple[str, str]]) -> None:
         fill_table_rows(self.diag_table, rows)
+
+    def set_resume_pause_enabled(self, enabled: bool) -> None:
+        self.resume_pause_btn.setEnabled(enabled)

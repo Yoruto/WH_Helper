@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from workbench.view_state import (
     AccountBannerState,
+    AlertBannerState,
     BridgeBannerState,
     FeedBannerState,
     FundsStripState,
@@ -32,6 +33,7 @@ class WorkbenchHeaderBar(QWidget):
     stop_requested = Signal()
     refresh_account_requested = Signal()
     diagnostics_requested = Signal()
+    resume_pause_requested = Signal()
 
     def __init__(
         self,
@@ -156,6 +158,24 @@ class WorkbenchHeaderBar(QWidget):
         funds_layout.addWidget(self.strategy_summary_label, 1)
         root.addWidget(funds_bar)
 
+        # --- Explicit pause / unknown / untracked risk alert bar ---
+        self.alert_bar = QFrame()
+        self.alert_bar.setObjectName("workspaceAlert")
+        self.alert_bar.setProperty("level", "warn")
+        alert_layout = QHBoxLayout(self.alert_bar)
+        alert_layout.setContentsMargins(10, 4, 10, 4)
+        alert_layout.setSpacing(8)
+        self.alert_label = ElidedLabel("", min_width=180)
+        self.alert_label.setObjectName("alertBannerText")
+        self.resume_pause_btn = QPushButton("核对并解除暂停")
+        self.resume_pause_btn.setObjectName("resumePauseBtn")
+        self.resume_pause_btn.clicked.connect(lambda _checked=False: self.resume_pause_requested.emit())
+        self.resume_pause_btn.setVisible(False)
+        alert_layout.addWidget(self.alert_label, 1)
+        alert_layout.addWidget(self.resume_pause_btn)
+        self.alert_bar.setVisible(False)
+        root.addWidget(self.alert_bar)
+
     def render_account_banner(self, banner: AccountBannerState, *, detail_tooltip: str = "") -> None:
         self.bridge_account_btn.setText(banner.pill_text)
         self.bridge_account_btn.setProperty("connState", banner.conn_state)
@@ -181,6 +201,17 @@ class WorkbenchHeaderBar(QWidget):
     def render_funds(self, funds: FundsStripState) -> None:
         self.funds_label.setText(funds.funds_text)
         self.margin_label.setText(funds.margin_text)
+
+    def render_alert_banner(self, alert: AlertBannerState) -> None:
+        self.alert_bar.setVisible(alert.visible)
+        if not alert.visible:
+            self.resume_pause_btn.setVisible(False)
+            return
+        self.alert_bar.setProperty("level", alert.level)
+        self.alert_label.setText(alert.text)
+        self.alert_label.setToolTip(alert.tooltip or alert.text)
+        self.resume_pause_btn.setVisible(alert.can_resume_pause)
+        repolish(self.alert_bar)
 
     def set_strategy_summary(self, text: str) -> None:
         self.strategy_summary_label.setText(text)

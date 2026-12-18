@@ -58,6 +58,17 @@ def restore_and_focus(hwnd: int) -> None:
                 pass
 
 
+def _send_ctrl_tilde() -> None:
+    """Send Ctrl+~ hotkey to toggle/open the WH6 account window."""
+    scan_ctrl = win32api.MapVirtualKey(win32con.VK_CONTROL, 0)
+    scan_tilde = win32api.MapVirtualKey(0xC0, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, 0, 0)
+    win32api.keybd_event(0xC0, scan_tilde, 0, 0)
+    time.sleep(0.05)
+    win32api.keybd_event(0xC0, scan_tilde, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, win32con.KEYEVENTF_KEYUP, 0)
+
+
 def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = False, timeout: float = 3.0) -> int:
     """Return the account window HWND, optionally opening it via Ctrl+~ on the verified sim main window."""
     info = verify_simulation_process(pid)
@@ -67,26 +78,42 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
     if not open_if_missing:
         raise WH6SafetyError(f'WH6 模拟进程 {info.pid} 未打开“账户大窗口”')
 
+    deadline = time.monotonic() + max(0.5, float(timeout))
     restore_and_focus(info.main_hwnd)
-    time.sleep(0.25)
-    # Re-check after restoring main window: un-minimizing WH6 often restores its owned account dialog,
-    # so sending Ctrl+~ blindly would toggle it closed.
-    hwnd = find_account_window(info.pid)
-    if hwnd is not None:
-        return hwnd
-
-    scan_ctrl = win32api.MapVirtualKey(win32con.VK_CONTROL, 0)
-    scan_tilde = win32api.MapVirtualKey(0xC0, 0)
-    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, 0, 0)
-    win32api.keybd_event(0xC0, scan_tilde, 0, 0)
-    time.sleep(0.05)
-    win32api.keybd_event(0xC0, scan_tilde, win32con.KEYEVENTF_KEYUP, 0)
-    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, win32con.KEYEVENTF_KEYUP, 0)
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    # Wait briefly for WH6 to finish auto-opening/restoring its owned account dialog
+    # (e.g. immediately after login or un-minimize) so we do not send a toggle Ctrl+~
+    # that would close an account window that is already appearing.
+    settle_deadline = min(deadline, time.monotonic() + min(0.8, max(0.25, float(timeout) * 0.25)))
+    while time.monotonic() < settle_deadline:
         hwnd = find_account_window(info.pid)
         if hwnd is not None:
             return hwnd
         time.sleep(0.1)
+
+    max_attempts = 2
+    retry_wait = min(1.8, max(0.6, float(timeout) * 0.45))
+    for attempt in range(max_attempts):
+        if time.monotonic() >= deadline:
+            break
+        if attempt > 0:
+            restore_and_focus(info.main_hwnd)
+            time.sleep(0.15)
+            hwnd = find_account_window(info.pid)
+            if hwnd is not None:
+                return hwnd
+        _send_ctrl_tilde()
+        attempt_deadline = min(deadline, time.monotonic() + retry_wait)
+        while time.monotonic() < attempt_deadline:
+            hwnd = find_account_window(info.pid)
+            if hwnd is not None:
+                # Confirm the window stays visible briefly (guards against delayed toggle races)
+                time.sleep(0.15)
+                stable_hwnd = find_account_window(info.pid)
+                if stable_hwnd is not None:
+                    return stable_hwnd
+            time.sleep(0.1)
+
+    hwnd = find_account_window(info.pid)
+    if hwnd is not None:
+        return hwnd
     raise WH6SafetyError(f'发送 Ctrl+~ 后在 {timeout}s 内未检测到“账户大窗口”')

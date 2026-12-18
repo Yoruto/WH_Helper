@@ -37,8 +37,25 @@ def main() -> int:
     acct = bridge.get_account()
     check_fn = getattr(bridge, "check_account_connection", None)
     acct_report = check_fn(snapshot=acct) if callable(check_fn) else None
-    if acct_report is not None and not acct_report.account_connected:
-        print(f"[ERROR] 未连接到用户账户: {acct_report.message}", flush=True)
+    snapshot_complete = (
+        acct.equity is not None
+        and acct.available is not None
+        and acct.risk_ratio is not None
+        and acct.positions is not None
+        and acct.orders is not None
+    )
+    if acct_report is not None and not acct_report.trading_ready:
+        print(
+            f"[ERROR] 账户未达到交易就绪状态 ({acct_report.state.value}): {acct_report.message}",
+            flush=True,
+        )
+        bridge.disconnect()
+        return 2
+    if not snapshot_complete:
+        print(
+            "[ERROR] 账户资金/风险度/持仓/委托快照不完整，拒绝启动实单策略",
+            flush=True,
+        )
         bridge.disconnect()
         return 2
     print(

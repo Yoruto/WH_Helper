@@ -126,6 +126,76 @@ class NightSessionBugfixTests(unittest.TestCase):
         self.assertIsNone(state["pending_order"])
         self.assertIsNone(state["position"])
 
+    def test_reconcile_reduce_fill_and_empty_pos_same_snapshot_no_false_drift_warning(self) -> None:
+        """Normal close fill reaching FILLED + empty broker position in the same snapshot must not warn STATE_DRIFT_NO_POS."""
+        state = default_symbol_state()
+        state["position_cycle_id"] = "cyc-ord-2L3H752407"
+        state["position"] = {
+            "direction": "LONG",
+            "owned": 1,
+            "theory": "588.1",
+            "stop": "0.5",
+            "profit": "0.6",
+            "peak": "0.7",
+            "protected": True,
+            "half_stage": 0,
+            "exit_target": 0,
+        }
+        state["pending_order"] = {
+            "order_id": "2L3H752480",
+            "client_order_id": "cid-close-tp",
+            "direction": "LONG",
+            "effect": "REDUCE",
+            "quantity": 1,
+            "status": "SUBMITTED",
+            "submitted_at": 1700000000.0,
+            "trading_day": "2026-12-18",
+        }
+        account = AccountSnapshot(
+            captured_at=datetime(2026, 12, 18, 14, 57, 41, tzinfo=_BEIJING),
+            equity=Decimal("919142"),
+            available=Decimal("919142"),
+            risk_ratio=Decimal("0.00"),
+            positions=[],
+            orders=[
+                Order(
+                    order_id="2L3H752480",
+                    contract="INE.sc2701",
+                    side="SELL",
+                    offset="CLOSE_TODAY",
+                    quantity=1,
+                    filled_quantity=1,
+                    status=OrderStatus.FILLED,
+                )
+            ],
+        )
+        warnings = reconcile_symbol_state(state, "INE.sc2701", account, trading_day="2026-12-18")
+        self.assertIsNone(state["position"])
+        self.assertIsNone(state["pending_order"])
+        self.assertIsNone(state["position_cycle_id"])
+        self.assertIn("PENDING_TERMINAL:2L3H752480:FILLED", warnings)
+        self.assertFalse(any(w.startswith("STATE_DRIFT_NO_POS:") for w in warnings), warnings)
+        self.assertEqual(len(state["fills"]), 1)
+        self.assertEqual(state["fills"][0].get("position_cycle_id"), "cyc-ord-2L3H752407")
+
+        # True external/manual close with no filled close order must still emit STATE_DRIFT_NO_POS
+        drift_state = default_symbol_state()
+        drift_state["position"] = {"direction": "LONG", "owned": 1}
+        drift_warnings = reconcile_symbol_state(
+            drift_state,
+            "INE.sc2701",
+            AccountSnapshot(
+                captured_at=datetime(2026, 12, 18, 14, 58, 0, tzinfo=_BEIJING),
+                equity=Decimal("919142"),
+                available=Decimal("919142"),
+                risk_ratio=Decimal("0.00"),
+                positions=[],
+                orders=[],
+            ),
+            trading_day="2026-12-18",
+        )
+        self.assertIn("STATE_DRIFT_NO_POS:INE.sc2701:LONG", drift_warnings)
+
     def test_bridge_error_returns_rejected_without_crashing_runner(self) -> None:
         state = default_symbol_state()
         state["position"] = {

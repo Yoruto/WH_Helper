@@ -27,6 +27,10 @@ _RISK_RE = re.compile(r'资金使用率\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)%?
 class WH6SafetyError(RuntimeError):
     """Raised when the target process or window cannot be verified as a WH6 simulation terminal."""
 
+    def __init__(self, message: str, *, send_possible: bool = False) -> None:
+        super().__init__(message)
+        self.send_possible = send_possible
+
 
 @dataclass(frozen=True)
 class WH6ProcessInfo:

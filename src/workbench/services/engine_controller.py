@@ -95,6 +95,7 @@ class EngineWorker(QThread):
     tick_events = Signal(list)
     feed_status = Signal(dict)
     log_line = Signal(str)
+    bridge_error = Signal(str)
     stopped_cleanly = Signal()
 
     def __init__(
@@ -147,6 +148,7 @@ class EngineWorker(QThread):
                 calendar=self.calendar,
                 state_path=self.config.get("state_file", ".local/wh6-bridge/state.json"),
                 broker_id=self.config.get("broker_id", "9999"),
+                check_execution_allowed=lambda: (not self._stop_flag, "STRATEGY_STOPPED"),
             )
             with self._runner_lock:
                 self._runner = runner
@@ -169,6 +171,7 @@ class EngineWorker(QThread):
                     if now - last_bridge_warn >= 5.0:
                         last_bridge_warn = now
                         self.log_line.emit(f"[WARN] Bridge 暂不可用，等待恢复: {exc}")
+                        self.bridge_error.emit(str(exc))
                     self.msleep(1000)
                     continue
                 if events:
@@ -199,6 +202,7 @@ class WorkbenchEngineController(QObject):
     tick_events = Signal(list)
     feed_status = Signal(dict)
     log_line = Signal(str)
+    bridge_error = Signal(str)
     engine_stopped = Signal()
     account_snapshot_ready = Signal(object, object, object)
     account_refresh_failed = Signal(str, object, object)
@@ -242,6 +246,7 @@ class WorkbenchEngineController(QObject):
         worker.tick_events.connect(self.tick_events)
         worker.feed_status.connect(self.feed_status)
         worker.log_line.connect(self.log_line)
+        worker.bridge_error.connect(self.bridge_error)
         worker.stopped_cleanly.connect(self.engine_stopped)
         self.engine_worker = worker
         worker.start()

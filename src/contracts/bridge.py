@@ -19,9 +19,16 @@ from contracts.models import (
 class BridgeError(RuntimeError):
     """Error raised when a bridge cannot safely connect or execute an operation."""
 
-    def __init__(self, message: str, *, code: str = "E_BRIDGE") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "E_BRIDGE",
+        send_possible: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.send_possible = send_possible
 
 
 @runtime_checkable

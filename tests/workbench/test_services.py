@@ -132,7 +132,7 @@ class ServicesZeroQtTests(unittest.TestCase):
         self.assertEqual(outcome.report.state, AccountConnectionState.CONNECTED)
         self.assertEqual(evaluate_start_gate(outcome.report).action, StartGateAction.ALLOW)
 
-        # Partial -> confirm
+        # Partial -> strictly blocked (V01-FIX-01 trading_ready gate)
         rep_partial = AccountConnectionReport(
             state=AccountConnectionState.PARTIAL,
             account_connected=True,
@@ -140,7 +140,7 @@ class ServicesZeroQtTests(unittest.TestCase):
             account_id="ACC-100",
             message="窗口未打开",
         )
-        self.assertEqual(evaluate_start_gate(rep_partial).action, StartGateAction.CONFIRM_PARTIAL)
+        self.assertEqual(evaluate_start_gate(rep_partial).action, StartGateAction.BLOCK)
 
         # Disconnected -> block
         rep_disc = AccountConnectionReport(

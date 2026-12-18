@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
+import inspect
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from bridges.wh6.executor import (
     ExecutionResult as WH6ExecutionResult,
@@ -216,6 +217,9 @@ def normalize_wh6_trades(
 class WH6Bridge:
     """TradingBridge adapter for WenHua 6 simulation terminal."""
 
+    # WH6 Ver6.8.964 exposes a single close button (3520, SHFE/INE defaults to 优先平今)
+    supports_explicit_close_offset: bool = False
+
     def __init__(
         self,
         *,
@@ -233,6 +237,7 @@ class WH6Bridge:
         self.exe_path = exe_path or r"D:\wh6模拟版\mytrader_wh.exe"
         self.credentials_file = credentials_file or ".local/wh6_credentials.json"
         self.expected_account = expected_account.strip() if expected_account else None
+        self._bound_account: str | None = None
         self._contract_map: dict[str, str] = {}
         self._reverse_map: dict[str, str] = {}
         self.refresh_contract_map(contract_map or {})
@@ -253,6 +258,7 @@ class WH6Bridge:
             exe_path=self.exe_path,
             credentials_file=self.credentials_file,
             pid=self.pid,
+            verify_fn=self._verify_expected_process,
             on_process_rebound=self._bind_process,
             verify_account_fn=self._verify_recovered_account,
         )
@@ -260,6 +266,7 @@ class WH6Bridge:
             recovery=self._recovery,
             run_serialized=self.run_serialized,
             config=self._recovery_config,
+            verify_fn=self._verify_expected_process,
             on_operation_timeout=self._handle_operation_timeout,
         )
 
@@ -275,10 +282,30 @@ class WH6Bridge:
     def stop_watchdog(self, timeout: float = 2.0) -> bool:
         return self._watchdog.stop(timeout=timeout)
 
-    def reset_recovery_pause(self) -> None:
-        if self._recovery.state.reconcile_required:
+    def confirm_reconciled(
+        self,
+        *,
+        snapshot: AccountSnapshot | None = None,
+        note: str = "",
+    ) -> AccountSnapshot:
+        """Explicitly confirm post-uncertainty account/order reconciliation before resuming."""
+        snap = snapshot if snapshot is not None else self.get_account()
+        if snap.positions is None or snap.orders is None:
             raise BridgeError(
-                "超时隔离后须先读取并协调账户/委托/持仓状态，再解除暂停",
+                "账户持仓或委托表不可读，无法确认已协调完成",
+                code="E_RECONCILE_UNREADABLE",
+            )
+        with self._ui_lock:
+            self._recovery.state.reconcile_required = False
+            self._recovery.state.in_flight_uncertain = False
+            detail = f" ({note})" if note else ""
+            self._recovery.state.record_alert(f"已确认账户/持仓/委托核对完成{detail}")
+        return snap
+
+    def reset_recovery_pause(self) -> None:
+        if self._recovery.state.reconcile_required or self._recovery.state.in_flight_uncertain:
+            raise BridgeError(
+                "超时隔离或存在未确认委托，须先读取并显式确认协调完成，再解除暂停",
                 code="E_RECONCILE_REQUIRED",
             )
         self._recovery.reset_pause()
@@ -312,23 +339,43 @@ class WH6Bridge:
         finally:
             self._ui_lock.release()
 
+    def _verify_expected_process(self, pid: int | None = None) -> WH6ProcessInfo:
+        return verify_simulation_process(pid, expected_account=self._resolve_expected_account())
+
     def _bind_process(self, proc: WH6ProcessInfo) -> None:
         """Single source of truth for binding WH6 process PID across Bridge, Recovery, and Executor."""
+        if proc.masked_account and self._bound_account is None and not self._resolve_explicit_expected_account():
+            self._bound_account = proc.masked_account
         self._process = proc
         self.pid = proc.pid
         self._recovery.pid = proc.pid
-        self._executor = WH6Executor(proc.pid)
+        # Executor total deadline stays strictly inside Watchdog operation_timeout_seconds
+        op_budget = max(4.0, float(self._recovery_config.operation_timeout_seconds) - 3.0)
+        self._executor = WH6Executor(
+            proc.pid,
+            expected_account=self._resolve_expected_account(),
+            operation_budget_seconds=op_budget,
+        )
         self._last_account_report = None
 
     def _verify_recovered_account(self, pid: int) -> bool:
-        """Ensure account window is open and confirm recovered WH6 exposes positions & orders."""
+        """Ensure account window is open and confirm recovered WH6 exposes positions, orders & funds."""
         try:
             acct_hwnd = ensure_account_window(pid, open_if_missing=True, timeout=5.0)
-            snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
+            snap = read_account_snapshot(
+                pid,
+                account_hwnd=acct_hwnd,
+                expected_account=self._resolve_expected_account(),
+            )
         except WH6SafetyError:
             return False
         self._process = snap.process
-        return snap.positions is not None and snap.orders is not None
+        funds_ok = (
+            snap.funds.get("equity") is not None
+            and snap.funds.get("available") is not None
+            and snap.funds.get("risk_ratio") is not None
+        )
+        return funds_ok and snap.positions is not None and snap.orders is not None
 
     def _acquire_ui_lock_bounded(self, op_name: str, *, timeout: float | None = None) -> None:
         wait = self._lock_wait_timeout if timeout is None else timeout
@@ -365,9 +412,13 @@ class WH6Bridge:
     def connect(self) -> BridgeStatus:
         with self._ui_lock:
             try:
-                proc = verify_simulation_process(self.pid)
+                proc = verify_simulation_process(
+                    self.pid,
+                    expected_account=self._resolve_expected_account(),
+                )
             except WH6SafetyError as exc:
-                raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+                code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_SAFETY"
+                raise BridgeError(str(exc), code=code) from exc
             self._bind_process(proc)
             if self._auto_start_watchdog and self._recovery_config.enabled:
                 self._watchdog.start()
@@ -399,8 +450,8 @@ class WH6Bridge:
         finally:
             self._ui_lock.release()
 
-    def _resolve_expected_account(self) -> str | None:
-        """Return configured expected account ID (from explicit option or local credentials file)."""
+    def _resolve_explicit_expected_account(self) -> str | None:
+        """Return explicitly configured expected account ID (explicit option or local credentials file)."""
         if self.expected_account:
             return self.expected_account
         cred_path = Path(self.credentials_file)
@@ -413,6 +464,10 @@ class WH6Bridge:
         acct = str(raw.get("wh6_account") or "").strip()
         return acct or None
 
+    def _resolve_expected_account(self) -> str | None:
+        """Return configured or first-confirmed bound account ID to prevent silent account switching."""
+        return self._resolve_explicit_expected_account() or self._bound_account
+
     def check_account_connection(
         self,
         *,
@@ -423,26 +478,41 @@ class WH6Bridge:
         probe = inspect_wh6_account_connection(self.pid, expected_account=expected)
         st = self._recovery.state
 
-        if not probe.process_running or not probe.account_logged_in:
-            if self._process is not None and (not probe.process_running or probe.pid in {None, self._process.pid}):
-                self._process = None
-                self._executor = None
+        # Mutate bound process/executor/account latch only under WH6_UI_LOCK (non-blocking bounded wait)
+        if self._ui_lock.acquire(timeout=0.05):
+            try:
+                if not probe.process_running or not probe.account_logged_in:
+                    if self._process is not None and (not probe.process_running or probe.pid in {None, self._process.pid}):
+                        self._process = None
+                        self._executor = None
+                elif (
+                    probe.account_matched
+                    and probe.masked_account
+                    and self._bound_account is None
+                    and not self._resolve_explicit_expected_account()
+                ):
+                    self._bound_account = probe.masked_account
+                    expected = self._bound_account
+            finally:
+                self._ui_lock.release()
 
-        funds_readable = bool(
-            probe.equity is not None
-            or probe.available is not None
-            or (snapshot is not None and (snapshot.equity is not None or snapshot.available is not None))
-        )
-        positions_readable = (
-            snapshot.positions is not None
-            if snapshot is not None
-            else (probe.account_window_open and not probe.account_window_minimized)
-        )
-        orders_readable = (
-            snapshot.orders is not None
-            if snapshot is not None
-            else (probe.account_window_open and not probe.account_window_minimized)
-        )
+        if snapshot is not None:
+            funds_readable = (
+                snapshot.equity is not None
+                and snapshot.available is not None
+                and snapshot.risk_ratio is not None
+            )
+            positions_readable = snapshot.positions is not None
+            orders_readable = snapshot.orders is not None
+        else:
+            funds_readable = (
+                probe.equity is not None
+                and probe.available is not None
+                and probe.risk_ratio is not None
+            )
+            # Never infer table readability solely from window existence without an actual snapshot
+            positions_readable = False
+            orders_readable = False
         details: dict[str, Any] = {
             "pid": probe.pid,
             "candidate_pids": list(probe.candidate_pids),
@@ -451,6 +521,9 @@ class WH6Bridge:
             "simulation_verified": probe.simulation_verified,
             "account_matched": probe.account_matched,
             "paused": st.paused,
+            "reconcile_required": st.reconcile_required,
+            "in_flight_uncertain": st.in_flight_uncertain,
+            "bound_account": self._bound_account,
         }
 
         if st.paused:
@@ -560,10 +633,10 @@ class WH6Bridge:
                 funds_readable=False,
                 positions_readable=positions_readable,
                 orders_readable=orders_readable,
-                message=f"已连接用户账户 {probe.masked_account}，但账户资金数据暂不可读",
+                message=f"已连接用户账户 {probe.masked_account}，但账户权益/可用资金/风险度数据未完整可读",
                 details=details,
             )
-        elif snapshot is not None and (snapshot.positions is None or snapshot.orders is None):
+        elif snapshot is None or not positions_readable or not orders_readable:
             report = AccountConnectionReport(
                 state=AccountConnectionState.PARTIAL,
                 account_connected=True,
@@ -576,7 +649,11 @@ class WH6Bridge:
                 funds_readable=True,
                 positions_readable=positions_readable,
                 orders_readable=orders_readable,
-                message=f"已连接用户账户 {probe.masked_account}，但持仓/委托表暂不可读",
+                message=(
+                    f"已连接用户账户 {probe.masked_account}，但尚未取得实际持仓/委托快照"
+                    if snapshot is None
+                    else f"已连接用户账户 {probe.masked_account}，但持仓/委托表暂不可读"
+                ),
                 details=details,
             )
         else:
@@ -590,8 +667,8 @@ class WH6Bridge:
                 account_window_open=True,
                 account_window_minimized=False,
                 funds_readable=True,
-                positions_readable=positions_readable,
-                orders_readable=orders_readable,
+                positions_readable=True,
+                orders_readable=True,
                 message=f"已连接用户账户 {probe.masked_account}（资金与账户窗口就绪）",
                 details=details,
             )
@@ -676,11 +753,17 @@ class WH6Bridge:
 
     def _read_raw_account(self) -> WH6AccountSnapshot:
         try:
-            snap = read_account_snapshot(self.pid)
+            snap = read_account_snapshot(
+                self.pid,
+                expected_account=self._resolve_expected_account(),
+            )
         except WH6SafetyError as exc:
             self._process = None
             self._executor = None
-            raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+            code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_SAFETY"
+            raise BridgeError(str(exc), code=code) from exc
+        if snap.process.masked_account and self._bound_account is None and not self._resolve_explicit_expected_account():
+            self._bound_account = snap.process.masked_account
         self._process = snap.process
         return snap
 
@@ -722,13 +805,8 @@ class WH6Bridge:
                     "account_window_minimized": raw.account_window_minimized,
                 },
             )
-            if (
-                self._recovery.state.reconcile_required
-                and snap.positions is not None
-                and snap.orders is not None
-            ):
-                self._recovery.state.reconcile_required = False
-                self._recovery.state.in_flight_uncertain = False
+            # Merely reading lists does NOT clear reconcile_required / in_flight_uncertain;
+            # callers/operators must explicitly invoke confirm_reconciled() after verifying outcomes.
             return snap
         finally:
             self._ui_lock.release()
@@ -742,7 +820,13 @@ class WH6Bridge:
     def get_trades(self) -> list[Trade]:
         return self.get_account().trades or []
 
-    def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+    def submit_order(
+        self,
+        intent: OrderIntent,
+        *,
+        before_send_boundary: Callable[[dict[str, Any]], None] | None = None,
+        check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    ) -> ExecutionResult:
         if self._recovery.state.paused:
             raise BridgeError(
                 self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
@@ -769,9 +853,35 @@ class WH6Bridge:
             self._watchdog.mark_operation_start(f"submit_order:{intent.contract}")
             was_timed_out = False
             try:
-                res: WH6ExecutionResult = executor.submit_order(wh6_intent)
+                sig = inspect.signature(executor.submit_order)
+                kwargs: dict[str, Any] = {}
+                if "before_send_boundary" in sig.parameters:
+                    kwargs["before_send_boundary"] = before_send_boundary
+                elif before_send_boundary is not None:
+                    before_send_boundary({"known_ids": [], "unassigned_counts": {}})
+                if "check_execution_allowed" in sig.parameters and check_execution_allowed is not None:
+                    kwargs["check_execution_allowed"] = check_execution_allowed
+                if "client_order_id" in sig.parameters and intent.client_order_id:
+                    kwargs["client_order_id"] = intent.client_order_id
+                res: WH6ExecutionResult = executor.submit_order(wh6_intent, **kwargs)
             except WH6SafetyError as exc:
-                raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+                if getattr(exc, "send_possible", False):
+                    st = self._recovery.state
+                    st.in_flight_uncertain = True
+                    st.reconcile_required = True
+                    st.paused = True
+                    st.requires_manual = True
+                    st.healthy = False
+                    st.paused_reason = f"越过发送边界后异常，须核对委托状态: {exc}"
+                    st.last_error = str(exc)
+                    st.record_alert(st.paused_reason)
+                    raise BridgeError(
+                        str(exc),
+                        code="E_WH6_SEND_UNCERTAIN",
+                        send_possible=True,
+                    ) from exc
+                code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_PRE_SEND"
+                raise BridgeError(str(exc), code=code, send_possible=False) from exc
             finally:
                 was_timed_out = self._watchdog.mark_operation_end()
 
@@ -781,6 +891,10 @@ class WH6Bridge:
                 self._recovery.state.in_flight_uncertain = True
 
             status = self._map_execution_status(res)
+            if status == OrderStatus.UNKNOWN:
+                self._recovery.state.in_flight_uncertain = True
+                self._recovery.state.reconcile_required = True
+
             order_id: str | None = None
             if res.reconciled_status and res.reconciled_status.startswith("ORDER:"):
                 parts = res.reconciled_status.split(":", 2)
@@ -791,11 +905,17 @@ class WH6Bridge:
                 "dialog_texts": res.dialog_texts,
                 "contract_readback": res.contract_readback,
                 "reconciled_status": res.reconciled_status,
+                "definitely_not_sent": bool(getattr(res, "definitely_not_sent", False)),
+                "send_possible": bool(getattr(res, "send_possible", False)),
+                "baseline_order_ids": list(getattr(res, "baseline_order_ids", ()) or ()),
+                "recovery_events": list(getattr(res, "diagnostic_events", ()) or ()),
             }
+            if intent.offset != "OPEN":
+                raw_details["close_routing_mode"] = "WH6_TERMINAL_DEFAULT"
             if was_timed_out:
                 raw_details["timed_out_during_execution"] = True
             return ExecutionResult(
-                ok=res.ok,
+                ok=res.ok and status != OrderStatus.UNKNOWN,
                 status=status,
                 reason=res.reason,
                 order_id=order_id,
@@ -825,7 +945,15 @@ class WH6Bridge:
             try:
                 res = executor.cancel_order(order_id, dry_run=self.dry_run)
             except WH6SafetyError as exc:
-                raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+                if getattr(exc, "send_possible", False):
+                    self._recovery.state.in_flight_uncertain = True
+                    self._recovery.state.reconcile_required = True
+                    raise BridgeError(
+                        str(exc),
+                        code="E_WH6_SEND_UNCERTAIN",
+                        send_possible=True,
+                    ) from exc
+                raise BridgeError(str(exc), code="E_WH6_PRE_SEND", send_possible=False) from exc
             finally:
                 was_timed_out = self._watchdog.mark_operation_end()
 
@@ -902,10 +1030,19 @@ class WH6Bridge:
 
     @staticmethod
     def _map_execution_status(res: WH6ExecutionResult) -> OrderStatus:
-        if not res.ok:
-            return OrderStatus.REJECTED
-        if res.dry_run:
+        if res.dry_run and res.ok:
             return OrderStatus.CANCELED
         if res.reconciled_status:
+            if res.reconciled_status.startswith("REJECTED:"):
+                return OrderStatus.REJECTED
+            if res.reconciled_status.startswith("UNKNOWN"):
+                return OrderStatus.UNKNOWN
             return map_wh6_order_status(res.reconciled_status)
+        if not res.ok:
+            if getattr(res, "definitely_not_sent", False):
+                return OrderStatus.REJECTED
+            reason = res.reason or ""
+            if reason.startswith(("REJECTED:", "PRE_SEND_REJECTED:", "DIALOG_MISMATCH", "NO_CONFIRM_BTN")):
+                return OrderStatus.REJECTED
+            return OrderStatus.UNKNOWN
         return OrderStatus.SUBMITTED

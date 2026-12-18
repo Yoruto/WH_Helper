@@ -118,6 +118,35 @@ QFrame#fundDivider {
     background: #d5e0ef;
     max-width: 1px;
 }
+QFrame#workspaceAlert {
+    background: #fff3d6;
+    border: 1px solid #f0c36d;
+    border-radius: 8px;
+}
+QFrame#workspaceAlert[level="error"] {
+    background: #feecec;
+    border: 1px solid #f4b4b4;
+}
+QLabel#alertBannerText {
+    color: #945215;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 2px 4px;
+}
+QFrame#workspaceAlert[level="error"] QLabel#alertBannerText {
+    color: #b42318;
+}
+QPushButton#resumePauseBtn {
+    background: #ffffff;
+    border-color: #d97706;
+    color: #945215;
+    font-weight: 700;
+    padding: 3px 10px;
+}
+QFrame#workspaceAlert[level="error"] QPushButton#resumePauseBtn {
+    border-color: #dc2626;
+    color: #b42318;
+}
 QSplitter::handle {
     background: transparent;
 }

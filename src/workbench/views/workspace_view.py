@@ -208,6 +208,12 @@ class WorkspaceSectionView(QTabWidget):
 
     def set_editing_locked(self, locked: bool) -> None:
         self.quick_toggle_btn.setEnabled(not locked)
+        self.close_selected_btn.setEnabled(not locked)
+        self.close_selected_btn.setToolTip(
+            "策略运行期间已锁定手工平仓，请先停止策略"
+            if locked
+            else "手动以对手价平掉选中持仓 1 手"
+        )
 
     def selected_contract_id(self) -> str | None:
         return selected_table_contract_id(self.sym_table)

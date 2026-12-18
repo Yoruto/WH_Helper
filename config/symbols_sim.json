@@ -12,7 +12,7 @@
         "check_interval_seconds": 2.0,
         "max_retries": 3,
         "retry_cooldown_seconds": 5.0,
-        "operation_timeout_seconds": 15.0,
+        "operation_timeout_seconds": 25.0,
         "non_trading_silent": true
       },
       "contract_map": {

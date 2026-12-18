@@ -60,7 +60,7 @@ class RecoveryConfig:
     check_interval_seconds: float = 2.0
     max_retries: int = 3
     retry_cooldown_seconds: float = 5.0
-    operation_timeout_seconds: float = 15.0
+    operation_timeout_seconds: float = 25.0
     non_trading_silent: bool = True
 
     @classmethod
@@ -71,7 +71,7 @@ class RecoveryConfig:
             check_interval_seconds=max(0.2, float(data.get("check_interval_seconds", 2.0))),
             max_retries=max(1, int(data.get("max_retries", 3))),
             retry_cooldown_seconds=max(0.0, float(data.get("retry_cooldown_seconds", 5.0))),
-            operation_timeout_seconds=max(1.0, float(data.get("operation_timeout_seconds", 15.0))),
+            operation_timeout_seconds=max(1.0, float(data.get("operation_timeout_seconds", 25.0))),
             non_trading_silent=bool(data.get("non_trading_silent", True)),
         )
 

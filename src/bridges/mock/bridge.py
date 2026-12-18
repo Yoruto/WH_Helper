@@ -139,11 +139,36 @@ class MockBridge:
                 process_running=True,
                 message="离线模拟 Bridge 已启动，但未登录用户账户",
             )
-        funds_ok = (
-            (snapshot.equity is not None or snapshot.available is not None)
-            if snapshot is not None
-            else (self.equity is not None or self.available is not None)
-        )
+        if snapshot is not None:
+            funds_ok = (
+                snapshot.equity is not None
+                and snapshot.available is not None
+                and snapshot.risk_ratio is not None
+            )
+            pos_ok = snapshot.positions is not None
+            ord_ok = snapshot.orders is not None
+        else:
+            funds_ok = (
+                self.equity is not None
+                and self.available is not None
+                and self.risk_ratio is not None
+            )
+            pos_ok = True
+            ord_ok = True
+        if not funds_ok or not pos_ok or not ord_ok:
+            return AccountConnectionReport(
+                state=AccountConnectionState.PARTIAL,
+                account_connected=True,
+                trading_ready=False,
+                account_id=acct_id,
+                process_running=True,
+                account_window_open=True,
+                account_window_minimized=False,
+                funds_readable=funds_ok,
+                positions_readable=pos_ok,
+                orders_readable=ord_ok,
+                message=f"已连接模拟用户账户 {acct_id}，但资金/持仓/委托快照未完整可读",
+            )
         return AccountConnectionReport(
             state=AccountConnectionState.CONNECTED,
             account_connected=True,
@@ -152,7 +177,7 @@ class MockBridge:
             process_running=True,
             account_window_open=True,
             account_window_minimized=False,
-            funds_readable=funds_ok,
+            funds_readable=True,
             positions_readable=True,
             orders_readable=True,
             message=f"已连接模拟用户账户 {acct_id}",

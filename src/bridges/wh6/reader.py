@@ -154,9 +154,14 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
     return result
 
 
-def read_account_snapshot(pid: int | None = None, *, account_hwnd: int | None = None) -> AccountSnapshot:
+def read_account_snapshot(
+    pid: int | None = None,
+    *,
+    account_hwnd: int | None = None,
+    expected_account: str | None = None,
+) -> AccountSnapshot:
     """Read current funds, contract, positions, orders, and trades from a verified WH6 simulation terminal."""
-    info = verify_simulation_process(pid)
+    info = verify_simulation_process(pid, expected_account=expected_account)
     live_caption = read_window_text(info.main_hwnd) or info.caption
     funds = parse_main_caption_funds(live_caption)
 

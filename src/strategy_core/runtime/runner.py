@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import inspect
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from contracts import (
@@ -80,6 +81,7 @@ def build_market_context(
     symbol_margin: str = "0",
     wall_reads: dict[str, str] | None = None,
     morning_open_price: str | None = None,
+    days_to_expiry: int | None = None,
 ) -> dict[str, Any]:
     """Combine normalized AccountSnapshot with live tick into a dsv_core market dict."""
     ctx: dict[str, Any] = {
@@ -91,9 +93,9 @@ def build_market_context(
         "opening_session": opening_session,
         "available": str(snap.available) if snap.available is not None else None,
         "equity": str(snap.equity) if snap.equity is not None else None,
-        "risk_ratio": str(snap.risk_ratio) if snap.risk_ratio is not None else "0",
-        "margin": str(snap.margin) if snap.margin is not None else "0",
-        "frozen_margin": str(snap.frozen_margin) if snap.frozen_margin is not None else "0",
+        "risk_ratio": str(snap.risk_ratio) if snap.risk_ratio is not None else None,
+        "margin": str(snap.margin) if snap.margin is not None else None,
+        "frozen_margin": str(snap.frozen_margin) if snap.frozen_margin is not None else None,
         "pending_margin": pending_margin,
         "symbol_margin": symbol_margin,
         "multiplier": multiplier,
@@ -103,7 +105,32 @@ def build_market_context(
         ctx["wall_reads"] = dict(wall_reads)
     if morning_open_price is not None:
         ctx["morning_open_price"] = str(morning_open_price)
+    if days_to_expiry is not None:
+        ctx["days_to_expiry"] = int(days_to_expiry)
     return ctx
+
+
+def _resolve_days_to_expiry(
+    frame: dict[str, Any],
+    spec: dict[str, Any],
+    trading_day: str | None,
+) -> int | None:
+    """Resolve contract days_to_expiry from explicit frame/spec field or expiry_date."""
+    raw = frame.get("days_to_expiry")
+    if raw is None:
+        raw = spec.get("days_to_expiry")
+    if raw is not None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+    expiry_date = spec.get("expiry_date")
+    if expiry_date and trading_day:
+        try:
+            return (date.fromisoformat(str(expiry_date)) - date.fromisoformat(str(trading_day))).days
+        except ValueError:
+            return None
+    return None
 
 
 def _canonical_policy_market(tick: dict[str, Any]) -> dict[str, Any]:
@@ -365,6 +392,84 @@ def _apply_reduce_stops(
     return res
 
 
+_DEFINITELY_NOT_SENT_ERROR_CODES = frozenset({
+    "E_WH6_PRE_SEND",
+    "E_WH6_SAFETY",
+    "E_WH6_PAUSED",
+    "E_WH6_LOCK_TIMEOUT",
+    "E_WH6_ACCOUNT_MISMATCH",
+    "E_STATE_PERSIST_FAILED",
+    "E_UNSUPPORTED_INTENT",
+    "E_NOT_CONNECTED",
+})
+
+_SKIP_OPEN_REJECT_ERROR_CODES = frozenset({
+    "E_WH6_PAUSED",
+    "E_STATE_PERSIST_FAILED",
+    "E_WH6_LOCK_TIMEOUT",
+})
+
+
+def _is_definitely_not_sent_error(exc: BridgeError) -> bool:
+    if getattr(exc, "send_possible", False):
+        return False
+    return exc.code in _DEFINITELY_NOT_SENT_ERROR_CODES
+
+
+def _build_pending_payload(
+    intent: OrderIntent,
+    *,
+    trading_day: str,
+    send_state: str,
+    broker_state: str,
+    status_val: str,
+    order_id: str | None = None,
+    target_meta: dict[str, Any] | None = None,
+    entry_kind: str | None = None,
+    baseline_order_ids: list[str] | None = None,
+    baseline_unassigned_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "child_order_id": intent.client_order_id,
+        "client_order_id": intent.client_order_id,
+        "order_id": order_id,
+        "native_id": order_id,
+        "local_order_id": order_id,
+        "contract_id": intent.contract,
+        "effect": "OPEN" if intent.offset == "OPEN" else "REDUCE",
+        "direction": (
+            ("LONG" if intent.side == "BUY" else "SHORT")
+            if intent.offset == "OPEN"
+            else ("LONG" if intent.side == "SELL" else "SHORT")
+        ),
+        "native_offset": "CLOSETODAY" if intent.offset == "CLOSE_TODAY" else "CLOSE",
+        "original_qty": intent.quantity,
+        "filled_qty": 0,
+        "reported_fill_qty": 0,
+        "price_type": intent.price_type,
+        "limit_price": intent.price,
+        "send_state": send_state,
+        "broker_state": broker_state,
+        "terminal_confirmed": False,
+        "submitted_at": time.time(),
+        "cancel_attempts": 0,
+        "cancel_attempt": 0,
+        "last_cancel_at": 0.0,
+        "status": status_val,
+        "trading_day": trading_day,
+    }
+    if baseline_order_ids is not None:
+        payload["baseline_order_ids"] = list(baseline_order_ids)
+    if baseline_unassigned_counts is not None:
+        payload["baseline_unassigned_counts"] = dict(baseline_unassigned_counts)
+    if target_meta is not None:
+        meta = dict(target_meta)
+        if entry_kind:
+            meta["entry_kind"] = entry_kind
+        payload["target"] = meta
+    return payload
+
+
 def _record_order_outcome(
     state: dict[str, Any],
     intent: OrderIntent,
@@ -375,8 +480,30 @@ def _record_order_outcome(
     entry_kind: str | None = None,
     is_night: bool = False,
 ) -> None:
-    _increment_daily_order_count(state, trading_day)
+    raw = res.raw_details or {}
+    err_code = str(raw.get("error_code") or "")
+    existing_pending = state.get("pending_order")
+    same_staged_pending = (
+        isinstance(existing_pending, dict)
+        and existing_pending.get("client_order_id") == intent.client_order_id
+    )
+    baseline_ids: list[str] | None = None
+    if isinstance(raw.get("baseline_order_ids"), (list, tuple)):
+        baseline_ids = [str(x) for x in raw["baseline_order_ids"]]
+    elif same_staged_pending and isinstance(existing_pending.get("baseline_order_ids"), list):
+        baseline_ids = list(existing_pending["baseline_order_ids"])
+    baseline_unassigned: dict[str, int] | None = (
+        dict(existing_pending["baseline_unassigned_counts"])
+        if same_staged_pending and isinstance(existing_pending.get("baseline_unassigned_counts"), dict)
+        else None
+    )
+
+    if err_code != "E_STATE_PERSIST_FAILED":
+        _increment_daily_order_count(state, trading_day)
+
     if res.ok and res.status == OrderStatus.FILLED:
+        if same_staged_pending:
+            state["pending_order"] = None
         if intent.offset == "OPEN" and target_meta is not None:
             meta = dict(target_meta)
             if entry_kind:
@@ -396,7 +523,8 @@ def _record_order_outcome(
         )
         return
 
-    if res.ok and not is_terminal_order_status(res.status):
+    # Always preserve pending_order for UNKNOWN (even when res.ok is False) and non-terminal active orders
+    if res.status == OrderStatus.UNKNOWN or (res.ok and not is_terminal_order_status(res.status)):
         send_state = (
             SendState.UNKNOWN.value
             if res.status == OrderStatus.UNKNOWN
@@ -407,45 +535,161 @@ def _record_order_outcome(
             if res.status == OrderStatus.UNKNOWN
             else BrokerOrderState.ALIVE.value
         )
-        pending_payload: dict[str, Any] = {
-            "child_order_id": intent.client_order_id,
-            "client_order_id": intent.client_order_id,
-            "order_id": res.order_id,
-            "native_id": res.order_id,
-            "local_order_id": res.order_id,
-            "contract_id": intent.contract,
-            "effect": "OPEN" if intent.offset == "OPEN" else "REDUCE",
-            "direction": (
-                ("LONG" if intent.side == "BUY" else "SHORT")
-                if intent.offset == "OPEN"
-                else ("LONG" if intent.side == "SELL" else "SHORT")
-            ),
-            "native_offset": "CLOSETODAY" if intent.offset == "CLOSE_TODAY" else "CLOSE",
-            "original_qty": intent.quantity,
-            "filled_qty": 0,
-            "reported_fill_qty": 0,
-            "send_state": send_state,
-            "broker_state": broker_state,
-            "terminal_confirmed": False,
-            "submitted_at": time.time(),
-            "cancel_attempts": 0,
-            "cancel_attempt": 0,
-            "last_cancel_at": 0.0,
-            "status": res.status.value,
-            "trading_day": trading_day,
-        }
-        if target_meta is not None:
+        pending_payload = _build_pending_payload(
+            intent,
+            trading_day=trading_day,
+            send_state=send_state,
+            broker_state=broker_state,
+            status_val=res.status.value,
+            order_id=res.order_id,
+            target_meta=target_meta,
+            entry_kind=entry_kind,
+            baseline_order_ids=baseline_ids,
+            baseline_unassigned_counts=baseline_unassigned,
+        )
+        if target_meta is not None and intent.offset == "OPEN":
             meta = dict(target_meta)
             if entry_kind:
                 meta["entry_kind"] = entry_kind
-            pending_payload["target"] = meta
-            if intent.offset == "OPEN":
-                state["last_open_target"] = dict(meta)
+            state["last_open_target"] = meta
         state["pending_order"] = pending_payload
         return
 
-    if intent.offset == "OPEN" and (not res.ok or res.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}):
+    # Confirmed terminal rejection/cancellation (or definitely-not-sent local failure)
+    if same_staged_pending:
+        state["pending_order"] = None
+    if (
+        intent.offset == "OPEN"
+        and (not res.ok or res.status in {OrderStatus.REJECTED, OrderStatus.CANCELED})
+        and err_code not in _SKIP_OPEN_REJECT_ERROR_CODES
+    ):
         record_open_reject(state)
+
+
+def _submit_order_with_boundary(
+    *,
+    state: dict[str, Any],
+    intent: OrderIntent,
+    account: AccountSnapshot,
+    bridge: TradingBridge,
+    trading_day: str,
+    target_meta: dict[str, Any] | None = None,
+    entry_kind: str | None = None,
+    is_night: bool = False,
+    store: StateStore | None = None,
+    all_states: dict[str, dict[str, Any]] | None = None,
+    check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+) -> ExecutionResult:
+    """Persist SEND_POSSIBLE before crossing S07 boundary, dispatch order, and classify failures safely."""
+    account_baseline_ids = sorted(
+        {o.order_id.strip() for o in (account.orders or []) if (o.order_id or "").strip()}
+    )
+    boundary_crossed = False
+
+    def _persist_before_send(baseline: dict[str, Any] | None = None) -> None:
+        nonlocal boundary_crossed
+        known_ids = (
+            [str(x) for x in baseline.get("known_ids", [])]
+            if isinstance(baseline, dict) and isinstance(baseline.get("known_ids"), (list, tuple))
+            else list(account_baseline_ids)
+        )
+        unassigned = (
+            dict(baseline.get("unassigned_counts") or {})
+            if isinstance(baseline, dict) and isinstance(baseline.get("unassigned_counts"), dict)
+            else None
+        )
+        staged = _build_pending_payload(
+            intent,
+            trading_day=trading_day,
+            send_state=SendState.SEND_POSSIBLE.value,
+            broker_state=BrokerOrderState.NOT_SEEN.value,
+            status_val=OrderStatus.UNKNOWN.value,
+            order_id=None,
+            target_meta=target_meta,
+            entry_kind=entry_kind,
+            baseline_order_ids=known_ids,
+            baseline_unassigned_counts=unassigned,
+        )
+        prev_pending = state.get("pending_order")
+        state["pending_order"] = staged
+        if store is not None and all_states is not None:
+            try:
+                store.save(all_states)
+            except Exception as exc:
+                state["pending_order"] = prev_pending
+                raise BridgeError(
+                    f"发送前状态落盘失败，已中止发单: {exc}",
+                    code="E_STATE_PERSIST_FAILED",
+                    send_possible=False,
+                ) from exc
+        boundary_crossed = True
+
+    try:
+        sig = inspect.signature(bridge.submit_order)
+        supports_boundary_cb = "before_send_boundary" in sig.parameters
+        supports_allow_cb = "check_execution_allowed" in sig.parameters
+    except (TypeError, ValueError):
+        supports_boundary_cb = False
+        supports_allow_cb = False
+
+    try:
+        submit_kwargs: dict[str, Any] = {}
+        if supports_allow_cb and check_execution_allowed is not None:
+            submit_kwargs["check_execution_allowed"] = check_execution_allowed
+        if supports_boundary_cb:
+            submit_kwargs["before_send_boundary"] = _persist_before_send
+            res = bridge.submit_order(intent, **submit_kwargs)  # type: ignore[call-arg]
+        else:
+            if check_execution_allowed is not None:
+                allowed, deny_reason = check_execution_allowed()
+                if not allowed:
+                    raise BridgeError(
+                        f"执行许可已失效: {deny_reason}",
+                        code="E_WH6_PRE_SEND",
+                        send_possible=False,
+                    )
+            _persist_before_send({"known_ids": account_baseline_ids, "unassigned_counts": {}})
+            res = bridge.submit_order(intent, **submit_kwargs)  # type: ignore[call-arg]
+    except BridgeError as exc:
+        if _is_definitely_not_sent_error(exc):
+            res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.REJECTED,
+                reason=str(exc),
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={"error_code": exc.code, "definitely_not_sent": True},
+            )
+        else:
+            # Post-boundary or unclassified BridgeError -> NEVER map to REJECTED
+            res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.UNKNOWN,
+                reason=str(exc),
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={
+                    "error_code": exc.code,
+                    "send_possible": True,
+                    "boundary_crossed": boundary_crossed,
+                },
+            )
+
+    _record_order_outcome(
+        state,
+        intent,
+        res,
+        trading_day=trading_day,
+        target_meta=target_meta,
+        entry_kind=entry_kind,
+        is_night=is_night,
+    )
+    if store is not None and all_states is not None:
+        try:
+            store.save(all_states)
+        except Exception:
+            pass
+    return res
 
 
 def _plan_close_offsets(
@@ -525,6 +769,8 @@ def _dispatch_close(
     tick: dict[str, Any],
     bridge: TradingBridge,
     urgent: bool = False,
+    store: StateStore | None = None,
+    all_states: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[OrderIntent], ExecutionResult | None]:
     side = "SELL" if direction == "LONG" else "BUY"
     routes = _plan_close_offsets(
@@ -535,6 +781,12 @@ def _dispatch_close(
         account=account,
         close_lots=close_lots,
     )
+    # Bridges without explicit CLOSE_TODAY/CLOSE_YESTERDAY UI controls (e.g. WH6 single 3520 button)
+    # should not click the same terminal-default close button twice for split today/yesterday legs.
+    if not getattr(bridge, "supports_explicit_close_offset", True) and len(routes) > 1:
+        total_close = sum(q for _, q in routes if q > 0)
+        routes = [("CLOSE", total_close)] if total_close > 0 else []
+
     if urgent:
         price_type: PriceType = "OPPONENT"
         price = None
@@ -559,18 +811,15 @@ def _dispatch_close(
             client_order_id=uuid4().hex[:16],
         )
         intents.append(intent)
-        try:
-            last_res = bridge.submit_order(intent)
-        except BridgeError as exc:
-            last_res = ExecutionResult(
-                ok=False,
-                status=OrderStatus.REJECTED,
-                reason=str(exc),
-                contract=intent.contract,
-                client_order_id=intent.client_order_id,
-                raw_details={"error_code": exc.code},
-            )
-        _record_order_outcome(state, intent, last_res, trading_day=trading_day)
+        last_res = _submit_order_with_boundary(
+            state=state,
+            intent=intent,
+            account=account,
+            bridge=bridge,
+            trading_day=trading_day,
+            store=store,
+            all_states=all_states,
+        )
         if not last_res.ok or not is_terminal_order_status(last_res.status):
             break
     return intents, last_res
@@ -662,6 +911,10 @@ def run_once(
     pending_margin: str = "0",
     symbol_margin: str = "0",
     allow_entry: bool = True,
+    block_entry_reason: str | None = None,
+    store: StateStore | None = None,
+    all_states: dict[str, dict[str, Any]] | None = None,
+    check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
 ) -> tuple[dict[str, Any], ExecutionResult | None]:
     """Evaluate one market snapshot against Strategy Core and dispatch via TradingBridge."""
     eff_settings = _effective_settings(settings)
@@ -724,6 +977,7 @@ def run_once(
         symbol_margin=symbol_margin,
         wall_reads=eff_wall_reads,
         morning_open_price=frame.get("morning_open_price"),
+        days_to_expiry=_resolve_days_to_expiry(frame, eff_spec, session.trading_day),
     )
     reconcile_day = state.get("trading_day") or session.trading_day
     reconcile_warnings = reconcile_symbol_state(
@@ -775,9 +1029,14 @@ def run_once(
                 try:
                     res = bridge.cancel_order(order_id)
                 except BridgeError as exc:
+                    cancel_status = (
+                        OrderStatus.REJECTED
+                        if _is_definitely_not_sent_error(exc)
+                        else OrderStatus.UNKNOWN
+                    )
                     res = ExecutionResult(
                         ok=False,
-                        status=OrderStatus.REJECTED,
+                        status=cancel_status,
                         reason=str(exc),
                         order_id=order_id,
                         contract=target_contract,
@@ -894,6 +1153,8 @@ def run_once(
                     tick=tick,
                     bridge=bridge,
                     urgent=True,
+                    store=store,
+                    all_states=all_states,
                 )
                 return {
                     "decision": {"reason": "SCHEDULED_CLOSE", "remaining": 0},
@@ -939,6 +1200,8 @@ def run_once(
                     tick=tick,
                     bridge=bridge,
                     urgent=str(selected_exit.get("reason") or "") in _URGENT_CLOSE_REASONS,
+                    store=store,
+                    all_states=all_states,
                 )
                 return {
                     "decision": selected_exit,
@@ -970,6 +1233,8 @@ def run_once(
                 tick=tick,
                 bridge=bridge,
                 urgent=True,
+                store=store,
+                all_states=all_states,
             )
             return {
                 "decision": {"reason": "EXIT_RETRY", "remaining": int(updated_pos["exit_target"])},
@@ -988,12 +1253,18 @@ def run_once(
     if not allow_entry:
         return {
             "decision": {
-                "reason": "CLOCK_TASK_NO_FRESH_TICK",
+                "reason": block_entry_reason or "CLOCK_TASK_NO_FRESH_TICK",
                 "warnings": reconcile_warnings,
             }
         }, None
 
-    if account.positions is None:
+    if (
+        account.positions is None
+        or account.orders is None
+        or account.equity is None
+        or account.available is None
+        or account.risk_ratio is None
+    ):
         return {
             "decision": {
                 "reason": "ACCOUNT_NOT_READY",
@@ -1100,25 +1371,18 @@ def run_once(
             price=price,
             client_order_id=uuid4().hex[:16],
         )
-        try:
-            res = bridge.submit_order(intent)
-        except BridgeError as exc:
-            res = ExecutionResult(
-                ok=False,
-                status=OrderStatus.REJECTED,
-                reason=str(exc),
-                contract=intent.contract,
-                client_order_id=intent.client_order_id,
-                raw_details={"error_code": exc.code},
-            )
-        _record_order_outcome(
-            state,
-            intent,
-            res,
+        res = _submit_order_with_boundary(
+            state=state,
+            intent=intent,
+            account=account,
+            bridge=bridge,
             trading_day=session.trading_day,
             target_meta=target,
             entry_kind=decision["reason"],
             is_night=is_night,
+            store=store,
+            all_states=all_states,
+            check_execution_allowed=check_execution_allowed,
         )
         return {
             "decision": decision,
@@ -1144,12 +1408,14 @@ class MultiSymbolRunner:
         ctp_front: str = "tcp://182.254.243.31:30011",
         broker_id: str = "9999",
         state_path: str = ".local/wh6-bridge/state.json",
+        check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     ) -> None:
         self.ctp_front = ctp_front
         self.broker_id = broker_id
         self.settings = settings
         self.bridge = bridge
         self.calendar = calendar
+        self.check_execution_allowed = check_execution_allowed
         self.symbols_by_contract = {resolve_contract_id(s): s for s in symbols}
         self.aggregators = {cid: BarAggregator() for cid in self.symbols_by_contract}
         self.store = StateStore(state_path)
@@ -1272,6 +1538,41 @@ class MultiSymbolRunner:
             },
         }
 
+    @staticmethod
+    def _has_unconfirmed_open_occupancy(
+        state_by_symbol: dict[str, dict[str, Any]],
+        account: AccountSnapshot,
+    ) -> bool:
+        """Return True when any symbol holds an unconfirmed OPEN pending order not yet reflected in account."""
+        seen_order_ids = {
+            (o.order_id or "").strip()
+            for o in (account.orders or [])
+            if (o.order_id or "").strip()
+        }
+        seen_client_ids = {
+            (o.client_order_id or "").strip()
+            for o in (account.orders or [])
+            if (o.client_order_id or "").strip()
+        }
+        for st in state_by_symbol.values():
+            pending = st.get("pending_order")
+            if not isinstance(pending, dict):
+                continue
+            if str(pending.get("effect") or "").upper() != "OPEN":
+                continue
+            risk = order_risk(pending)
+            if risk.execution_resolved:
+                continue
+            if risk.send_uncertain:
+                return True
+            oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
+            cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
+            if not oid and (not cid or cid not in seen_client_ids):
+                return True
+            if oid and oid not in seen_order_ids and (not cid or cid not in seen_client_ids):
+                return True
+        return False
+
     def step(
         self,
         *,
@@ -1324,9 +1625,26 @@ class MultiSymbolRunner:
         )
         open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
 
+        # Prioritize protection/exit/pending symbols before flat symbols that may increase risk
+        priority_snaps = [
+            s for s in snaps
+            if s.contract_id in self.symbols_by_contract
+            and (
+                self.state_by_symbol[s.contract_id].get("position") is not None
+                or self.state_by_symbol[s.contract_id].get("pending_order") is not None
+            )
+        ]
+        flat_snaps = [
+            s for s in snaps
+            if s.contract_id in self.symbols_by_contract
+            and self.state_by_symbol[s.contract_id].get("position") is None
+            and self.state_by_symbol[s.contract_id].get("pending_order") is None
+        ]
+        ordered_snaps = priority_snaps + flat_snaps
+
         events: list[dict[str, Any]] = []
-        tick_executed = False
-        for snap in snaps:
+        account_dirty = False
+        for snap in ordered_snaps:
             spec = self.symbols_by_contract.get(snap.contract_id)
             if spec is None:
                 continue
@@ -1338,6 +1656,20 @@ class MultiSymbolRunner:
                 ).astimezone(_BEIJING)
                 agg.update(float(snap.last), dt)
             st = self.state_by_symbol[snap.contract_id]
+            is_risk_increasing_candidate = (
+                st.get("position") is None and st.get("pending_order") is None
+            )
+            if is_risk_increasing_candidate and account_dirty:
+                account = self.bridge.get_account()
+                open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
+                account_dirty = False
+
+            allow_this_entry = True
+            block_reason: str | None = None
+            if is_risk_increasing_candidate and self._has_unconfirmed_open_occupancy(self.state_by_symbol, account):
+                allow_this_entry = False
+                block_reason = "PENDING_OCCUPANCY_UNCONFIRMED"
+
             session = resolve_session_window(
                 snap.contract_id,
                 wall_dt,
@@ -1361,9 +1693,14 @@ class MultiSymbolRunner:
                 calendar=self.calendar,
                 active_symbols=active_count,
                 open_symbols=open_count,
+                allow_entry=allow_this_entry,
+                block_entry_reason=block_reason,
+                store=self.store,
+                all_states=self.state_by_symbol,
+                check_execution_allowed=self.check_execution_allowed,
             )
             if exec_res is not None:
-                tick_executed = True
+                account_dirty = True
             events.append(
                 {
                     "contract_id": snap.contract_id,
@@ -1375,9 +1712,10 @@ class MultiSymbolRunner:
             )
 
         if due_contracts:
-            if tick_executed:
+            if account_dirty:
                 account = self.bridge.get_account()
                 open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
+                account_dirty = False
             for cid in due_contracts:
                 spec = self.symbols_by_contract[cid]
                 st = self.state_by_symbol[cid]
@@ -1402,7 +1740,11 @@ class MultiSymbolRunner:
                     active_symbols=active_count,
                     open_symbols=open_count,
                     allow_entry=False,
+                    store=self.store,
+                    all_states=self.state_by_symbol,
                 )
+                if exec_res is not None:
+                    account_dirty = True
                 events.append(
                     {
                         "contract_id": cid,

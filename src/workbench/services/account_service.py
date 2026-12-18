@@ -87,18 +87,22 @@ def evaluate_account_connection(
             process_running=True,
             message=st.message or "Bridge 当前未就绪",
         )
-    funds_ok = True
-    pos_ok = True
-    ord_ok = True
+    funds_ok = False
+    pos_ok = False
+    ord_ok = False
     acct_win_open = True
     acct_win_min = False
     if snapshot is not None:
-        funds_ok = snapshot.equity is not None or snapshot.available is not None
+        funds_ok = (
+            snapshot.equity is not None
+            and snapshot.available is not None
+            and snapshot.risk_ratio is not None
+        )
         pos_ok = snapshot.positions is not None
         ord_ok = snapshot.orders is not None
         acct_win_open = bool(snapshot.extra.get("account_window_open", True))
         acct_win_min = bool(snapshot.extra.get("account_window_minimized", False))
-    if acct_win_min or not acct_win_open or not funds_ok or not pos_ok or not ord_ok:
+    if snapshot is None or acct_win_min or not acct_win_open or not funds_ok or not pos_ok or not ord_ok:
         return AccountConnectionReport(
             state=AccountConnectionState.PARTIAL,
             account_connected=True,
@@ -110,7 +114,11 @@ def evaluate_account_connection(
             funds_readable=funds_ok,
             positions_readable=pos_ok,
             orders_readable=ord_ok,
-            message=f"已连接用户账户 {acct_id}，但账户窗口或资金/持仓数据暂未就绪",
+            message=(
+                f"已连接用户账户 {acct_id}，但尚未取得实际资金/持仓/委托快照"
+                if snapshot is None
+                else f"已连接用户账户 {acct_id}，但账户窗口或资金/风险度/持仓/委托数据暂未完整就绪"
+            ),
         )
     return AccountConnectionReport(
         state=AccountConnectionState.CONNECTED,
@@ -128,12 +136,12 @@ def evaluate_account_connection(
 
 
 def evaluate_start_gate(report: AccountConnectionReport) -> StartGateDecision:
-    """Decide whether strategy startup should proceed, ask confirmation, or be blocked."""
+    """Decide whether strategy startup should proceed or be blocked based on trading_ready."""
     if not report.account_connected or report.state == AccountConnectionState.UNHEALTHY:
         hint = (
             "\n\n请先点击右上角「一键启动终端」或手动登录交易账户，再点击「检测账户」确认连接。"
             if report.state in {AccountConnectionState.DISCONNECTED, AccountConnectionState.NOT_LOGGED_IN}
-            else "\n\n请前往「日志与诊断 -> 连接诊断」排查账户连接状态后再启动。"
+            else "\n\n请前往「日志与诊断 -> 连接诊断」排查账户连接或解除暂停状态后再启动。"
         )
         return StartGateDecision(
             action=StartGateAction.BLOCK,
@@ -146,19 +154,18 @@ def evaluate_start_gate(report: AccountConnectionReport) -> StartGateDecision:
             log_line=f"[ERROR] 用户账户连接检测未通过 ({report.state.value})，已阻止启动策略: {report.message}",
             event_text=f"启动被拦截: {report.message}",
         )
-    if report.state == AccountConnectionState.PARTIAL:
+    if not report.trading_ready or report.state == AccountConnectionState.PARTIAL:
         return StartGateDecision(
-            action=StartGateAction.CONFIRM_PARTIAL,
+            action=StartGateAction.BLOCK,
             report=report,
-            title="用户账户尚未完全就绪",
+            title="用户账户尚未就绪",
             message=(
-                f"已检测到用户账户 ({report.account_id or '--'})，但存在以下提醒：\n"
-                f"{report.message}\n\n"
-                "建议先在终端打开/还原“账户大窗口”以确保资金与持仓可读。\n"
-                "是否仍继续启动策略？"
+                f"已检测到用户账户 ({report.account_id or '--'})，但尚未达到交易就绪条件，禁止启动策略。\n\n"
+                f"状态: {report.state.value}\n原因: {report.message}\n\n"
+                "请先在终端打开/还原“账户大窗口”，确保权益、可用资金、风险度、持仓与委托表全部实际可读后再点击「检测账户」。"
             ),
-            log_line=f"[WARN] 用户账户已连接但尚未完全就绪: {report.message}",
-            event_text=f"账户部分就绪: {report.message}",
+            log_line=f"[ERROR] 用户账户未达到交易就绪条件 ({report.state.value})，已阻止启动策略: {report.message}",
+            event_text=f"启动被拦截 (未就绪): {report.message}",
         )
     return StartGateDecision(action=StartGateAction.ALLOW, report=report)
 
@@ -235,9 +242,10 @@ class AccountService:
         *,
         attempt_connect: bool = True,
         blocking: bool = True,
-        timeout: float = 0.05,
+        timeout: float | None = None,
     ) -> AccountRefreshOutcome:
         """Actively verify whether the bridge is connected to a user trading account."""
+        eff_timeout = (1.5 if blocking else 0.05) if timeout is None else timeout
         err_msg: str | None = None
         snap: AccountSnapshot | None = None
         if attempt_connect:
@@ -252,7 +260,7 @@ class AccountService:
             try:
                 try_fn = getattr(self.bridge, "try_get_account", None)
                 if callable(try_fn):
-                    snap = try_fn(timeout=timeout)
+                    snap = try_fn(timeout=eff_timeout)
                 else:
                     snap = self.bridge.get_account()
                 status = self.bridge.get_status()
@@ -327,7 +335,22 @@ class AccountService:
             log_line=f"终端启动并登录成功: {status.bridge_name} | {status.message}",
         )
 
-    def close_position(self, contract: str, direction: str, *, quantity: int = 1) -> ActionResult:
+    def close_position(
+        self,
+        contract: str,
+        direction: str,
+        *,
+        quantity: int = 1,
+        engine_running: bool = False,
+    ) -> ActionResult:
+        if engine_running:
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="已锁定手工操作",
+                message="策略运行期间禁止通过工作台直接手工平仓，请先停止策略。",
+                log_line="[WARN] 策略运行期间已拦截手工平仓操作，请先停止策略",
+            )
         side = "SELL" if direction == "LONG" else "BUY"
         try:
             res = self.bridge.submit_order(
@@ -356,7 +379,15 @@ class AccountService:
             event_text=f"手动平仓 {quantity} 手 ({direction}): {res.status.value}",
         )
 
-    def cancel_order(self, order_id: str) -> ActionResult:
+    def cancel_order(self, order_id: str, *, engine_running: bool = False) -> ActionResult:
+        if engine_running:
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="已锁定手工操作",
+                message="策略运行期间禁止通过工作台直接手工撤单，请先停止策略。",
+                log_line="[WARN] 策略运行期间已拦截手工撤单操作，请先停止策略",
+            )
         try:
             res = self.bridge.cancel_order(order_id)
         except BridgeError as exc:
@@ -373,6 +404,39 @@ class AccountService:
             log_line=f"手动撤单 [{order_id}]: {res}",
             event_contract="委托",
             event_text=f"手动撤单 {order_id}: {res.status.value}",
+        )
+
+    def reconcile_and_resume_pause(self, *, note: str = "人工核对完成") -> ActionResult:
+        """Confirm actual account/order state and clear Bridge pause/reconcile isolation."""
+        confirm_fn = getattr(self.bridge, "confirm_reconciled", None)
+        reset_fn = getattr(self.bridge, "reset_recovery_pause", None)
+        if not callable(reset_fn):
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.INFO,
+                title="无需解除",
+                message="当前 Bridge 不存在恢复暂停状态",
+            )
+        snap: AccountSnapshot | None = None
+        try:
+            if callable(confirm_fn):
+                snap = confirm_fn(note=note)
+            reset_fn()
+        except BridgeError as exc:
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="解除暂停失败",
+                message=str(exc),
+                log_line=f"[WARN] 解除 Bridge 暂停失败: {exc}",
+            )
+        return ActionResult(
+            ok=True,
+            level=ActionLevel.INFO,
+            data=snap,
+            log_line=f"已完成人工核对并解除 Bridge 异常暂停 ({note})",
+            event_contract="系统",
+            event_text="已人工核对并解除 Bridge 异常暂停",
         )
 
     def ensure_wh6_account_window_if_applicable(self, *, timeout: float = 6.0) -> ActionResult | None:

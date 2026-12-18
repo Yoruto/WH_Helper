@@ -60,6 +60,14 @@ class OrdersSectionView(QTabWidget):
         trd_card.addWidget(self.trades_table, 1)
         self.addTab(trd_page, "成交记录")
 
+    def set_editing_locked(self, locked: bool) -> None:
+        self.cancel_selected_btn.setEnabled(not locked)
+        self.cancel_selected_btn.setToolTip(
+            "策略运行期间已锁定手工撤单，请先停止策略"
+            if locked
+            else "撤销当前选中的委托记录"
+        )
+
     def selected_order_id(self) -> str | None:
         row = self.ord_table.currentRow()
         if row < 0:

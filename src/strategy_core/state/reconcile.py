@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import time
 from typing import Any
 
@@ -189,11 +190,14 @@ def reconcile_symbol_state(
 
     pos = symbol_state.get("position")
     prev_pos_owned = int(pos.get("owned", 0)) if pos is not None else 0
+    prev_cycle_id = symbol_state.get("position_cycle_id")
+    drift_no_pos_warning: str | None = None
     if pos is not None:
         exp_dir = "LONG" if pos.get("direction") == "LONG" else "SHORT"
         matched = [p for p in matching_pos if p.direction == exp_dir]
         if not matched:
-            warnings.append(f"STATE_DRIFT_NO_POS:{contract_id}:{exp_dir}")
+            drift_no_pos_warning = f"STATE_DRIFT_NO_POS:{contract_id}:{exp_dir}"
+            warnings.append(drift_no_pos_warning)
             symbol_state["position"] = None
             symbol_state["position_cycle_id"] = None
         else:
@@ -235,21 +239,53 @@ def reconcile_symbol_state(
         if order is None and cid:
             order = next((o for o in account.orders if o.client_order_id == cid), None)
         if order is None and not oid:
-            p_eff = str(pending.get("effect") or "").upper()
-            p_dir = str(pending.get("direction") or "").upper()
-            exp_side = (
-                ("BUY" if p_dir == "LONG" else "SELL")
-                if p_eff == "OPEN"
-                else ("SELL" if p_dir == "LONG" else "BUY")
-            )
-            candidates = [
-                o for o in account.orders
-                if _normalize_contract(o.contract) == target
-                and o.side == exp_side
-                and ((p_eff == "OPEN" and o.offset == "OPEN") or (p_eff == "REDUCE" and o.offset != "OPEN"))
-            ]
-            if candidates:
-                order = candidates[-1]
+            # Evidence-based fallback ONLY: require S06 pre-submit baseline_order_ids
+            # and same trading day so historical orders can never be bound by mistake.
+            baseline_ids = pending.get("baseline_order_ids")
+            pending_day = pending.get("trading_day")
+            same_day = not (pending_day and trading_day and str(pending_day) != str(trading_day))
+            if isinstance(baseline_ids, (list, tuple, set)) and same_day:
+                known_before = {str(x).strip() for x in baseline_ids if str(x).strip()}
+                p_eff = str(pending.get("effect") or "").upper()
+                p_dir = str(pending.get("direction") or "").upper()
+                exp_side = (
+                    ("BUY" if p_dir == "LONG" else "SELL")
+                    if p_eff == "OPEN"
+                    else ("SELL" if p_dir == "LONG" else "BUY")
+                )
+                exp_qty = _pending_original_qty(pending)
+                exp_price: Decimal | None = None
+                if str(pending.get("price_type") or "").upper() == "LIMIT" and pending.get("limit_price") is not None:
+                    try:
+                        exp_price = Decimal(str(pending["limit_price"]))
+                    except (InvalidOperation, ValueError):
+                        exp_price = None
+
+                candidates = []
+                for o in account.orders:
+                    cand_id = (o.order_id or "").strip()
+                    if not cand_id or cand_id in known_before:
+                        continue
+                    if _normalize_contract(o.contract) != target:
+                        continue
+                    if o.side != exp_side:
+                        continue
+                    if not ((p_eff == "OPEN" and o.offset == "OPEN") or (p_eff == "REDUCE" and o.offset != "OPEN")):
+                        continue
+                    if exp_qty > 0 and o.quantity > 0 and int(o.quantity) != exp_qty:
+                        continue
+                    if exp_price is not None and o.price is not None and o.price != exp_price:
+                        continue
+                    candidates.append(o)
+
+                if len(candidates) == 1:
+                    order = candidates[0]
+                elif len(candidates) > 1:
+                    pending["send_state"] = SendState.UNKNOWN.value
+                    warnings.append(f"PENDING_AMBIGUOUS:{contract_id}:{len(candidates)}")
+            if order is None and not any(w.startswith("PENDING_AMBIGUOUS:") for w in warnings):
+                if pending.get("send_state") in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}:
+                    warnings.append(f"PENDING_UNCONFIRMED:{cid or contract_id}")
 
         if order is not None:
             pending["order_id"] = order.order_id
@@ -274,6 +310,14 @@ def reconcile_symbol_state(
                         and cur_owned >= effective_filled
                         and cur_owned == prev_pos_owned
                     )
+                    restored_cycle = False
+                    if (
+                        order.offset != "OPEN"
+                        and not symbol_state.get("position_cycle_id")
+                        and prev_cycle_id
+                    ):
+                        symbol_state["position_cycle_id"] = prev_cycle_id
+                        restored_cycle = True
                     apply_order_fill_to_state(
                         symbol_state,
                         contract_id=contract_id,
@@ -285,6 +329,15 @@ def reconcile_symbol_state(
                         target_meta=pending.get("target"),
                         update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos) or reduce_needs_sync,
                     )
+                    if restored_cycle and symbol_state.get("position") is None:
+                        symbol_state["position_cycle_id"] = None
+                    if (
+                        order.offset != "OPEN"
+                        and drift_no_pos_warning is not None
+                        and effective_filled >= prev_pos_owned
+                        and drift_no_pos_warning in warnings
+                    ):
+                        warnings.remove(drift_no_pos_warning)
                 elif (
                     effective_filled == 0
                     and str(pending.get("effect") or "").upper() == "OPEN"

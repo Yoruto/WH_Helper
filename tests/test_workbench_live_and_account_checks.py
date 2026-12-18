@@ -181,7 +181,7 @@ class WH6AccountConnectionDetectionTests(unittest.TestCase):
                 self.assertFalse(rep.trading_ready)
                 self.assertTrue(rep.account_window_minimized)
 
-            # 6. Fully connected & ready -> CONNECTED
+            # 6. Fully connected & ready -> CONNECTED (requires full funds + risk_ratio + snapshot tables)
             with patch(
                 "bridges.wh6.bridge.inspect_wh6_account_connection",
                 return_value=WH6AccountProbe(
@@ -196,12 +196,21 @@ class WH6AccountConnectionDetectionTests(unittest.TestCase):
                     account_window_minimized=False,
                     equity=Decimal("500000"),
                     available=Decimal("450000"),
+                    risk_ratio=Decimal("0.10"),
                 ),
             ):
+                # Without an actual snapshot, table readability must NOT be inferred from window presence
+                rep_no_snap = bridge.check_account_connection()
+                self.assertEqual(rep_no_snap.state, AccountConnectionState.PARTIAL)
+                self.assertFalse(rep_no_snap.trading_ready)
+                self.assertFalse(rep_no_snap.positions_readable)
+                self.assertFalse(rep_no_snap.orders_readable)
+
                 snap = AccountSnapshot(
                     captured_at="2026-12-18T10:00:00+08:00",
                     equity=Decimal("500000"),
                     available=Decimal("450000"),
+                    risk_ratio=Decimal("0.10"),
                     positions=[],
                     orders=[],
                     trades=[],

@@ -1253,14 +1253,21 @@ class Fix03WatchdogAndIsolationTests(unittest.TestCase):
             bridge.reset_recovery_pause()
         self.assertEqual(ctx_reset.exception.code, "E_RECONCILE_REQUIRED")
 
-        # After reading account snapshot (confirming real orders/positions), pause can be cleared cleanly
+        # Merely reading account snapshot must NOT clear reconcile_required / in_flight_uncertain (V01-FIX-03)
         with patch.object(
             bridge,
             "_read_raw_account",
             return_value=_raw_snap([{"合同号": "ORD-LATE-1", "合约": "rb2701", "状态": "已报"}], pid=3005),
         ):
             snap = bridge.get_account()
-        self.assertEqual(len(snap.orders or []), 1)
+            self.assertEqual(len(snap.orders or []), 1)
+            self.assertTrue(bridge.get_watchdog_status().get("reconcile_required"))
+            with self.assertRaises(BridgeError) as ctx_still:
+                bridge.reset_recovery_pause()
+            self.assertEqual(ctx_still.exception.code, "E_RECONCILE_REQUIRED")
+
+            # Only explicit confirm_reconciled() clears isolation before resetting pause
+            bridge.confirm_reconciled(snapshot=snap, note="unit-test")
         self.assertFalse(bridge.get_watchdog_status().get("reconcile_required"))
         bridge.reset_recovery_pause()
         self.assertFalse(bridge._recovery.state.paused)

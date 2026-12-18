@@ -363,6 +363,7 @@ class MarketQuoteSnapshot:
     volume: int | None = None
     turnover: str | None = None
     open_interest: int | None = None
+    open: str | None = None
     candle_id: str | None = None
     native_candle_ns: str | None = None
     quality: str = 'VALID'
@@ -438,6 +439,7 @@ def normalize_tq_tick(
         ask_volume1=clean_nonneg_int(ask_volume1),
         volume=clean_nonneg_int(volume),
         open_interest=clean_nonneg_int(open_interest),
+        open=clean_decimal_price(tick.get('open')),
         candle_id=tick.get('candle_id'),
         native_candle_ns=tick.get('native_candle_ns'),
         quality=str(obs.get('age_quality') or 'VALID'),
@@ -478,6 +480,7 @@ def normalize_ctp_depth(
     )
 
     last = clean_decimal_price(raw.get('LastPrice'))
+    open_price = clean_decimal_price(raw.get('OpenPrice'))
     day_high = clean_decimal_price(raw.get('HighestPrice'))
     day_low = clean_decimal_price(raw.get('LowestPrice'))
     bid1 = clean_decimal_price(raw.get('BidPrice1'))
@@ -532,6 +535,7 @@ def normalize_ctp_depth(
         volume=clean_nonneg_int(raw.get('Volume')),
         turnover=clean_decimal_price(raw.get('Turnover'), allow_zero=True),
         open_interest=clean_nonneg_int(raw.get('OpenInterest')),
+        open=open_price,
         candle_id=None,
         native_candle_ns=None,
         quality=quality,
