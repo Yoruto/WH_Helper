@@ -1,4 +1,4 @@
-"""CLI runner for CTP market feed + pluggable TradingBridge (dry-run by default)."""
+"""CLI runner for CTP market feed + pluggable TradingBridge (live execution by default)."""
 
 from __future__ import annotations
 
@@ -27,18 +27,24 @@ def main() -> int:
     parser.add_argument("--broker-id", default=None, help="覆盖 CTP BrokerID")
     parser.add_argument("--contract", default=None, help="单合约观察模式，如 CFFEX.IF2612")
     parser.add_argument("--seconds", type=float, default=30.0, help="运行时长（秒），0 表示持续运行直至 Ctrl+C")
-    parser.add_argument("--live-sim", action="store_true", help="允许实际执行下单（默认仅 dry-run）")
+    parser.add_argument("--live-sim", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    dry_run = not args.live_sim
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     bridge_name = args.bridge or cfg.get("bridge", "wh6")
-    bridge = create_bridge(bridge_name, cfg, pid=args.pid, dry_run=dry_run)
+    bridge = create_bridge(bridge_name, cfg, pid=args.pid, dry_run=False)
     status = bridge.connect()
     acct = bridge.get_account()
+    check_fn = getattr(bridge, "check_account_connection", None)
+    acct_report = check_fn(snapshot=acct) if callable(check_fn) else None
+    if acct_report is not None and not acct_report.account_connected:
+        print(f"[ERROR] 未连接到用户账户: {acct_report.message}", flush=True)
+        bridge.disconnect()
+        return 2
     print(
         f"[BRIDGE] name={status.bridge_name} account={status.account_id} "
-        f"Equity={acct.equity} Available={acct.available} Mode={'DRY_RUN' if dry_run else 'LIVE'}",
+        f"account_state={acct_report.state.value if acct_report else 'CONNECTED'} "
+        f"Equity={acct.equity} Available={acct.available} Mode=LIVE",
         flush=True,
     )
 

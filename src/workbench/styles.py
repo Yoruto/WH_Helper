@@ -34,19 +34,23 @@ QWidget#tradingWorkspace[strategyRunning="true"] QFrame#workspaceTop {
 }
 QLabel#brand {
     color: #111d30;
-    font-size: 20px;
+    font-size: 18px;
     font-weight: 700;
-    padding-right: 6px;
+    padding-right: 4px;
 }
 QLabel#brandVersion {
     color: #5b6d84;
     font-size: 12px;
-    padding-right: 8px;
+    padding-right: 4px;
 }
 QLabel#topStatus {
     font-size: 12px;
     color: #314057;
-    padding-right: 6px;
+    padding-right: 4px;
+}
+QFrame#headerDivider {
+    background: #dbe5f2;
+    max-height: 1px;
 }
 QLabel#workspaceTitle {
     font-size: 22px;
@@ -106,9 +110,9 @@ QWidget#tradingWorkspace[strategyRunning="true"] QFrame#workspaceFunds {
 }
 QLabel#fundMetric {
     color: #172438;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
-    padding: 4px 10px;
+    padding: 2px 6px;
 }
 QFrame#fundDivider {
     background: #d5e0ef;
@@ -211,9 +215,34 @@ QPushButton#workspaceAccount {
     border-color: #d5e5ff;
     color: #1459b9;
     font-weight: 600;
+    padding: 3px 10px;
 }
 QPushButton#workspaceAccount:hover {
     background: #dceaff;
+}
+QPushButton#workspaceAccount[connState="ok"] {
+    background: #dff4e6;
+    border-color: #9bd8b7;
+    color: #107041;
+}
+QPushButton#workspaceAccount[connState="ok"]:hover {
+    background: #cdecd8;
+}
+QPushButton#workspaceAccount[connState="warn"] {
+    background: #fff3d6;
+    border-color: #f0c36d;
+    color: #945215;
+}
+QPushButton#workspaceAccount[connState="warn"]:hover {
+    background: #ffe8b3;
+}
+QPushButton#workspaceAccount[connState="error"] {
+    background: #feecec;
+    border-color: #f4b4b4;
+    color: #b42318;
+}
+QPushButton#workspaceAccount[connState="error"]:hover {
+    background: #fddbdb;
 }
 
 QLineEdit, QSpinBox, QComboBox {

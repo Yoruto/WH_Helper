@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QBoxLayout,
     QGroupBox,
     QHBoxLayout,
+    QLabel,
+    QSizePolicy,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
@@ -22,6 +24,44 @@ from PySide6.QtWidgets import (
 )
 
 _BEIJING = timezone(timedelta(hours=8))
+
+
+class ElidedLabel(QLabel):
+    """Single-line QLabel that elides overflow text instead of inflating window minimum width."""
+
+    def __init__(
+        self,
+        text: str = "",
+        parent: QWidget | None = None,
+        *,
+        elide_mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight,
+        min_width: int = 36,
+    ) -> None:
+        super().__init__(text, parent)
+        self._elide_mode = elide_mode
+        self._min_width = min_width
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self) -> QSize:
+        base = super().minimumSizeHint()
+        return QSize(min(base.width(), self._min_width), base.height())
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        metrics = QFontMetrics(self.font())
+        elided = metrics.elidedText(self.text(), self._elide_mode, rect.width())
+        self.style().drawItemText(
+            painter,
+            rect,
+            int(self.alignment()) | Qt.TextFlag.TextSingleLine,
+            self.palette(),
+            self.isEnabled(),
+            elided,
+            self.foregroundRole(),
+        )
 
 
 def make_card(
@@ -67,8 +107,8 @@ class WorkspaceNavigation(QTabBar):
         font.setBold(True)
         metrics = QFontMetrics(font)
         return QSize(
-            max(150, metrics.horizontalAdvance(self.tabText(index)) + 52),
-            max(46, metrics.height() + 18),
+            max(134, metrics.horizontalAdvance(self.tabText(index)) + 44),
+            max(42, metrics.height() + 16),
         )
 
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -163,7 +203,7 @@ class MinuteCandles(QWidget):
         self._series: dict[str, list[tuple[int, Decimal, Decimal, Decimal, Decimal]]] = {}
         self._lines: dict[str, dict[str, str]] = {}
         self._code = ""
-        self.setMinimumHeight(170)
+        self.setMinimumHeight(140)
 
     def select(self, code: str) -> None:
         if self._code != code:

@@ -34,6 +34,8 @@ from PySide6.QtWidgets import (
 )
 
 from contracts import (
+    AccountConnectionReport,
+    AccountConnectionState,
     AccountSnapshot,
     BridgeError,
     BridgeStatus,
@@ -53,16 +55,127 @@ from workbench.reasons import format_reason_text, status_badge_for_decision
 from workbench.strategy_params_panel import StrategyParametersPanel
 from workbench.styles import STYLE
 from workbench.symbols_panel import compute_symbol_metrics, open_symbol_dialog
-from workbench.widgets import MinuteCandles, StatusBadge, WorkspaceNavigation, make_card
+from workbench.widgets import ElidedLabel, MinuteCandles, StatusBadge, WorkspaceNavigation, make_card
 
 _BEIJING = timezone(timedelta(hours=8))
 
+_ACCOUNT_STATE_LABELS: dict[AccountConnectionState, str] = {
+    AccountConnectionState.CONNECTED: "已连接 (CONNECTED)",
+    AccountConnectionState.PARTIAL: "部分就绪 (PARTIAL)",
+    AccountConnectionState.NOT_LOGGED_IN: "未登录账户 (NOT_LOGGED_IN)",
+    AccountConnectionState.ACCOUNT_MISMATCH: "账号不匹配 (ACCOUNT_MISMATCH)",
+    AccountConnectionState.DISCONNECTED: "未连接 (DISCONNECTED)",
+    AccountConnectionState.UNHEALTHY: "连接异常 (UNHEALTHY)",
+}
+
+
+def evaluate_account_connection(
+    bridge: TradingBridge,
+    *,
+    status: BridgeStatus | None = None,
+    snapshot: AccountSnapshot | None = None,
+    error: str | None = None,
+) -> AccountConnectionReport:
+    """Evaluate whether the active bridge is connected to a user trading account."""
+    check_fn = getattr(bridge, "check_account_connection", None)
+    if callable(check_fn):
+        try:
+            report = check_fn(snapshot=snapshot)
+            if isinstance(report, AccountConnectionReport):
+                if error and report.state == AccountConnectionState.CONNECTED:
+                    return AccountConnectionReport(
+                        state=AccountConnectionState.UNHEALTHY,
+                        account_connected=False,
+                        trading_ready=False,
+                        account_id=report.account_id,
+                        expected_account=report.expected_account,
+                        process_running=report.process_running,
+                        account_window_open=report.account_window_open,
+                        account_window_minimized=report.account_window_minimized,
+                        funds_readable=False,
+                        positions_readable=False,
+                        orders_readable=False,
+                        message=error,
+                        details={**report.details, "refresh_error": error},
+                    )
+                return report
+        except Exception as exc:
+            error = error or str(exc)
+
+    st = status or bridge.get_status()
+    acct_id = (st.account_id or "").strip() or None
+    if error or not st.connected:
+        return AccountConnectionReport(
+            state=AccountConnectionState.DISCONNECTED,
+            account_connected=False,
+            trading_ready=False,
+            account_id=None,
+            process_running=False,
+            message=error or st.message or "未连接到交易终端",
+        )
+    if not acct_id:
+        return AccountConnectionReport(
+            state=AccountConnectionState.NOT_LOGGED_IN,
+            account_connected=False,
+            trading_ready=False,
+            account_id=None,
+            process_running=True,
+            message="终端已连接，但尚未检测到已登录的用户交易账户",
+        )
+    if not st.ready:
+        return AccountConnectionReport(
+            state=AccountConnectionState.UNHEALTHY,
+            account_connected=bool(st.account_connected or acct_id),
+            trading_ready=False,
+            account_id=acct_id,
+            process_running=True,
+            message=st.message or "Bridge 当前未就绪",
+        )
+    funds_ok = True
+    pos_ok = True
+    ord_ok = True
+    acct_win_open = True
+    acct_win_min = False
+    if snapshot is not None:
+        funds_ok = snapshot.equity is not None or snapshot.available is not None
+        pos_ok = snapshot.positions is not None
+        ord_ok = snapshot.orders is not None
+        acct_win_open = bool(snapshot.extra.get("account_window_open", True))
+        acct_win_min = bool(snapshot.extra.get("account_window_minimized", False))
+    if acct_win_min or not acct_win_open or not funds_ok or not pos_ok or not ord_ok:
+        return AccountConnectionReport(
+            state=AccountConnectionState.PARTIAL,
+            account_connected=True,
+            trading_ready=False,
+            account_id=acct_id,
+            process_running=True,
+            account_window_open=acct_win_open,
+            account_window_minimized=acct_win_min,
+            funds_readable=funds_ok,
+            positions_readable=pos_ok,
+            orders_readable=ord_ok,
+            message=f"已连接用户账户 {acct_id}，但账户窗口或资金/持仓数据暂未就绪",
+        )
+    return AccountConnectionReport(
+        state=AccountConnectionState.CONNECTED,
+        account_connected=True,
+        trading_ready=True,
+        account_id=acct_id,
+        process_running=True,
+        account_window_open=acct_win_open,
+        account_window_minimized=acct_win_min,
+        funds_readable=funds_ok,
+        positions_readable=pos_ok,
+        orders_readable=ord_ok,
+        message=f"已连接用户账户 {acct_id}",
+    )
+
 
 class _AccountRefreshWorker(QThread):
-    """Fetch account snapshot off the Qt main thread so slow Win32/UIA reads never freeze UI."""
+    """Fetch account snapshot and user account connection status off the Qt main thread."""
 
-    snapshot_ready = Signal(object, object)
-    refresh_failed = Signal(str)
+    snapshot_ready = Signal(object, object, object)
+    refresh_failed = Signal(str, object, object)
 
     def __init__(self, bridge: TradingBridge) -> None:
         super().__init__()
@@ -80,11 +193,16 @@ class _AccountRefreshWorker(QThread):
             else:
                 snap = self._bridge.get_account()
             status = self._bridge.get_status()
-            self.snapshot_ready.emit(snap, status)
+            report = evaluate_account_connection(self._bridge, status=status, snapshot=snap)
+            self.snapshot_ready.emit(snap, status, report)
         except BridgeError as exc:
-            self.refresh_failed.emit(str(exc))
+            report = evaluate_account_connection(self._bridge, error=str(exc))
+            status = self._bridge.get_status()
+            self.refresh_failed.emit(str(exc), status, report)
         except Exception as exc:
-            self.refresh_failed.emit(str(exc))
+            report = evaluate_account_connection(self._bridge, error=str(exc))
+            status = self._bridge.get_status()
+            self.refresh_failed.emit(str(exc), status, report)
 
 
 class _EngineWorker(QThread):
@@ -151,7 +269,8 @@ class _EngineWorker(QThread):
                     self._staged_trade = None
             status = self.bridge.get_status()
             self.log_line.emit(
-                f"启动策略引擎: bridge={status.bridge_name} | dry_run={status.dry_run} | feed={runner.ctp_front}"
+                f"启动策略引擎: bridge={status.bridge_name} | account={status.account_id or '--'} | "
+                f"mode=LIVE | feed={runner.ctp_front}"
             )
             runner.start()
             last_status = 0.0
@@ -264,22 +383,35 @@ class StrategyWorkbench(QMainWindow):
         self._close_worker_wait_ms: int = 5000
         self._deferred_close_connected: set[int] = set()
         self._latest_snapshot: AccountSnapshot | None = None
+        self._latest_account_report: AccountConnectionReport | None = None
+        self._last_account_state: AccountConnectionState | None = None
         self._custom_bridge = bridge is not None
         self._bridge: TradingBridge = bridge or create_bridge(
             bridge_name or self.config.get("bridge", "wh6"),
             self.config,
             pid=pid,
-            dry_run=True,
+            dry_run=False,
         )
         self._row_by_contract: dict[str, int] = {}
         self._latest_events: dict[str, dict[str, Any]] = {}
         self._saved_states: dict[str, dict[str, Any]] = {}
         self._last_feed_status: dict[str, Any] = {"state": "STOPPED"}
         self._last_logged_reason: dict[str, str] = {}
+        log_cfg = self.config.get("log_file")
+        self._log_file: Path | None = (
+            Path(log_cfg)
+            if log_cfg
+            else (None if os.environ.get("QT_QPA_PLATFORM") == "offscreen" else Path(".local/workbench_runtime.log"))
+        )
 
         self.setWindowTitle("WH_Helper 策略工作台 (DSV)")
-        self.resize(1380, 860)
-        self._build_ui(default_bridge=(bridge_name or self.config.get("bridge", "wh6")))
+        resolved_bridge_name = (
+            self._bridge.get_status().bridge_name
+            if self._custom_bridge
+            else (bridge_name or self.config.get("bridge", "wh6"))
+        )
+        self._build_ui(default_bridge=resolved_bridge_name)
+        self._apply_initial_geometry()
         self._load_saved_states()
         self._populate_symbols_table()
         self._refresh_session_table()
@@ -336,6 +468,31 @@ class StrategyWorkbench(QMainWindow):
             self._calendar_diagnostic = f"加载失败: {exc} ({path})"
             return self._invalid_calendar_sentinel()
 
+    def _apply_initial_geometry(self) -> None:
+        """Size and place the workbench comfortably inside the active screen's available area."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            # Reserve comfortable headroom for OS window titlebar/frame and taskbar.
+            max_w = max(860, avail.width() - 28)
+            max_h = max(560, avail.height() - 48)
+            target_w = min(1360, max_w)
+            target_h = min(780, max_h)
+            self.setMinimumSize(min(900, max_w), min(580, max_h))
+            self.resize(target_w, target_h)
+            pos_x = avail.x() + max(0, (avail.width() - target_w) // 2)
+            pos_y = avail.y() + max(0, (avail.height() - target_h - 30) // 2)
+            self.move(pos_x, pos_y)
+        else:
+            target_w = 1280
+            self.setMinimumSize(900, 580)
+            self.resize(1280, 740)
+
+        if hasattr(self, "_home_hsplit"):
+            left_w = max(460, int(target_w * 0.62))
+            right_w = max(280, target_w - left_w - 180)
+            self._home_hsplit.setSizes([left_w, right_w])
+
     def _build_ui(self, *, default_bridge: str) -> None:
         panel = QWidget()
         panel.setObjectName("tradingWorkspace")
@@ -348,40 +505,29 @@ class StrategyWorkbench(QMainWindow):
         shell.setContentsMargins(8, 0, 10, 6)
         shell.setSpacing(6)
 
-        # --- Top OnlineTrader-style header bar ---
+        # --- Top two-row responsive header bar ---
         header = QFrame()
         header.setObjectName("workspaceTop")
-        bar = QHBoxLayout(header)
-        bar.setContentsMargins(10, 6, 10, 6)
-        bar.setSpacing(8)
+        header_col = QVBoxLayout(header)
+        header_col.setContentsMargins(10, 5, 10, 5)
+        header_col.setSpacing(5)
+
+        # Row 1: Brand + Bridge selector & action controls
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
 
         brand = QLabel("WH_Helper")
         brand.setObjectName("brand")
-        bar.addWidget(brand)
+        top_row.addWidget(brand)
 
         ver = QLabel("DSV 策略工作台")
         ver.setObjectName("brandVersion")
-        bar.addWidget(ver)
+        top_row.addWidget(ver)
 
-        self.bridge_account_btn = QPushButton("Bridge · 检测中")
-        self.bridge_account_btn.setObjectName("workspaceAccount")
-        self.bridge_account_btn.clicked.connect(lambda: self._show_section(3, 1))
-        bar.addWidget(self.bridge_account_btn)
+        top_row.addStretch(1)
 
-        self.mode_badge = QLabel("仅演练 DRY_RUN")
-        self.mode_badge.setObjectName("homeModeBadge")
-        self.mode_badge.setProperty("live", False)
-        bar.addWidget(self.mode_badge)
-
-        self.bridge_dot, self.bridge_label = self._make_status_pill("Bridge: 检测中...")
-        self.feed_dot, self.feed_label = self._make_status_pill("行情: STOPPED")
-        bar.addWidget(self.bridge_dot)
-        bar.addWidget(self.bridge_label)
-        bar.addWidget(self.feed_dot)
-        bar.addWidget(self.feed_label)
-        bar.addStretch(1)
-
-        bar.addWidget(QLabel("Bridge:"))
+        top_row.addWidget(QLabel("Bridge:"))
         self.bridge_combo = QComboBox()
         self.bridge_combo.addItem("文华6 (wh6)", "wh6")
         self.bridge_combo.addItem("离线模拟 (mock)", "mock")
@@ -391,35 +537,62 @@ class StrategyWorkbench(QMainWindow):
         if self._custom_bridge:
             self.bridge_combo.setEnabled(False)
         else:
-            self.bridge_combo.currentIndexChanged.connect(self._on_bridge_or_mode_changed)
-        bar.addWidget(self.bridge_combo)
-
-        bar.addWidget(QLabel("执行模式:"))
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("仅演练 (DRY_RUN)", True)
-        self.mode_combo.addItem("实单执行 (LIVE)", False)
-        self.mode_combo.currentIndexChanged.connect(self._on_bridge_or_mode_changed)
-        bar.addWidget(self.mode_combo)
+            self.bridge_combo.currentIndexChanged.connect(self._on_bridge_changed)
+        top_row.addWidget(self.bridge_combo)
 
         self.launch_btn = QPushButton("一键启动终端")
-        self.launch_btn.clicked.connect(self.launch_terminal)
-        bar.addWidget(self.launch_btn)
+        self.launch_btn.clicked.connect(lambda _checked=False: self.launch_terminal())
+        top_row.addWidget(self.launch_btn)
 
         self.start_btn = QPushButton("启动策略 (F5)")
         self.start_btn.setObjectName("strategyStart")
-        self.start_btn.clicked.connect(self.start_engine)
-        bar.addWidget(self.start_btn)
+        self.start_btn.clicked.connect(lambda _checked=False: self.start_engine(interactive=True))
+        top_row.addWidget(self.start_btn)
 
         self.stop_btn = QPushButton("停止策略 (F6)")
         self.stop_btn.setObjectName("strategyPause")
         self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.stop_engine)
-        bar.addWidget(self.stop_btn)
+        self.stop_btn.clicked.connect(lambda _checked=False: self.stop_engine())
+        top_row.addWidget(self.stop_btn)
 
-        self.refresh_btn = QPushButton("刷新账户")
-        self.refresh_btn.clicked.connect(self.refresh_account_snapshot)
-        bar.addWidget(self.refresh_btn)
+        self.refresh_btn = QPushButton("检测账户")
+        self.refresh_btn.setToolTip("检测用户账户连接状态并刷新资金、持仓与委托")
+        self.refresh_btn.clicked.connect(lambda _checked=False: self.refresh_account_snapshot())
+        top_row.addWidget(self.refresh_btn)
 
+        header_col.addLayout(top_row)
+
+        h_line = QFrame()
+        h_line.setObjectName("headerDivider")
+        h_line.setFrameShape(QFrame.Shape.HLine)
+        header_col.addWidget(h_line)
+
+        # Row 2: Account connection detection & bridge/feed live status strip
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(6)
+
+        self.bridge_account_btn = QPushButton("账户 · 检测中")
+        self.bridge_account_btn.setObjectName("workspaceAccount")
+        self.bridge_account_btn.setProperty("connState", "idle")
+        self.bridge_account_btn.setToolTip("点击查看用户账户连接与终端诊断详情")
+        self.bridge_account_btn.clicked.connect(lambda _checked=False: self._show_section(3, 1))
+        status_row.addWidget(self.bridge_account_btn)
+
+        self.account_dot, self.account_label = self._make_status_pill("账户检测: 检测中...", elided=True)
+        self.bridge_dot, self.bridge_label = self._make_status_pill("Bridge: 检测中...", elided=True)
+        self.feed_dot, self.feed_label = self._make_status_pill("行情: STOPPED", elided=False)
+
+        status_row.addWidget(self.account_dot)
+        status_row.addWidget(self.account_label, 3)
+        status_row.addWidget(self._make_divider())
+        status_row.addWidget(self.bridge_dot)
+        status_row.addWidget(self.bridge_label, 2)
+        status_row.addWidget(self._make_divider())
+        status_row.addWidget(self.feed_dot)
+        status_row.addWidget(self.feed_label)
+
+        header_col.addLayout(status_row)
         shell.addWidget(header)
 
         QShortcut(QKeySequence("F5"), panel, self.start_btn.click)
@@ -431,19 +604,18 @@ class StrategyWorkbench(QMainWindow):
         funds_layout = QHBoxLayout(funds_bar)
         funds_layout.setContentsMargins(10, 4, 10, 4)
         funds_layout.setSpacing(6)
-        self.funds_label = QLabel("权益: -- | 可用: -- | 风险度: --")
+        self.funds_label = ElidedLabel("权益: -- | 可用: -- | 风险度: --", min_width=140)
         self.funds_label.setObjectName("fundMetric")
-        self.margin_label = QLabel("保证金占用: --")
+        self.margin_label = ElidedLabel("保证金: -- | 冻结: --", min_width=100)
         self.margin_label.setObjectName("fundMetric")
-        self.strategy_summary_label = QLabel("策略合约: --")
+        self.strategy_summary_label = ElidedLabel("监控合约: --", min_width=90)
         self.strategy_summary_label.setObjectName("fundMetric")
 
-        funds_layout.addWidget(self.funds_label)
+        funds_layout.addWidget(self.funds_label, 3)
         funds_layout.addWidget(self._make_divider())
-        funds_layout.addWidget(self.margin_label)
+        funds_layout.addWidget(self.margin_label, 2)
         funds_layout.addWidget(self._make_divider())
-        funds_layout.addWidget(self.strategy_summary_label)
-        funds_layout.addStretch(1)
+        funds_layout.addWidget(self.strategy_summary_label, 1)
         shell.addWidget(funds_bar)
 
         # --- Left West navigation tabs ---
@@ -464,13 +636,14 @@ class StrategyWorkbench(QMainWindow):
         self.statusBar().addWidget(self.clock_label)
 
     @staticmethod
-    def _make_status_pill(text: str) -> tuple[QLabel, QLabel]:
+    def _make_status_pill(text: str, *, elided: bool = False) -> tuple[QLabel, QLabel]:
         dot = QLabel()
         dot.setObjectName("statusDot")
         dot.setFixedSize(8, 8)
         dot.setProperty("state", "idle")
-        lbl = QLabel(text)
+        lbl: QLabel = ElidedLabel(text, min_width=60) if elided else QLabel(text)
         lbl.setObjectName("topStatus")
+        lbl.setToolTip(text)
         return dot, lbl
 
     @staticmethod
@@ -534,8 +707,13 @@ class StrategyWorkbench(QMainWindow):
         )
         _configure_table(self.sym_table)
         header = self.sym_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header.setMinimumSectionSize(58)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self.sym_table.setItemDelegateForColumn(4, StatusBadge(self.sym_table))
         self.sym_table.currentCellChanged.connect(self._on_symbol_row_selected)
         market_card.addWidget(self.sym_table, 1)
@@ -555,12 +733,13 @@ class StrategyWorkbench(QMainWindow):
 
         candle_card = make_card("分钟线与策略触发位", left_layout, stretch=2)
         candle_hdr = QHBoxLayout()
-        self.candle_title_label = QLabel("未选择合约")
+        self.candle_title_label = ElidedLabel("未选择合约", min_width=100)
         self.candle_title_label.setObjectName("chartTitle")
-        self.candle_sub_label = QLabel("1m OHLC · 虚线为实时多/空触发线与止损/止盈位")
+        self.candle_sub_label = ElidedLabel("1m OHLC · 虚线为实时多/空触发线与止损/止盈位", min_width=80)
         self.candle_sub_label.setObjectName("chartSource")
+        self.candle_sub_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         candle_hdr.addWidget(self.candle_title_label, 1)
-        candle_hdr.addWidget(self.candle_sub_label)
+        candle_hdr.addWidget(self.candle_sub_label, 1)
         candle_card.addLayout(candle_hdr)
         self.candles_widget = MinuteCandles()
         candle_card.addWidget(self.candles_widget, 1)
@@ -570,10 +749,10 @@ class StrategyWorkbench(QMainWindow):
         right_split.setHandleWidth(8)
 
         explain_card = make_card("策略解释 (实时推理与边界)", right_split, stretch=3)
-        self.decision_status = QLabel("等待启动")
+        self.decision_status = ElidedLabel("等待启动", min_width=120)
         self.decision_status.setObjectName("decisionStatus")
         self.decision_status.setProperty("tone", "idle")
-        self.decision_status.setMinimumHeight(36)
+        self.decision_status.setMinimumHeight(32)
         explain_card.addWidget(self.decision_status)
 
         self.decision_fields: dict[str, QLabel] = {}
@@ -617,7 +796,10 @@ class StrategyWorkbench(QMainWindow):
 
         hsplit.addWidget(left_col)
         hsplit.addWidget(right_split)
-        hsplit.setSizes([880, 440])
+        hsplit.setStretchFactor(0, 13)
+        hsplit.setStretchFactor(1, 7)
+        hsplit.setSizes([820, 400])
+        self._home_hsplit = hsplit
 
         sub.addTab(home, "行情与策略监控")
 
@@ -796,9 +978,14 @@ class StrategyWorkbench(QMainWindow):
         self.diag_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         diag_card.addWidget(self.diag_table, 1)
         diag_btn_row = QHBoxLayout()
+        self.check_account_btn = QPushButton("检测用户账户连接")
+        self.check_account_btn.clicked.connect(
+            lambda _checked=False: self.check_account_connection(attempt_connect=True, blocking=True)
+        )
         refresh_diag_btn = QPushButton("刷新诊断")
-        refresh_diag_btn.clicked.connect(self._refresh_diagnostics)
+        refresh_diag_btn.clicked.connect(lambda _checked=False: self._refresh_diagnostics())
         diag_btn_row.addStretch(1)
+        diag_btn_row.addWidget(self.check_account_btn)
         diag_btn_row.addWidget(refresh_diag_btn)
         diag_card.addLayout(diag_btn_row)
         sub.addTab(diag_page, "连接诊断")
@@ -827,8 +1014,16 @@ class StrategyWorkbench(QMainWindow):
 
     # --- Events & logs ---
     def append_log(self, msg: str) -> None:
-        ts = datetime.now(_BEIJING).strftime("%H:%M:%S")
+        now_bj = datetime.now(_BEIJING)
+        ts = now_bj.strftime("%H:%M:%S")
         self.log_view.append(f"[{ts}] {msg}")
+        if self._log_file is not None:
+            try:
+                self._log_file.parent.mkdir(parents=True, exist_ok=True)
+                with self._log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(f"[{now_bj:%Y-%m-%d %H:%M:%S}] {msg}\n")
+            except Exception:
+                pass
 
     def _record_important_event(self, contract_id: str, text: str) -> None:
         ts = datetime.now(_BEIJING).strftime("%H:%M:%S")
@@ -839,17 +1034,16 @@ class StrategyWorkbench(QMainWindow):
         while self.events_table.rowCount() > 100:
             self.events_table.removeRow(self.events_table.rowCount() - 1)
 
-    def _on_bridge_or_mode_changed(self) -> None:
+    def _on_bridge_changed(self) -> None:
         if self._custom_bridge:
             return
         bridge_name = str(self.bridge_combo.currentData())
-        dry_run = bool(self.mode_combo.currentData())
         self._bridge.disconnect()
-        self._bridge = create_bridge(bridge_name, self.config, pid=self.pid, dry_run=dry_run)
-        self.mode_badge.setText("仅演练 DRY_RUN" if dry_run else "实单执行 LIVE")
-        self.mode_badge.setProperty("live", not dry_run)
-        self._repolish(self.mode_badge)
-        self.append_log(f"切换 Bridge -> {bridge_name} (dry_run={dry_run})")
+        self._latest_snapshot = None
+        self._latest_account_report = None
+        self._last_account_state = None
+        self._bridge = create_bridge(bridge_name, self.config, pid=self.pid, dry_run=False)
+        self.append_log(f"切换 Bridge -> {bridge_name} (实单执行)")
         self.refresh_account_snapshot()
         self._refresh_diagnostics()
 
@@ -1058,12 +1252,53 @@ class StrategyWorkbench(QMainWindow):
 
     def _refresh_diagnostics(self) -> None:
         status = self._bridge.get_status()
+        report = self._latest_account_report
         wh6_cfg = (self.config.get("bridges") or {}).get("wh6") or {}
+
+        if report is not None:
+            acct_state_text = _ACCOUNT_STATE_LABELS.get(report.state, report.state.value)
+            acct_detail_text = report.message or "--"
+            proc_text = "运行中" if report.process_running else "未运行"
+            if not report.account_window_open:
+                win_text = "未打开"
+            elif report.account_window_minimized:
+                win_text = "已最小化 (请还原)"
+            else:
+                win_text = "已打开且可读"
+            read_text = (
+                f"资金:{'✓' if report.funds_readable else '✕'} | "
+                f"持仓:{'✓' if report.positions_readable else '✕'} | "
+                f"委托:{'✓' if report.orders_readable else '✕'}"
+            )
+            if report.expected_account:
+                match_text = (
+                    "匹配"
+                    if report.state != AccountConnectionState.ACCOUNT_MISMATCH and report.account_connected
+                    else ("不匹配" if report.state == AccountConnectionState.ACCOUNT_MISMATCH else "待登录后校验")
+                )
+            else:
+                match_text = "未配置预期账号"
+            acct_id_text = report.account_id or status.account_id or "--"
+        else:
+            acct_state_text = "待检测"
+            acct_detail_text = "--"
+            proc_text = "--"
+            win_text = "--"
+            read_text = "--"
+            match_text = "--"
+            acct_id_text = status.account_id or "--"
+
         rows = [
+            ("用户账户连接状态", acct_state_text),
+            ("账户检测说明", acct_detail_text),
+            ("当前登录账号", acct_id_text),
+            ("预期账号校验", match_text),
+            ("终端进程状态", proc_text),
+            ("账户大窗口状态", win_text),
+            ("账户数据可读性", read_text),
             ("Bridge 类型", status.bridge_name),
             ("Bridge 连接状态", f"{'已连接' if status.connected else '未连接'} (ready={status.ready})"),
-            ("账号 ID", status.account_id or "--"),
-            ("执行模式", "仅演练 (DRY_RUN)" if status.dry_run else "实单执行 (LIVE)"),
+            ("执行模式", "实单执行 (LIVE)"),
             ("行情前置 (ctp_front)", str(self.config.get("ctp_front", "--"))),
             ("Broker ID", str(self.config.get("broker_id", "--"))),
             ("状态文件 (state_file)", str(self.config.get("state_file", ".local/wh6-bridge/state.json"))),
@@ -1371,6 +1606,131 @@ class StrategyWorkbench(QMainWindow):
         self.refresh_account_snapshot()
         return status
 
+    def _reset_disconnected_account_view(self) -> None:
+        self._latest_snapshot = None
+        self.funds_label.setText("权益: -- | 可用: -- | 风险度: --")
+        self.margin_label.setText("保证金: -- | 冻结: --")
+
+    def _apply_account_connection_report(
+        self,
+        report: AccountConnectionReport,
+        status: BridgeStatus | None = None,
+    ) -> None:
+        self._latest_account_report = report
+        prev_state = self._last_account_state
+        self._last_account_state = report.state
+
+        bridge_tag = (status.bridge_name if status is not None else self._bridge.get_status().bridge_name).upper()
+        acct_id = report.account_id or (status.account_id if status is not None else None) or "--"
+
+        if report.state == AccountConnectionState.CONNECTED:
+            conn_state = "ok"
+            dot_state = "ok"
+            pill_text = f"{bridge_tag} · {acct_id}"
+            status_text = f"账户已连接: {acct_id} (资金/账户窗就绪)"
+        elif report.state == AccountConnectionState.PARTIAL:
+            conn_state = "warn"
+            dot_state = "warn"
+            pill_text = f"未就绪 · {acct_id}"
+            status_text = f"账户未就绪: {report.message}"
+        elif report.state == AccountConnectionState.NOT_LOGGED_IN:
+            conn_state = "error"
+            dot_state = "error"
+            pill_text = f"{bridge_tag} · 未登录账户"
+            status_text = f"未登录账户: {report.message}"
+        elif report.state == AccountConnectionState.ACCOUNT_MISMATCH:
+            conn_state = "error"
+            dot_state = "error"
+            pill_text = f"账号不匹配 · {acct_id}"
+            status_text = f"账号不匹配: {report.message}"
+        elif report.state == AccountConnectionState.UNHEALTHY:
+            conn_state = "error"
+            dot_state = "error"
+            pill_text = f"{bridge_tag} · 账户异常"
+            status_text = f"账户异常: {report.message}"
+        else:
+            conn_state = "error"
+            dot_state = "error"
+            pill_text = f"{bridge_tag} · 未连接账户"
+            status_text = f"账户未连接: {report.message}"
+
+        self.bridge_account_btn.setText(pill_text)
+        self.bridge_account_btn.setProperty("connState", conn_state)
+        self.bridge_account_btn.setToolTip(report.message or pill_text)
+        self._repolish(self.bridge_account_btn)
+
+        self.account_label.setText(status_text)
+        self.account_label.setToolTip(report.message or status_text)
+        self.account_dot.setProperty("state", dot_state)
+        self._repolish(self.account_dot)
+
+        if not report.account_connected:
+            self._reset_disconnected_account_view()
+
+        if prev_state != report.state:
+            level = "INFO" if report.account_connected and report.trading_ready else "WARN"
+            self.append_log(f"[账户检测/{level}] {report.state.value}: {report.message}")
+            if (
+                prev_state in {AccountConnectionState.CONNECTED, AccountConnectionState.PARTIAL}
+                and not report.account_connected
+            ):
+                self._record_important_event("账户", f"用户账户连接断开: {report.message}")
+            elif (
+                prev_state is not None
+                and prev_state not in {AccountConnectionState.CONNECTED, AccountConnectionState.PARTIAL}
+                and report.account_connected
+            ):
+                self._record_important_event("账户", f"已连接用户账户: {acct_id}")
+
+    def check_account_connection(
+        self,
+        *,
+        attempt_connect: bool = True,
+        blocking: bool = True,
+    ) -> AccountConnectionReport:
+        """Actively verify whether the bridge is connected to a user trading account."""
+        err_msg: str | None = None
+        snap: AccountSnapshot | None = None
+        if attempt_connect:
+            try:
+                if not self._bridge.get_status().connected:
+                    self._bridge.connect()
+            except BridgeError as exc:
+                err_msg = str(exc)
+            except Exception as exc:
+                err_msg = str(exc)
+
+        status = self._bridge.get_status()
+        if blocking and err_msg is None and status.connected:
+            try:
+                try_fn = getattr(self._bridge, "try_get_account", None)
+                if callable(try_fn):
+                    snap = try_fn(timeout=0.05)
+                else:
+                    snap = self._bridge.get_account()
+                status = self._bridge.get_status()
+            except BridgeError as exc:
+                err_msg = str(exc)
+                status = self._bridge.get_status()
+            except Exception as exc:
+                err_msg = str(exc)
+                status = self._bridge.get_status()
+
+        report = evaluate_account_connection(
+            self._bridge,
+            status=status,
+            snapshot=snap,
+            error=err_msg,
+        )
+        if snap is not None and err_msg is None:
+            self._apply_account_snapshot(snap, status, report)
+        elif err_msg is not None or not status.connected:
+            self._on_account_refresh_failed(err_msg or report.message, status, report)
+        else:
+            self._apply_account_connection_report(report, status)
+            self._refresh_diagnostics()
+        return report
+
     def _schedule_account_refresh(self) -> None:
         """Non-blocking background account refresh triggered by the periodic UI timer."""
         if self._account_worker is not None and self._account_worker.isRunning():
@@ -1381,10 +1741,22 @@ class StrategyWorkbench(QMainWindow):
         self._account_worker = worker
         worker.start()
 
-    def _on_account_refresh_failed(self, message: str) -> None:
-        self.bridge_label.setText(f"Bridge: 未连接 ({message})")
+    def _on_account_refresh_failed(
+        self,
+        message: str,
+        status: BridgeStatus | None = None,
+        report: AccountConnectionReport | None = None,
+    ) -> None:
+        st = status or self._bridge.get_status()
+        rep = report or evaluate_account_connection(self._bridge, status=st, error=message)
+        bridge_text = f"Bridge: {st.bridge_name.upper()} 未连接"
+        self.bridge_label.setText(bridge_text)
+        self.bridge_label.setToolTip(f"{bridge_text} ({message})")
         self.bridge_dot.setProperty("state", "error")
         self._repolish(self.bridge_dot)
+        self._reset_disconnected_account_view()
+        self._apply_account_connection_report(rep, st)
+        self._refresh_diagnostics()
 
     def refresh_account_snapshot(self, *, blocking: bool | None = None) -> None:
         use_blocking = (self._auto_refresh_ms <= 0) if blocking is None else blocking
@@ -1404,14 +1776,24 @@ class StrategyWorkbench(QMainWindow):
         except BridgeError as exc:
             self._on_account_refresh_failed(str(exc))
             return
-        self._apply_account_snapshot(snap, self._bridge.get_status())
+        except Exception as exc:
+            self._on_account_refresh_failed(str(exc))
+            return
+        status = self._bridge.get_status()
+        report = evaluate_account_connection(self._bridge, status=status, snapshot=snap)
+        self._apply_account_snapshot(snap, status, report)
 
-    def _apply_account_snapshot(self, snap: AccountSnapshot, status: BridgeStatus) -> None:
+    def _apply_account_snapshot(
+        self,
+        snap: AccountSnapshot,
+        status: BridgeStatus,
+        report: AccountConnectionReport | None = None,
+    ) -> None:
         self._latest_snapshot = snap
-        self.bridge_account_btn.setText(f"{status.bridge_name.upper()} · {status.account_id or '--'}")
-        self.bridge_label.setText(
-            f"Bridge: 已连接 | 焦点合约={snap.current_contract or '--'}"
-        )
+        rep = report or evaluate_account_connection(self._bridge, status=status, snapshot=snap)
+        bridge_text = f"Bridge: 已连接 | 焦点合约={snap.current_contract or '--'}"
+        self.bridge_label.setText(bridge_text)
+        self.bridge_label.setToolTip(status.message or bridge_text)
         self.bridge_dot.setProperty("state", "ok" if status.ready else "warn")
         self._repolish(self.bridge_dot)
 
@@ -1470,20 +1852,54 @@ class StrategyWorkbench(QMainWindow):
                 for c, text in enumerate(vals):
                     self.trades_table.setItem(r, c, QTableWidgetItem(text))
 
-    def start_engine(self) -> None:
+        self._apply_account_connection_report(rep, status)
+        self._refresh_diagnostics()
+
+    def _is_interactive_ui(self, interactive: bool | None) -> bool:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return False
+        return bool(self.isVisible()) if interactive is None else bool(interactive)
+
+    def start_engine(self, *, interactive: bool | None = None) -> bool:
         if self._worker is not None and self._worker.isRunning():
-            return
-        dry_run = bool(self.mode_combo.currentData())
-        if not dry_run:
-            reply = QMessageBox.question(
-                self,
-                "确认开启实单执行",
-                "当前选择【实单执行 (LIVE)】，策略触发信号时将通过 Bridge 实际提交委托。\n确定启动吗？",
+            return False
+
+        report = self.check_account_connection(attempt_connect=True, blocking=True)
+        show_dialogs = self._is_interactive_ui(interactive)
+        if not report.account_connected or report.state == AccountConnectionState.UNHEALTHY:
+            self.append_log(
+                f"[ERROR] 用户账户连接检测未通过 ({report.state.value})，已阻止启动策略: {report.message}"
             )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
+            self._record_important_event("系统", f"启动被拦截: {report.message}")
+            if show_dialogs:
+                hint = (
+                    "\n\n请先点击右上角「一键启动终端」或手动登录交易账户，再点击「检测账户」确认连接。"
+                    if report.state in {AccountConnectionState.DISCONNECTED, AccountConnectionState.NOT_LOGGED_IN}
+                    else "\n\n请前往「日志与诊断 -> 连接诊断」排查账户连接状态后再启动。"
+                )
+                QMessageBox.warning(
+                    self,
+                    "未连接到用户账户",
+                    f"检测到当前未连接到可用用户交易账户，无法启动实单策略。\n\n状态: {report.state.value}\n原因: {report.message}{hint}",
+                )
+            return False
+
+        if report.state == AccountConnectionState.PARTIAL:
+            self.append_log(f"[WARN] 用户账户已连接但尚未完全就绪: {report.message}")
+            self._record_important_event("系统", f"账户部分就绪: {report.message}")
+            if show_dialogs:
+                reply = QMessageBox.question(
+                    self,
+                    "用户账户尚未完全就绪",
+                    f"已检测到用户账户 ({report.account_id or '--'})，但存在以下提醒：\n"
+                    f"{report.message}\n\n"
+                    "建议先在终端打开/还原“账户大窗口”以确保资金与持仓可读。\n"
+                    "是否仍继续启动策略？",
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return False
+
         self.bridge_combo.setEnabled(False)
-        self.mode_combo.setEnabled(False)
         self.add_symbol_btn.setEnabled(False)
         self.edit_symbol_btn.setEnabled(False)
         self.toggle_symbol_btn.setEnabled(False)
@@ -1504,8 +1920,9 @@ class StrategyWorkbench(QMainWindow):
         self._worker.log_line.connect(self.append_log)
         self._worker.stopped_cleanly.connect(self._on_worker_stopped)
         self._worker.start()
-        self._record_important_event("系统", "策略引擎已启动")
+        self._record_important_event("系统", f"策略引擎已启动 (实单 · 账户 {report.account_id or '--'})")
         self._populate_symbols_table()
+        return True
 
     def stop_engine(self) -> None:
         if self._worker is not None:
@@ -1515,7 +1932,6 @@ class StrategyWorkbench(QMainWindow):
     def _on_worker_stopped(self) -> None:
         if not self._custom_bridge:
             self.bridge_combo.setEnabled(True)
-        self.mode_combo.setEnabled(True)
         self.add_symbol_btn.setEnabled(True)
         self.edit_symbol_btn.setEnabled(True)
         self.toggle_symbol_btn.setEnabled(True)
@@ -1602,6 +2018,12 @@ class StrategyWorkbench(QMainWindow):
         self._refresh_strategy_state_table()
 
     def _close_selected_position(self) -> None:
+        report = self.check_account_connection(attempt_connect=True, blocking=True)
+        if not report.account_connected:
+            self.append_log(f"[WARN] 手动平仓被拦截，未连接到用户账户: {report.message}")
+            if self._is_interactive_ui(None):
+                QMessageBox.warning(self, "未连接到用户账户", f"无法执行平仓：{report.message}")
+            return
         row = self.pos_table.currentRow()
         if row < 0:
             QMessageBox.information(self, "提示", "请先在持仓表中选中一行")
@@ -1627,6 +2049,12 @@ class StrategyWorkbench(QMainWindow):
             QMessageBox.warning(self, "Bridge 拦截", str(exc))
 
     def _cancel_selected_order(self) -> None:
+        report = self.check_account_connection(attempt_connect=True, blocking=True)
+        if not report.account_connected:
+            self.append_log(f"[WARN] 手动撤单被拦截，未连接到用户账户: {report.message}")
+            if self._is_interactive_ui(None):
+                QMessageBox.warning(self, "未连接到用户账户", f"无法执行撤单：{report.message}")
+            return
         row = self.ord_table.currentRow()
         if row < 0:
             QMessageBox.information(self, "提示", "请先在委托表中选中一行")
@@ -1716,8 +2144,29 @@ def launch_workbench(
     *,
     bridge_name: str | None = None,
     pid: int | None = None,
+    auto_start: bool = False,
 ) -> int:
+    if QApplication.instance() is None:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
     app = QApplication.instance() or QApplication(sys.argv)
     win = StrategyWorkbench(config_path=config_path, bridge_name=bridge_name, pid=pid)
     win.show()
+    if auto_start:
+        def _auto_prepare_and_start() -> None:
+            report = win.check_account_connection(attempt_connect=True, blocking=True)
+            if not report.account_connected and isinstance(win._bridge, LaunchableBridge):
+                win.append_log("自动启动模式：检测到未连接用户账户，正在一键启动并登录终端...")
+                win.launch_terminal()
+            if win._bridge.get_status().bridge_name == "wh6" and getattr(win._bridge, "pid", None):
+                try:
+                    from bridges.wh6.window import ensure_account_window
+
+                    ensure_account_window(win._bridge.pid, open_if_missing=True, timeout=6.0)
+                except Exception as exc:
+                    win.append_log(f"[WARN] 自动打开账户大窗口失败: {exc}")
+            win.start_engine(interactive=False)
+
+        QTimer.singleShot(800, _auto_prepare_and_start)
     return app.exec()

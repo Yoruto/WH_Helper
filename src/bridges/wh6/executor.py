@@ -109,7 +109,7 @@ class OrderIntent:
     lots: int
     price_mode: str = 'LIMIT'  # LIMIT | OPPONENT | QUEUE | LAST | OVER | LIMIT_BOARD
     price: str | None = None
-    dry_run: bool = True
+    dry_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -758,7 +758,7 @@ class WH6Executor:
             return ExecutionResult(False, False, reconciled, texts, contract_rb, reconciled)
         return ExecutionResult(True, False, 'CONFIRMED', texts, contract_rb, reconciled)
 
-    def cancel_order(self, contract_no: str, *, dry_run: bool = True) -> ExecutionResult:
+    def cancel_order(self, contract_no: str, *, dry_run: bool = False) -> ExecutionResult:
         with self._lock:
             return self._cancel_order_locked(contract_no, dry_run=dry_run)
 
@@ -851,7 +851,7 @@ class WH6Executor:
                 )
             time.sleep(0.15)
 
-    def _cancel_order_locked(self, contract_no: str, *, dry_run: bool = True) -> ExecutionResult:
+    def _cancel_order_locked(self, contract_no: str, *, dry_run: bool = False) -> ExecutionResult:
         pid, acct_hwnd, _ = self._prepare()
         ord_table_aid = self._aid("orders_table", 2411)
         if not _select_list_row(pid, acct_hwnd, ord_table_aid, lambda r: (r.get('合同号') or '').strip() == contract_no.strip()):

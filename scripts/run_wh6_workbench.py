@@ -21,8 +21,14 @@ def main() -> int:
     parser.add_argument("--config", default="config/symbols_sim.json", help="多品种配置文件路径")
     parser.add_argument("--bridge", default=None, help="覆盖配置中的 Bridge 类型 (wh6 | mock)")
     parser.add_argument("--pid", type=int, default=None, help="WH6 模拟版进程 PID")
+    parser.add_argument("--auto-start", action="store_true", help="启动工作台后自动检测账户并启动策略引擎")
     args = parser.parse_args()
-    return launch_workbench(config_path=args.config, bridge_name=args.bridge, pid=args.pid)
+    return launch_workbench(
+        config_path=args.config,
+        bridge_name=args.bridge,
+        pid=args.pid,
+        auto_start=args.auto_start,
+    )
 
 
 if __name__ == "__main__":

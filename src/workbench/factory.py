@@ -27,9 +27,9 @@ def create_bridge(
     config: dict[str, Any],
     *,
     pid: int | None = None,
-    dry_run: bool = True,
+    dry_run: bool = False,
 ) -> TradingBridge:
-    """Instantiate a TradingBridge by name."""
+    """Instantiate a TradingBridge by name (defaults to live order execution)."""
     name = bridge_name.strip().lower()
     if name == "mock":
         return MockBridge(auto_fill=True, dry_run=dry_run)
@@ -43,6 +43,7 @@ def create_bridge(
             contract_map=extract_wh6_contract_map(config),
             exe_path=wh6_cfg.get("exe_path"),
             credentials_file=wh6_cfg.get("credentials_file"),
+            expected_account=wh6_cfg.get("expected_account"),
             recovery_config=wh6_cfg.get("recovery"),
         )
     raise BridgeError(f"Unknown bridge: {bridge_name}", code="E_UNKNOWN_BRIDGE")

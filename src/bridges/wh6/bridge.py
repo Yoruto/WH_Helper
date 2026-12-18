@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
+import json
+from pathlib import Path
 from typing import Any, Mapping
 
 from bridges.wh6.executor import (
@@ -11,7 +13,12 @@ from bridges.wh6.executor import (
     WH6_UI_LOCK,
     WH6Executor,
 )
-from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, verify_simulation_process
+from bridges.wh6.guard import (
+    WH6ProcessInfo,
+    WH6SafetyError,
+    inspect_wh6_account_connection,
+    verify_simulation_process,
+)
 from bridges.wh6.launcher import launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
 from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager
@@ -20,6 +27,8 @@ from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
 from bridges.wh6.window import ensure_account_window
 from contracts import (
+    AccountConnectionReport,
+    AccountConnectionState,
     AccountSnapshot,
     BridgeError,
     BridgeStatus,
@@ -211,10 +220,11 @@ class WH6Bridge:
         self,
         *,
         pid: int | None = None,
-        dry_run: bool = True,
+        dry_run: bool = False,
         contract_map: Mapping[str, str] | None = None,
         exe_path: str | None = None,
         credentials_file: str | None = None,
+        expected_account: str | None = None,
         recovery_config: RecoveryConfig | dict[str, Any] | None = None,
         auto_start_watchdog: bool = True,
     ) -> None:
@@ -222,11 +232,13 @@ class WH6Bridge:
         self.dry_run = dry_run
         self.exe_path = exe_path or r"D:\wh6模拟版\mytrader_wh.exe"
         self.credentials_file = credentials_file or ".local/wh6_credentials.json"
+        self.expected_account = expected_account.strip() if expected_account else None
         self._contract_map: dict[str, str] = {}
         self._reverse_map: dict[str, str] = {}
         self.refresh_contract_map(contract_map or {})
         self._process: WH6ProcessInfo | None = None
         self._executor: WH6Executor | None = None
+        self._last_account_report: AccountConnectionReport | None = None
         self._watchlist_cache: list[str] = []
         self._ui_lock = WH6_UI_LOCK
         self._auto_start_watchdog = auto_start_watchdog
@@ -306,6 +318,7 @@ class WH6Bridge:
         self.pid = proc.pid
         self._recovery.pid = proc.pid
         self._executor = WH6Executor(proc.pid)
+        self._last_account_report = None
 
     def _verify_recovered_account(self, pid: int) -> bool:
         """Ensure account window is open and confirm recovered WH6 exposes positions & orders."""
@@ -381,9 +394,210 @@ class WH6Bridge:
         try:
             self._process = None
             self._executor = None
+            self._last_account_report = None
             return True
         finally:
             self._ui_lock.release()
+
+    def _resolve_expected_account(self) -> str | None:
+        """Return configured expected account ID (from explicit option or local credentials file)."""
+        if self.expected_account:
+            return self.expected_account
+        cred_path = Path(self.credentials_file)
+        if not cred_path.exists():
+            return None
+        try:
+            raw = json.loads(cred_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        acct = str(raw.get("wh6_account") or "").strip()
+        return acct or None
+
+    def check_account_connection(
+        self,
+        *,
+        snapshot: AccountSnapshot | None = None,
+    ) -> AccountConnectionReport:
+        """Inspect whether WH6 is currently connected to a verified user trading account."""
+        expected = self._resolve_expected_account()
+        probe = inspect_wh6_account_connection(self.pid, expected_account=expected)
+        st = self._recovery.state
+
+        if not probe.process_running or not probe.account_logged_in:
+            if self._process is not None and (not probe.process_running or probe.pid in {None, self._process.pid}):
+                self._process = None
+                self._executor = None
+
+        funds_readable = bool(
+            probe.equity is not None
+            or probe.available is not None
+            or (snapshot is not None and (snapshot.equity is not None or snapshot.available is not None))
+        )
+        positions_readable = (
+            snapshot.positions is not None
+            if snapshot is not None
+            else (probe.account_window_open and not probe.account_window_minimized)
+        )
+        orders_readable = (
+            snapshot.orders is not None
+            if snapshot is not None
+            else (probe.account_window_open and not probe.account_window_minimized)
+        )
+        details: dict[str, Any] = {
+            "pid": probe.pid,
+            "candidate_pids": list(probe.candidate_pids),
+            "wh6_version": probe.wh6_version,
+            "login_dialog_open": probe.login_dialog_open,
+            "simulation_verified": probe.simulation_verified,
+            "account_matched": probe.account_matched,
+            "paused": st.paused,
+        }
+
+        if st.paused:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.UNHEALTHY,
+                account_connected=bool(probe.account_logged_in and probe.account_matched),
+                trading_ready=False,
+                account_id=probe.masked_account,
+                expected_account=expected,
+                process_running=probe.process_running,
+                account_window_open=probe.account_window_open,
+                account_window_minimized=probe.account_window_minimized,
+                funds_readable=funds_readable,
+                positions_readable=positions_readable,
+                orders_readable=orders_readable,
+                message=st.paused_reason or "WH6 处于异常暂停状态",
+                details=details,
+            )
+        elif not probe.process_running:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.DISCONNECTED,
+                account_connected=False,
+                trading_ready=False,
+                expected_account=expected,
+                process_running=False,
+                message=probe.message or "未检测到运行中的 WH6 终端进程",
+                details=details,
+            )
+        elif len(probe.candidate_pids) > 1:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.UNHEALTHY,
+                account_connected=False,
+                trading_ready=False,
+                expected_account=expected,
+                process_running=True,
+                message=probe.message,
+                details=details,
+            )
+        elif not probe.account_logged_in:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.NOT_LOGGED_IN,
+                account_connected=False,
+                trading_ready=False,
+                expected_account=expected,
+                process_running=True,
+                account_window_open=probe.account_window_open,
+                account_window_minimized=probe.account_window_minimized,
+                message=probe.message or "WH6 终端已运行，但尚未登录用户交易账户",
+                details=details,
+            )
+        elif not probe.account_matched:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.ACCOUNT_MISMATCH,
+                account_connected=False,
+                trading_ready=False,
+                account_id=probe.masked_account,
+                expected_account=expected,
+                process_running=True,
+                account_window_open=probe.account_window_open,
+                account_window_minimized=probe.account_window_minimized,
+                funds_readable=funds_readable,
+                message=probe.message,
+                details=details,
+            )
+        elif probe.account_window_minimized:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.PARTIAL,
+                account_connected=True,
+                trading_ready=False,
+                account_id=probe.masked_account,
+                expected_account=expected,
+                process_running=True,
+                account_window_open=True,
+                account_window_minimized=True,
+                funds_readable=funds_readable,
+                positions_readable=False,
+                orders_readable=False,
+                message=f"已连接用户账户 {probe.masked_account}，但账户大窗口已最小化，请还原窗口",
+                details=details,
+            )
+        elif not probe.account_window_open:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.PARTIAL,
+                account_connected=True,
+                trading_ready=False,
+                account_id=probe.masked_account,
+                expected_account=expected,
+                process_running=True,
+                account_window_open=False,
+                account_window_minimized=False,
+                funds_readable=funds_readable,
+                positions_readable=False,
+                orders_readable=False,
+                message=f"已连接用户账户 {probe.masked_account}，但未打开“账户大窗口”（按 Ctrl+~ 打开）",
+                details=details,
+            )
+        elif not funds_readable:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.PARTIAL,
+                account_connected=True,
+                trading_ready=False,
+                account_id=probe.masked_account,
+                expected_account=expected,
+                process_running=True,
+                account_window_open=True,
+                account_window_minimized=False,
+                funds_readable=False,
+                positions_readable=positions_readable,
+                orders_readable=orders_readable,
+                message=f"已连接用户账户 {probe.masked_account}，但账户资金数据暂不可读",
+                details=details,
+            )
+        elif snapshot is not None and (snapshot.positions is None or snapshot.orders is None):
+            report = AccountConnectionReport(
+                state=AccountConnectionState.PARTIAL,
+                account_connected=True,
+                trading_ready=False,
+                account_id=probe.masked_account,
+                expected_account=expected,
+                process_running=True,
+                account_window_open=True,
+                account_window_minimized=False,
+                funds_readable=True,
+                positions_readable=positions_readable,
+                orders_readable=orders_readable,
+                message=f"已连接用户账户 {probe.masked_account}，但持仓/委托表暂不可读",
+                details=details,
+            )
+        else:
+            report = AccountConnectionReport(
+                state=AccountConnectionState.CONNECTED,
+                account_connected=True,
+                trading_ready=True,
+                account_id=probe.masked_account,
+                expected_account=expected,
+                process_running=True,
+                account_window_open=True,
+                account_window_minimized=False,
+                funds_readable=True,
+                positions_readable=positions_readable,
+                orders_readable=orders_readable,
+                message=f"已连接用户账户 {probe.masked_account}（资金与账户窗口就绪）",
+                details=details,
+            )
+
+        self._last_account_report = report
+        return report
 
     def get_status(self) -> BridgeStatus:
         if self._process is None:
@@ -391,9 +605,17 @@ class WH6Bridge:
                 connected=False,
                 ready=False,
                 bridge_name="wh6",
+                account_connected=False,
                 dry_run=self.dry_run,
                 message="WH6Bridge not connected",
-                details={"watchdog": self.get_watchdog_status()},
+                details={
+                    "watchdog": self.get_watchdog_status(),
+                    "account_connection": (
+                        self._last_account_report.state.value
+                        if self._last_account_report is not None
+                        else AccountConnectionState.DISCONNECTED.value
+                    ),
+                },
             )
         st = self._recovery.state
         paused = st.paused
@@ -403,13 +625,22 @@ class WH6Bridge:
             and self._executor is not None
             and self._executor.pid == self._process.pid
         )
-        ready = (not paused) and healthy and pid_synced
+        account_connected = bool(self._process.masked_account)
+        if self._last_account_report is not None and self._last_account_report.state in {
+            AccountConnectionState.NOT_LOGGED_IN,
+            AccountConnectionState.ACCOUNT_MISMATCH,
+            AccountConnectionState.DISCONNECTED,
+        }:
+            account_connected = False
+        ready = (not paused) and healthy and pid_synced and account_connected
         if paused:
             msg = f"WH6 PAUSED: {st.paused_reason}"
         elif not healthy:
             msg = f"WH6 UNHEALTHY: {st.last_error or st.last_action}"
         elif not pid_synced:
             msg = f"WH6 PID DESYNC: bridge={self.pid} proc={self._process.pid}"
+        elif not account_connected:
+            msg = "WH6 未连接到用户交易账户"
         else:
             msg = f"WH6 PID={self._process.pid} Ver={self._process.wh6_version}"
         return BridgeStatus(
@@ -417,6 +648,7 @@ class WH6Bridge:
             ready=ready,
             bridge_name="wh6",
             account_id=self._process.masked_account,
+            account_connected=account_connected,
             dry_run=self.dry_run,
             message=msg,
             details={
@@ -424,6 +656,15 @@ class WH6Bridge:
                 "version": self._process.wh6_version,
                 "exe_path": self._process.exe_path,
                 "watchdog": self.get_watchdog_status(),
+                "account_connection": (
+                    self._last_account_report.state.value
+                    if self._last_account_report is not None
+                    else (
+                        AccountConnectionState.CONNECTED.value
+                        if account_connected
+                        else AccountConnectionState.NOT_LOGGED_IN.value
+                    )
+                ),
             },
         )
 
@@ -437,6 +678,8 @@ class WH6Bridge:
         try:
             snap = read_account_snapshot(self.pid)
         except WH6SafetyError as exc:
+            self._process = None
+            self._executor = None
             raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
         self._process = snap.process
         return snap
@@ -475,6 +718,7 @@ class WH6Bridge:
                     "pid": raw.process.pid,
                     "wh6_version": raw.process.wh6_version,
                     "account_id": raw.process.masked_account,
+                    "account_window_open": raw.account_hwnd is not None,
                     "account_window_minimized": raw.account_window_minimized,
                 },
             )

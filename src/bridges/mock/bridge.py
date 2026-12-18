@@ -7,6 +7,8 @@ from decimal import Decimal
 from typing import Any
 
 from contracts import (
+    AccountConnectionReport,
+    AccountConnectionState,
     AccountSnapshot,
     BridgeError,
     BridgeStatus,
@@ -101,13 +103,59 @@ class MockBridge:
         self._connected = False
 
     def get_status(self) -> BridgeStatus:
+        account_connected = bool(self._connected and (self.account_id or "").strip())
         return BridgeStatus(
             connected=self._connected,
-            ready=self._connected,
+            ready=account_connected,
             bridge_name="mock",
             account_id=self.account_id,
+            account_connected=account_connected,
             dry_run=self.dry_run,
-            message="MockBridge ready" if self._connected else "MockBridge disconnected",
+            message="MockBridge ready" if account_connected else "MockBridge disconnected",
+        )
+
+    def check_account_connection(
+        self,
+        *,
+        snapshot: AccountSnapshot | None = None,
+    ) -> AccountConnectionReport:
+        """Report whether the mock bridge is connected to a user account."""
+        if not self._connected:
+            return AccountConnectionReport(
+                state=AccountConnectionState.DISCONNECTED,
+                account_connected=False,
+                trading_ready=False,
+                account_id=None,
+                process_running=False,
+                message="离线模拟 Bridge 未连接",
+            )
+        acct_id = (self.account_id or "").strip()
+        if not acct_id:
+            return AccountConnectionReport(
+                state=AccountConnectionState.NOT_LOGGED_IN,
+                account_connected=False,
+                trading_ready=False,
+                account_id=None,
+                process_running=True,
+                message="离线模拟 Bridge 已启动，但未登录用户账户",
+            )
+        funds_ok = (
+            (snapshot.equity is not None or snapshot.available is not None)
+            if snapshot is not None
+            else (self.equity is not None or self.available is not None)
+        )
+        return AccountConnectionReport(
+            state=AccountConnectionState.CONNECTED,
+            account_connected=True,
+            trading_ready=True,
+            account_id=acct_id,
+            process_running=True,
+            account_window_open=True,
+            account_window_minimized=False,
+            funds_readable=funds_ok,
+            positions_readable=True,
+            orders_readable=True,
+            message=f"已连接模拟用户账户 {acct_id}",
         )
 
     def _require_connected(self) -> None:

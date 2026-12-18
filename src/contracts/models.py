@@ -42,6 +42,36 @@ def is_terminal_order_status(status: OrderStatus | str) -> bool:
     return normalized in TERMINAL_ORDER_STATUSES
 
 
+class AccountConnectionState(str, Enum):
+    """Fine-grained status of whether a bridge is connected to a user trading account."""
+
+    CONNECTED = "CONNECTED"
+    PARTIAL = "PARTIAL"
+    NOT_LOGGED_IN = "NOT_LOGGED_IN"
+    ACCOUNT_MISMATCH = "ACCOUNT_MISMATCH"
+    DISCONNECTED = "DISCONNECTED"
+    UNHEALTHY = "UNHEALTHY"
+
+
+@dataclass(frozen=True)
+class AccountConnectionReport:
+    """Structured check result indicating whether a user trading account is connected."""
+
+    state: AccountConnectionState
+    account_connected: bool
+    trading_ready: bool
+    account_id: str | None = None
+    expected_account: str | None = None
+    process_running: bool = False
+    account_window_open: bool = False
+    account_window_minimized: bool = False
+    funds_readable: bool = False
+    positions_readable: bool = False
+    orders_readable: bool = False
+    message: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class BridgeStatus:
     """Connection and readiness status of a trading bridge."""
@@ -50,7 +80,8 @@ class BridgeStatus:
     ready: bool
     bridge_name: str
     account_id: str | None = None
-    dry_run: bool = True
+    account_connected: bool = False
+    dry_run: bool = False
     message: str = ""
     details: dict[str, Any] = field(default_factory=dict)
 

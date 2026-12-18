@@ -4,6 +4,8 @@ from contracts.bridge import BridgeError, LaunchableBridge, TradingBridge, Watch
 from contracts.market import MarketFeed, MarketQuote
 from contracts.models import (
     TERMINAL_ORDER_STATUSES,
+    AccountConnectionReport,
+    AccountConnectionState,
     AccountSnapshot,
     BridgeStatus,
     ExecutionResult,
@@ -21,6 +23,8 @@ from contracts.models import (
 )
 
 __all__ = [
+    "AccountConnectionReport",
+    "AccountConnectionState",
     "AccountSnapshot",
     "BridgeError",
     "BridgeStatus",
