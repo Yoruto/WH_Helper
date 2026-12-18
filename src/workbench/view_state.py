@@ -1,0 +1,665 @@
+"""Pure-Python view-state projections for WH_Helper Workbench (zero Qt dependencies)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import json
+from typing import Any, Mapping, Sequence
+
+from contracts import (
+    AccountConnectionReport,
+    AccountConnectionState,
+    AccountSnapshot,
+    BridgeStatus,
+)
+from strategy_core.runtime import resolve_contract_id
+from strategy_core.scheduling import TradingCalendar, resolve_session_window
+from workbench.reasons import format_reason_text, status_badge_for_decision
+
+ACCOUNT_STATE_LABELS: dict[AccountConnectionState, str] = {
+    AccountConnectionState.CONNECTED: "已连接 (CONNECTED)",
+    AccountConnectionState.PARTIAL: "部分就绪 (PARTIAL)",
+    AccountConnectionState.NOT_LOGGED_IN: "未登录账户 (NOT_LOGGED_IN)",
+    AccountConnectionState.ACCOUNT_MISMATCH: "账号不匹配 (ACCOUNT_MISMATCH)",
+    AccountConnectionState.DISCONNECTED: "未连接 (DISCONNECTED)",
+    AccountConnectionState.UNHEALTHY: "连接异常 (UNHEALTHY)",
+}
+
+
+def fmt_price(val: Any) -> str:
+    """Format a price or decimal value compactly for UI display."""
+    if val is None or val == "":
+        return "--"
+    try:
+        dec = Decimal(str(val))
+        return format(dec.normalize(), "f") if dec != 0 else "0"
+    except (InvalidOperation, ValueError):
+        return str(val)
+
+
+def compute_symbol_metrics(spec: Mapping[str, Any]) -> tuple[str, str]:
+    """Return (geometry_limit_text, risk_summary_text) for display in UI."""
+    try:
+        open_off = Decimal(str(spec.get("open_offset", "0")))
+        stop_off = Decimal(str(spec.get("stop_offset", "0")))
+        profit_off = Decimal(str(spec.get("profit_offset", "0")))
+        mult = Decimal(str(spec.get("multiplier", "1")))
+        vol = int(spec.get("order_volume", 1) or 1)
+    except (InvalidOperation, ValueError, TypeError):
+        return "--", "参数格式无效"
+
+    geom = 2 * open_off - stop_off
+    loss_yuan = stop_off * mult * vol
+    profit_yuan = profit_off * mult * vol
+    geom_text = f"{geom.normalize():f}" if geom > 0 else "--"
+    summary = (
+        f"几何上限(2O-S)={geom_text} | 单次止损={loss_yuan:,.1f}元 | "
+        f"单次止盈={profit_yuan:,.1f}元 | 80%保护激活=+{(profit_off * Decimal('0.8')).normalize():f}"
+    )
+    return geom_text, summary
+
+
+def fmt_focus(last_val: Any, triggers: Mapping[str, str], spec: Mapping[str, Any]) -> str:
+    """Format trigger focus cell text showing nearest long/short trigger line and distance."""
+    long_line = triggers.get("LONG")
+    short_line = triggers.get("SHORT")
+    if not long_line or not short_line:
+        return (
+            f"开±{spec.get('open_offset', '--')} / "
+            f"止{spec.get('stop_offset', '--')} / "
+            f"盈{spec.get('profit_offset', '--')}"
+        )
+    try:
+        if last_val is not None:
+            last_d = Decimal(str(last_val))
+            l_d = Decimal(long_line)
+            s_d = Decimal(short_line)
+            dist_l = l_d - last_d
+            dist_s = last_d - s_d
+            if abs(dist_l) <= abs(dist_s):
+                return f"多 {fmt_price(l_d)} (差 {dist_l:+g})"
+            return f"空 {fmt_price(s_d)} (差 {dist_s:+g})"
+    except (InvalidOperation, ValueError):
+        pass
+    return f"多 {fmt_price(long_line)} / 空 {fmt_price(short_line)}"
+
+
+def compute_chart_lines(
+    triggers: Mapping[str, str] | None,
+    position: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """Compute trigger + stop/profit horizontal overlay lines for the minute candles chart."""
+    chart_lines: dict[str, str] = dict(triggers or {})
+    if position:
+        try:
+            theory_d = Decimal(str(position["theory"]))
+            stop_d = Decimal(str(position["stop"]))
+            profit_d = Decimal(str(position["profit"]))
+            if position.get("direction") == "LONG":
+                chart_lines["STOP"] = format((theory_d - stop_d).normalize(), "f")
+                chart_lines["PROFIT"] = format((theory_d + profit_d).normalize(), "f")
+            else:
+                chart_lines["STOP"] = format((theory_d + stop_d).normalize(), "f")
+                chart_lines["PROFIT"] = format((theory_d - profit_d).normalize(), "f")
+        except (InvalidOperation, ValueError, KeyError):
+            pass
+    return chart_lines
+
+
+@dataclass(frozen=True)
+class AccountBannerState:
+    pill_text: str
+    conn_state: str
+    status_text: str
+    dot_state: str
+    tooltip: str
+    should_reset_funds: bool
+    account_id_display: str
+
+
+def derive_account_banner(
+    report: AccountConnectionReport,
+    bridge_name: str,
+    fallback_account_id: str | None = None,
+) -> AccountBannerState:
+    """Derive top-bar account button & status pill display state from an AccountConnectionReport."""
+    bridge_tag = bridge_name.upper()
+    acct_id = report.account_id or fallback_account_id or "--"
+
+    if report.state == AccountConnectionState.CONNECTED:
+        conn_state = "ok"
+        dot_state = "ok"
+        pill_text = f"{bridge_tag} · {acct_id}"
+        status_text = f"账户已连接: {acct_id} (资金/账户窗就绪)"
+    elif report.state == AccountConnectionState.PARTIAL:
+        conn_state = "warn"
+        dot_state = "warn"
+        pill_text = f"未就绪 · {acct_id}"
+        status_text = f"账户未就绪: {report.message}"
+    elif report.state == AccountConnectionState.NOT_LOGGED_IN:
+        conn_state = "error"
+        dot_state = "error"
+        pill_text = f"{bridge_tag} · 未登录账户"
+        status_text = f"未登录账户: {report.message}"
+    elif report.state == AccountConnectionState.ACCOUNT_MISMATCH:
+        conn_state = "error"
+        dot_state = "error"
+        pill_text = f"账号不匹配 · {acct_id}"
+        status_text = f"账号不匹配: {report.message}"
+    elif report.state == AccountConnectionState.UNHEALTHY:
+        conn_state = "error"
+        dot_state = "error"
+        pill_text = f"{bridge_tag} · 账户异常"
+        status_text = f"账户异常: {report.message}"
+    else:
+        conn_state = "error"
+        dot_state = "error"
+        pill_text = f"{bridge_tag} · 未连接账户"
+        status_text = f"账户未连接: {report.message}"
+
+    return AccountBannerState(
+        pill_text=pill_text,
+        conn_state=conn_state,
+        status_text=status_text,
+        dot_state=dot_state,
+        tooltip=report.message or pill_text,
+        should_reset_funds=not report.account_connected,
+        account_id_display=acct_id,
+    )
+
+
+@dataclass(frozen=True)
+class BridgeBannerState:
+    text: str
+    tooltip: str
+    dot_state: str
+
+
+def derive_bridge_banner(
+    status: BridgeStatus,
+    *,
+    snapshot: AccountSnapshot | None = None,
+    error: str | None = None,
+) -> BridgeBannerState:
+    """Derive top-bar bridge connection pill display state."""
+    if error is not None:
+        text = f"Bridge: {status.bridge_name.upper()} 未连接"
+        return BridgeBannerState(text=text, tooltip=f"{text} ({error})", dot_state="error")
+    focus = snapshot.current_contract if snapshot is not None else None
+    text = f"Bridge: 已连接 | 焦点合约={focus or '--'}"
+    return BridgeBannerState(
+        text=text,
+        tooltip=status.message or text,
+        dot_state="ok" if status.ready else "warn",
+    )
+
+
+@dataclass(frozen=True)
+class FeedBannerState:
+    text: str
+    dot_state: str
+
+
+def derive_feed_banner(feed_status: Mapping[str, Any]) -> FeedBannerState:
+    """Derive top-bar market feed status pill display state."""
+    state = str(feed_status.get("state", "UNKNOWN"))
+    recv = (feed_status.get("mailbox") or {}).get("received_count", 0)
+    dot_state = (
+        "ok"
+        if state in {"CONNECTED", "SUBSCRIBED", "RUNNING"}
+        else ("idle" if state == "STOPPED" else "warn")
+    )
+    return FeedBannerState(text=f"行情: {state} (ticks={recv})", dot_state=dot_state)
+
+
+@dataclass(frozen=True)
+class FundsStripState:
+    funds_text: str
+    margin_text: str
+
+
+DISCONNECTED_FUNDS_STRIP = FundsStripState(
+    funds_text="权益: -- | 可用: -- | 风险度: --",
+    margin_text="保证金: -- | 冻结: --",
+)
+
+
+def derive_funds_strip(snapshot: AccountSnapshot | None) -> FundsStripState:
+    """Derive funds & margin summary strip text from an AccountSnapshot."""
+    if snapshot is None:
+        return DISCONNECTED_FUNDS_STRIP
+    return FundsStripState(
+        funds_text=(
+            f"权益: {snapshot.equity if snapshot.equity is not None else '--'}   "
+            f"可用: {snapshot.available if snapshot.available is not None else '--'}   "
+            f"风险度: {snapshot.risk_ratio if snapshot.risk_ratio is not None else '--'}"
+        ),
+        margin_text=(
+            f"保证金: {snapshot.margin if snapshot.margin is not None else '--'}   "
+            f"冻结: {snapshot.frozen_margin if snapshot.frozen_margin is not None else '--'}"
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class SymbolRowView:
+    contract_id: str
+    cells: tuple[str, str, str, str, str, str]
+
+
+@dataclass(frozen=True)
+class ConfigSymbolRowView:
+    contract_id: str
+    cells: tuple[str, str, str, str, str, str, str, str, str, str]
+
+
+@dataclass(frozen=True)
+class SymbolsTableProjection:
+    main_rows: tuple[SymbolRowView, ...]
+    config_rows: tuple[ConfigSymbolRowView, ...]
+    row_by_contract: dict[str, int]
+    enabled_count: int
+    total_count: int
+    summary_text: str
+
+
+def derive_symbol_row_update(
+    spec: Mapping[str, Any],
+    ev: Mapping[str, Any],
+    *,
+    engine_running: bool,
+) -> tuple[str, str, str, str]:
+    """Derive (last_text, focus_text, pos_text, badge_text) for a single tick event update."""
+    reason = ev["outcome"]["decision"].get("reason", "")
+    st = ev.get("strategy_state") or {}
+    pos = st.get("position")
+    pending = st.get("pending_order")
+    triggers = ev.get("trigger_prices") or {}
+    last_val = ev.get("last")
+
+    badge_text, _ = status_badge_for_decision(
+        enabled=bool(spec.get("enabled", True)),
+        engine_running=engine_running,
+        reason=reason,
+        has_position=pos is not None,
+        has_pending=pending is not None,
+        day_stop=bool(st.get("day_stop")),
+        protected=bool(pos and pos.get("protected")),
+    )
+    pos_text = f"{'多' if pos.get('direction') == 'LONG' else '空'} {pos.get('owned', 0)}" if pos else "0"
+    return (
+        fmt_price(last_val),
+        fmt_focus(last_val, triggers, spec),
+        pos_text,
+        badge_text,
+    )
+
+
+def derive_symbols_tables(
+    symbols: Sequence[Mapping[str, Any]],
+    latest_events: Mapping[str, Mapping[str, Any]],
+    saved_states: Mapping[str, Mapping[str, Any]],
+    *,
+    engine_running: bool,
+) -> SymbolsTableProjection:
+    """Derive both the main monitoring table and the strategy config symbol table."""
+    main_rows: list[SymbolRowView] = []
+    config_rows: list[ConfigSymbolRowView] = []
+    row_by_contract: dict[str, int] = {}
+    enabled_count = 0
+
+    for row, s in enumerate(symbols):
+        cid = resolve_contract_id(dict(s))
+        row_by_contract[cid] = row
+        enabled = bool(s.get("enabled", True))
+        if enabled:
+            enabled_count += 1
+        wh6_code = str(s.get("wh6_code") or cid.split(".", 1)[-1])
+        ev = latest_events.get(cid)
+        st = (ev.get("strategy_state") if ev else None) or saved_states.get(cid) or {}
+        pos = st.get("position")
+        pending = st.get("pending_order")
+        day_stop = bool(st.get("day_stop"))
+        reason = ev["outcome"]["decision"].get("reason") if ev else None
+        triggers = ev.get("trigger_prices", {}) if ev else {}
+        last_val = ev.get("last") if ev else None
+
+        badge_text, _ = status_badge_for_decision(
+            enabled=enabled,
+            engine_running=engine_running,
+            reason=reason,
+            has_position=pos is not None,
+            has_pending=pending is not None,
+            day_stop=day_stop,
+            protected=bool(pos and pos.get("protected")),
+        )
+        if pos:
+            side_cn = "多" if pos.get("direction") == "LONG" else "空"
+            pos_text = f"{side_cn} {pos.get('owned', 0)}"
+        else:
+            pos_text = "0"
+
+        name = str(s.get("name", ""))
+        title_text = f"{cid}  {name}" if name else cid
+        if not enabled:
+            title_text = f"{title_text} [停用]"
+
+        vol = s.get("order_volume", 1)
+        vol_text = "自动" if int(vol or 0) == 0 else f"{vol}手"
+        off_text = f"{vol_text} | {s['open_offset']}/{s['stop_offset']}/{s['profit_offset']}"
+        focus_text = fmt_focus(last_val, triggers, s)
+
+        main_rows.append(
+            SymbolRowView(
+                contract_id=cid,
+                cells=(title_text, fmt_price(last_val), focus_text, pos_text, badge_text, off_text),
+            )
+        )
+
+        geom_text, _ = compute_symbol_metrics(s)
+        config_rows.append(
+            ConfigSymbolRowView(
+                contract_id=cid,
+                cells=(
+                    name,
+                    cid,
+                    wh6_code,
+                    "启用" if enabled else "停用",
+                    vol_text,
+                    str(s["open_offset"]),
+                    str(s["stop_offset"]),
+                    str(s["profit_offset"]),
+                    geom_text,
+                    str(s.get("half_close_ratio", "0.4")),
+                ),
+            )
+        )
+
+    total = len(symbols)
+    return SymbolsTableProjection(
+        main_rows=tuple(main_rows),
+        config_rows=tuple(config_rows),
+        row_by_contract=row_by_contract,
+        enabled_count=enabled_count,
+        total_count=total,
+        summary_text=f"监控合约: {enabled_count} 启用 / {total} 总计",
+    )
+
+
+@dataclass(frozen=True)
+class SelectedExplanationView:
+    contract_id: str
+    candle_title: str
+    status_text: str
+    status_tone: str
+    fields: dict[str, str]
+    reason_text: str
+
+
+def derive_selected_explanation(
+    spec: Mapping[str, Any],
+    ev: Mapping[str, Any] | None,
+    saved_state: Mapping[str, Any] | None,
+    *,
+    engine_running: bool,
+) -> SelectedExplanationView:
+    """Derive the right-hand Strategy Explanation card fields for a selected symbol."""
+    cid = resolve_contract_id(dict(spec))
+    st = (ev.get("strategy_state") if ev else None) or saved_state or {}
+    pos = st.get("position")
+    pending = st.get("pending_order")
+    enabled = bool(spec.get("enabled", True))
+    reason = ev["outcome"]["decision"].get("reason") if ev else None
+
+    badge_text, tone = status_badge_for_decision(
+        enabled=enabled,
+        engine_running=engine_running,
+        reason=reason,
+        has_position=pos is not None,
+        has_pending=pending is not None,
+        day_stop=bool(st.get("day_stop")),
+        protected=bool(pos and pos.get("protected")),
+    )
+
+    triggers = ev.get("trigger_prices", {}) if ev else {}
+    long_line = triggers.get("LONG")
+    short_line = triggers.get("SHORT")
+    last_val = ev.get("last") if ev else None
+
+    dist_text = "--"
+    if last_val is not None and long_line and short_line:
+        try:
+            last_d = Decimal(str(last_val))
+            dl = Decimal(long_line) - last_d
+            ds = last_d - Decimal(short_line)
+            dist_text = f"距多 {dl:+g}" if abs(dl) <= abs(ds) else f"距空 {ds:+g}"
+        except (InvalidOperation, ValueError):
+            pass
+
+    amp = ev.get("amplitude") if ev else None
+    geom = ev.get("geometry_limit") if ev else compute_symbol_metrics(spec)[0]
+
+    if pos:
+        side_cn = "多" if pos.get("direction") == "LONG" else "空"
+        pos_field = (
+            f"{side_cn}{pos.get('owned')}手 @ {fmt_price(pos.get('theory'))} | "
+            f"止{pos.get('stop')} / 盈{pos.get('profit')}"
+        )
+    else:
+        pos_field = "无持仓"
+
+    bid1 = fmt_price(ev.get("bid1")) if ev else "--"
+    ask1 = fmt_price(ev.get("ask1")) if ev else "--"
+
+    fields = {
+        "多头触发": fmt_price(long_line),
+        "空头触发": fmt_price(short_line),
+        "距离最近触发": dist_text,
+        "日内振幅 / 几何上限": f"{fmt_price(amp)} / {fmt_price(geom)}",
+        "持仓 / 止损 / 止盈": pos_field,
+        "最后报价 (买一/卖一)": f"{fmt_price(last_val)} ({bid1} / {ask1})",
+    }
+
+    lines: list[str] = [format_reason_text(reason)]
+    if pos:
+        lines.append(
+            f"峰值浮盈: {fmt_price(pos.get('peak'))} 点 | "
+            f"80%保护: {'已激活' if pos.get('protected') else '未激活'} | "
+            f"半仓阶段: {pos.get('half_stage', 0)}"
+        )
+    if st.get("day_stop"):
+        lines.append(f"当日停开原因: {st.get('day_stop_reason') or '已触发当日风控停开'}")
+    lines.append(
+        f"当日报单: {st.get('daily_orders_count', 0)} 笔 | "
+        f"净亏: {st.get('net_loss', '0')} 点 | 连损: {st.get('stop_streak', 0)}"
+    )
+
+    return SelectedExplanationView(
+        contract_id=cid,
+        candle_title=f"{cid}  {spec.get('name', '')}",
+        status_text=f"{cid} · {badge_text}",
+        status_tone=tone,
+        fields=fields,
+        reason_text="\n".join(lines),
+    )
+
+
+def derive_strategy_state_rows(
+    symbols: Sequence[Mapping[str, Any]],
+    latest_events: Mapping[str, Mapping[str, Any]],
+    saved_states: Mapping[str, Mapping[str, Any]],
+) -> list[tuple[str, ...]]:
+    """Derive table rows for the Strategy Engine StateStore table."""
+    rows: list[tuple[str, ...]] = []
+    for s in symbols:
+        cid = resolve_contract_id(dict(s))
+        ev = latest_events.get(cid)
+        st = (ev.get("strategy_state") if ev else None) or saved_states.get(cid) or {}
+        pos = st.get("position")
+        if pos:
+            side_cn = "多" if pos.get("direction") == "LONG" else "空"
+            pos_txt = f"{side_cn} {pos.get('owned', 0)} 手"
+            theory_txt = fmt_price(pos.get("theory"))
+            sl_tp_txt = f"止损 {pos.get('stop')} / 止盈 {pos.get('profit')}"
+            peak_txt = fmt_price(pos.get("peak"))
+            prot_txt = f"{'已激活' if pos.get('protected') else '未激活'} / 阶段{pos.get('half_stage', 0)}"
+        else:
+            pos_txt = "空仓"
+            theory_txt = "--"
+            sl_tp_txt = "--"
+            peak_txt = "--"
+            prot_txt = "--"
+        loss_txt = f"{st.get('net_loss', '0')} / 连损{st.get('stop_streak', 0)}"
+        stop_txt = (
+            f"停开 ({st.get('day_stop_reason') or '触发日停'})"
+            if st.get("day_stop")
+            else "正常"
+        )
+        rows.append((cid, pos_txt, theory_txt, sl_tp_txt, peak_txt, prot_txt, loss_txt, stop_txt))
+    return rows
+
+
+def derive_session_rows(
+    symbols: Sequence[Mapping[str, Any]],
+    now_bj: datetime,
+    *,
+    calendar: TradingCalendar | None = None,
+) -> list[tuple[str, ...]]:
+    """Derive trading session table rows for configured symbols."""
+    rows: list[tuple[str, ...]] = []
+    for s in symbols:
+        cid = resolve_contract_id(dict(s))
+        try:
+            sess = resolve_session_window(cid, now_bj, calendar=calendar)
+            open_str = datetime.fromisoformat(sess.session_open).strftime("%m-%d %H:%M")
+            close_str = datetime.fromisoformat(sess.session_close).strftime("%m-%d %H:%M")
+            rows.append(
+                (
+                    str(s.get("name", "")),
+                    cid,
+                    sess.trading_day,
+                    open_str,
+                    close_str,
+                    "是 (日盘)" if sess.force_close_at_end else "否 (夜盘)",
+                )
+            )
+        except Exception as exc:
+            rows.append((str(s.get("name", "")), cid, "--", "--", "--", f"错误: {exc}"))
+    return rows
+
+
+def derive_diagnostics_rows(
+    *,
+    status: BridgeStatus,
+    report: AccountConnectionReport | None,
+    config: Mapping[str, Any],
+    calendar_diagnostic: str,
+    last_feed_status: Mapping[str, Any],
+) -> list[tuple[str, str]]:
+    """Derive key-value rows for the Diagnostics table."""
+    wh6_cfg = (config.get("bridges") or {}).get("wh6") or {}
+
+    if report is not None:
+        acct_state_text = ACCOUNT_STATE_LABELS.get(report.state, report.state.value)
+        acct_detail_text = report.message or "--"
+        proc_text = "运行中" if report.process_running else "未运行"
+        if not report.account_window_open:
+            win_text = "未打开"
+        elif report.account_window_minimized:
+            win_text = "已最小化 (请还原)"
+        else:
+            win_text = "已打开且可读"
+        read_text = (
+            f"资金:{'✓' if report.funds_readable else '✕'} | "
+            f"持仓:{'✓' if report.positions_readable else '✕'} | "
+            f"委托:{'✓' if report.orders_readable else '✕'}"
+        )
+        if report.expected_account:
+            match_text = (
+                "匹配"
+                if report.state != AccountConnectionState.ACCOUNT_MISMATCH and report.account_connected
+                else ("不匹配" if report.state == AccountConnectionState.ACCOUNT_MISMATCH else "待登录后校验")
+            )
+        else:
+            match_text = "未配置预期账号"
+        acct_id_text = report.account_id or status.account_id or "--"
+    else:
+        acct_state_text = "待检测"
+        acct_detail_text = "--"
+        proc_text = "--"
+        win_text = "--"
+        read_text = "--"
+        match_text = "--"
+        acct_id_text = status.account_id or "--"
+
+    return [
+        ("用户账户连接状态", acct_state_text),
+        ("账户检测说明", acct_detail_text),
+        ("当前登录账号", acct_id_text),
+        ("预期账号校验", match_text),
+        ("终端进程状态", proc_text),
+        ("账户大窗口状态", win_text),
+        ("账户数据可读性", read_text),
+        ("Bridge 类型", status.bridge_name),
+        ("Bridge 连接状态", f"{'已连接' if status.connected else '未连接'} (ready={status.ready})"),
+        ("执行模式", "实单执行 (LIVE)"),
+        ("行情前置 (ctp_front)", str(config.get("ctp_front", "--"))),
+        ("Broker ID", str(config.get("broker_id", "--"))),
+        ("状态文件 (state_file)", str(config.get("state_file", ".local/wh6-bridge/state.json"))),
+        ("交易日历状态", calendar_diagnostic),
+        ("行情引擎状态", str(last_feed_status)),
+        ("WH6 自动恢复配置", json.dumps(wh6_cfg.get("recovery", {}), ensure_ascii=False)),
+    ]
+
+
+def derive_position_rows(snapshot: AccountSnapshot) -> list[tuple[str, ...]] | None:
+    if snapshot.positions is None:
+        return None
+    return [
+        (
+            pos.contract,
+            pos.direction,
+            str(pos.total_qty),
+            str(pos.today_qty),
+            str(pos.yesterday_qty),
+            str(pos.avg_price or "--"),
+        )
+        for pos in snapshot.positions
+    ]
+
+
+def derive_order_rows(snapshot: AccountSnapshot) -> list[tuple[str, ...]] | None:
+    if snapshot.orders is None:
+        return None
+    return [
+        (
+            order.submitted_at or "--",
+            order.contract,
+            order.status.value,
+            order.side,
+            order.offset,
+            str(order.price or "--"),
+            f"{order.quantity}/{order.filled_quantity}",
+            order.order_id,
+        )
+        for order in snapshot.orders
+    ]
+
+
+def derive_trade_rows(snapshot: AccountSnapshot) -> list[tuple[str, ...]] | None:
+    if snapshot.trades is None:
+        return None
+    return [
+        (
+            tr.traded_at or "--",
+            tr.contract,
+            tr.side,
+            tr.offset,
+            str(tr.price),
+            str(tr.quantity),
+            tr.trade_id,
+        )
+        for tr in snapshot.trades
+    ]

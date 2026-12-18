@@ -22,12 +22,12 @@ from PySide6.QtWidgets import (
 )
 
 from strategy_core.runtime import default_trade_settings
-
-
-class _ValidationError(ValueError):
-    def __init__(self, key: str, message: str) -> None:
-        super().__init__(message)
-        self.key = key
+from workbench.services.params_schema import (
+    ParamValidationError as _ValidationError,
+    compute_dependent_enabled_map,
+    diff_trade_settings,
+    validate_trade_settings,
+)
 
 
 class _SectionCard(QFrame):
@@ -590,18 +590,11 @@ class StrategyParametersPanel(QWidget):
             enabled = chk.isChecked()
             for w in widgets:
                 w.setEnabled(enabled)
-        if "half_close_enabled" in self.parameter_switches and "half_stage2" in self.parameter_switches:
-            stage2_ready = (
-                self.parameter_switches["half_close_enabled"].isChecked()
-                and self.parameter_switches["half_stage2"].isChecked()
-            )
-            self.parameter_fields["half_stage2_trigger_ratio"].setEnabled(stage2_ready)
-        if "first_minute_observation_seconds" in self.parameter_fields:
-            obs_ready = (
-                self.parameter_switches["first_minute_jump_block_enabled"].isChecked()
-                or self.parameter_switches["first_minute_hysteresis_enabled"].isChecked()
-            )
-            self.parameter_fields["first_minute_observation_seconds"].setEnabled(obs_ready)
+        switches = {k: bool(chk.isChecked()) for k, chk in self.parameter_switches.items()}
+        for field_key, enabled in compute_dependent_enabled_map(switches).items():
+            widget = self.parameter_fields.get(field_key)
+            if widget is not None:
+                widget.setEnabled(enabled)
 
     def _on_switch_toggled(self) -> None:
         if self._loading:
@@ -624,49 +617,22 @@ class StrategyParametersPanel(QWidget):
             widget.style().unpolish(widget)
             widget.style().polish(widget)
 
-    def _parse_field(self, key: str) -> Any:
-        kind = self._field_types[key]
-        label = self._field_labels[key]
-        raw = self.parameter_fields[key].text().strip()
-        if kind == "int":
-            try:
-                val = int(raw)
-            except ValueError:
-                raise _ValidationError(key, f"「{label}」必须为非负整数") from None
-            if val < 0:
-                raise _ValidationError(key, f"「{label}」不能为负数")
-            return val
-        if kind in {"decimal", "ratio"}:
-            try:
-                dec = Decimal(raw)
-            except (InvalidOperation, ValueError):
-                raise _ValidationError(key, f"「{label}」必须为有效数字") from None
-            if not dec.is_finite() or dec < 0:
-                raise _ValidationError(key, f"「{label}」必须为非负数字")
-            if kind == "ratio" and dec > 1:
-                raise _ValidationError(key, f"「{label}」为比例值，必须在 0 到 1 之间")
-            return format(dec.normalize(), "f") if dec != 0 else "0"
-        return raw
-
     def collect_settings(self) -> dict[str, Any]:
         """Validate and return a clean trade dict."""
-        result = dict(self._baseline)
-        for key in self.parameter_fields:
-            result[key] = self._parse_field(key)
-        for key, chk in self.parameter_switches.items():
-            result[key] = bool(chk.isChecked())
-        return result
+        return validate_trade_settings(
+            raw_fields={k: edit.text() for k, edit in self.parameter_fields.items()},
+            raw_switches={k: bool(chk.isChecked()) for k, chk in self.parameter_switches.items()},
+            field_types=self._field_types,
+            field_labels=self._field_labels,
+            baseline=self._baseline,
+        )
 
     def _changed_keys(self) -> list[str]:
-        changed: list[str] = []
-        for key, edit in self.parameter_fields.items():
-            base_val = self._baseline.get(key, "")
-            if edit.text().strip() != str(base_val):
-                changed.append(key)
-        for key, chk in self.parameter_switches.items():
-            if bool(chk.isChecked()) != bool(self._baseline.get(key, False)):
-                changed.append(key)
-        return changed
+        return diff_trade_settings(
+            raw_fields={k: edit.text() for k, edit in self.parameter_fields.items()},
+            raw_switches={k: bool(chk.isChecked()) for k, chk in self.parameter_switches.items()},
+            baseline=self._baseline,
+        )
 
     def _refresh_dirty_state(self) -> None:
         changed = self._changed_keys()

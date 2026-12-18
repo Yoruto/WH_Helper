@@ -1,0 +1,335 @@
+"""Engine & background worker lifecycle controller (calendar, QThread workers, safe shutdown)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import threading
+from typing import Any, Mapping
+
+from PySide6.QtCore import QObject, QThread, Signal
+
+from contracts import BridgeError, MarketFeed, TradingBridge
+from strategy_core.runtime import MultiSymbolRunner
+from strategy_core.scheduling import TradingCalendar
+from workbench.services.account_service import AccountService
+from workbench.services.models import ShutdownResult
+
+
+def invalid_calendar_sentinel() -> TradingCalendar:
+    """Return an incomplete fail-closed sentinel calendar when configured calendar fails to load."""
+    return TradingCalendar.from_record(
+        {
+            "schema_version": "TRADING_CALENDAR/1",
+            "calendar_id": "configured-calendar-load-failed",
+            "calendar_version": "invalid",
+            "complete": False,
+            "coverage_from_utc": "2000-01-01T00:00:00Z",
+            "coverage_to_utc": "2000-01-02T00:00:00Z",
+            "contracts": [],
+        }
+    )
+
+
+def load_trading_calendar(
+    config: Mapping[str, Any],
+    config_path: Path,
+    *,
+    injected_calendar: TradingCalendar | None = None,
+) -> tuple[TradingCalendar | None, str, bool]:
+    """Load configured TradingCalendar with fail-closed sentinel and diagnostic summary."""
+    if injected_calendar is not None:
+        diag = (
+            f"外部注入: {injected_calendar.calendar_id} "
+            f"({injected_calendar.calendar_version}, complete={injected_calendar.is_complete})"
+        )
+        return injected_calendar, diag, False
+
+    cal_file = config.get("calendar_file")
+    if not cal_file:
+        return None, "未配置 (使用默认中国期货时段)", False
+
+    path = Path(str(cal_file))
+    if not path.is_absolute():
+        path = (config_path.parent / path).resolve()
+    if not path.exists():
+        return invalid_calendar_sentinel(), f"加载失败: 文件不存在 ({path})", True
+
+    try:
+        record = json.loads(path.read_text(encoding="utf-8-sig"))
+        cal = TradingCalendar.from_record(record)
+        diag = f"已加载: {cal.calendar_id} ({cal.calendar_version}, complete={cal.is_complete})"
+        return cal, diag, False
+    except Exception as exc:
+        return invalid_calendar_sentinel(), f"加载失败: {exc} ({path})", True
+
+
+class AccountRefreshWorker(QThread):
+    """Fetch account snapshot and user account connection status off the Qt main thread."""
+
+    snapshot_ready = Signal(object, object, object)
+    refresh_failed = Signal(str, object, object)
+
+    def __init__(self, bridge: TradingBridge) -> None:
+        super().__init__()
+        self._service = AccountService(bridge)
+
+    def run(self) -> None:
+        outcome = self._service.fetch_snapshot()
+        if outcome.skipped:
+            return
+        if outcome.ok and outcome.snapshot is not None:
+            self.snapshot_ready.emit(outcome.snapshot, outcome.status, outcome.report)
+        else:
+            self.refresh_failed.emit(
+                outcome.error or outcome.report.message,
+                outcome.status,
+                outcome.report,
+            )
+
+
+class EngineWorker(QThread):
+    """Background worker driving MultiSymbolRunner."""
+
+    tick_events = Signal(list)
+    feed_status = Signal(dict)
+    log_line = Signal(str)
+    stopped_cleanly = Signal()
+
+    def __init__(
+        self,
+        config: Mapping[str, Any],
+        *,
+        bridge: TradingBridge,
+        market_feed: MarketFeed | None = None,
+        calendar: TradingCalendar | None = None,
+    ) -> None:
+        super().__init__()
+        # Copy immutable snapshots so UI edits never race with the strategy thread.
+        self.config = {
+            **config,
+            "symbols": [dict(s) for s in config.get("symbols", [])],
+            "trade": dict(config.get("trade", {})),
+        }
+        self.bridge = bridge
+        self.market_feed = market_feed
+        self.calendar = calendar
+        self._stop_flag = False
+        self._runner_lock = threading.Lock()
+        self._runner: MultiSymbolRunner | None = None
+        self._staged_trade: dict[str, Any] | None = None
+
+    def request_stop(self) -> None:
+        self._stop_flag = True
+
+    def update_trade_settings(self, new_trade: dict[str, Any]) -> None:
+        """Atomically deliver a fresh trade settings snapshot to the running runner."""
+        snap = dict(new_trade)
+        with self._runner_lock:
+            if self._runner is not None:
+                self._runner.update_settings(snap)
+            else:
+                self._staged_trade = snap
+
+    def run(self) -> None:
+        runner: MultiSymbolRunner | None = None
+        try:
+            with self._runner_lock:
+                initial_trade = dict(self._staged_trade or self.config["trade"])
+                self._staged_trade = None
+            runner = MultiSymbolRunner(
+                ctp_front=self.config.get("ctp_front", "tcp://182.254.243.31:30011"),
+                symbols=self.config["symbols"],
+                settings=initial_trade,
+                bridge=self.bridge,
+                market_feed=self.market_feed,
+                calendar=self.calendar,
+                state_path=self.config.get("state_file", ".local/wh6-bridge/state.json"),
+                broker_id=self.config.get("broker_id", "9999"),
+            )
+            with self._runner_lock:
+                self._runner = runner
+                if self._staged_trade is not None:
+                    runner.update_settings(self._staged_trade)
+                    self._staged_trade = None
+            status = self.bridge.get_status()
+            self.log_line.emit(
+                f"启动策略引擎: bridge={status.bridge_name} | account={status.account_id or '--'} | "
+                f"mode=LIVE | feed={runner.ctp_front}"
+            )
+            runner.start()
+            last_status = 0.0
+            last_bridge_warn = 0.0
+            while not self._stop_flag:
+                try:
+                    events = runner.step()
+                except BridgeError as exc:
+                    now = datetime.now().timestamp()
+                    if now - last_bridge_warn >= 5.0:
+                        last_bridge_warn = now
+                        self.log_line.emit(f"[WARN] Bridge 暂不可用，等待恢复: {exc}")
+                    self.msleep(1000)
+                    continue
+                if events:
+                    self.tick_events.emit(events)
+                now = datetime.now().timestamp()
+                if now - last_status >= 1.0:
+                    last_status = now
+                    self.feed_status.emit(runner.client.status())
+                self.msleep(100)
+        except Exception as exc:
+            self.log_line.emit(f"[ERROR] 引擎异常退出: {exc}")
+        finally:
+            with self._runner_lock:
+                self._runner = None
+            if runner is not None:
+                try:
+                    runner.stop()
+                except Exception as exc:
+                    self.log_line.emit(f"[WARN] 停止引擎时发生异常: {exc}")
+            self.feed_status.emit({"state": "STOPPED"})
+            self.log_line.emit("行情与策略引擎已停止")
+            self.stopped_cleanly.emit()
+
+
+class WorkbenchEngineController(QObject):
+    """Coordinates EngineWorker, AccountRefreshWorker, calendar loading, and safe deferred shutdown."""
+
+    tick_events = Signal(list)
+    feed_status = Signal(dict)
+    log_line = Signal(str)
+    engine_stopped = Signal()
+    account_snapshot_ready = Signal(object, object, object)
+    account_refresh_failed = Signal(str, object, object)
+    deferred_close_ready = Signal()
+
+    def __init__(
+        self,
+        config: Mapping[str, Any],
+        config_path: Path,
+        *,
+        market_feed: MarketFeed | None = None,
+        calendar: TradingCalendar | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.market_feed = market_feed
+        self.calendar, self.calendar_diagnostic, self.calendar_load_failed = load_trading_calendar(
+            config,
+            config_path,
+            injected_calendar=calendar,
+        )
+        self.engine_worker: EngineWorker | None = None
+        self.account_worker: AccountRefreshWorker | None = None
+        self.closing_pending: bool = False
+        self.close_account_wait_ms: int = 2000
+        self.close_worker_wait_ms: int = 5000
+        self._deferred_close_connected: set[int] = set()
+
+    def is_running(self) -> bool:
+        return self.engine_worker is not None and self.engine_worker.isRunning()
+
+    def start_engine(self, config: Mapping[str, Any], *, bridge: TradingBridge) -> bool:
+        if self.is_running():
+            return False
+        worker = EngineWorker(
+            config,
+            bridge=bridge,
+            market_feed=self.market_feed,
+            calendar=self.calendar,
+        )
+        worker.tick_events.connect(self.tick_events)
+        worker.feed_status.connect(self.feed_status)
+        worker.log_line.connect(self.log_line)
+        worker.stopped_cleanly.connect(self.engine_stopped)
+        self.engine_worker = worker
+        worker.start()
+        return True
+
+    def stop_engine(self) -> bool:
+        if self.engine_worker is None:
+            return False
+        self.engine_worker.request_stop()
+        return True
+
+    def update_trade_settings(self, snapshot: dict[str, Any]) -> None:
+        if self.engine_worker is not None and hasattr(self.engine_worker, "update_trade_settings"):
+            self.engine_worker.update_trade_settings(snapshot)
+
+    def schedule_account_refresh(self, bridge: TradingBridge) -> bool:
+        if self.account_worker is not None and self.account_worker.isRunning():
+            return False
+        worker = AccountRefreshWorker(bridge)
+        worker.snapshot_ready.connect(self.account_snapshot_ready)
+        worker.refresh_failed.connect(self.account_refresh_failed)
+        self.account_worker = worker
+        worker.start()
+        return True
+
+    def _on_pending_close_thread_finished(self) -> None:
+        if not self.closing_pending:
+            return
+        acct_running = self.account_worker is not None and self.account_worker.isRunning()
+        worker_running = self.engine_worker is not None and self.engine_worker.isRunning()
+        if not acct_running and not worker_running:
+            self.deferred_close_ready.emit()
+
+    def _connect_deferred_close(self, thread_obj: Any) -> None:
+        if thread_obj is None or not hasattr(thread_obj, "finished"):
+            return
+        tid = id(thread_obj)
+        if tid in self._deferred_close_connected:
+            return
+        try:
+            thread_obj.finished.connect(self._on_pending_close_thread_finished)
+            self._deferred_close_connected.add(tid)
+        except Exception:
+            pass
+
+    def request_shutdown(self, bridge: TradingBridge) -> ShutdownResult:
+        """Stop workers and disconnect bridge safely; defer close if any thread/watchdog times out."""
+        account_stopped = True
+        if self.account_worker is not None and self.account_worker.isRunning():
+            account_stopped = (
+                bool(self.account_worker.wait(self.close_account_wait_ms))
+                and not self.account_worker.isRunning()
+            )
+
+        worker_stopped = True
+        if self.engine_worker is not None and self.engine_worker.isRunning():
+            self.engine_worker.request_stop()
+            worker_stopped = (
+                bool(self.engine_worker.wait(self.close_worker_wait_ms))
+                and not self.engine_worker.isRunning()
+            )
+
+        bridge_stopped = True
+        if account_stopped and worker_stopped:
+            disc_res = bridge.disconnect()
+            bridge_stopped = disc_res is not False
+        else:
+            bridge_stopped = False
+            stop_wd = getattr(bridge, "stop_watchdog", None)
+            if callable(stop_wd):
+                stop_wd()
+
+        if account_stopped and worker_stopped and bridge_stopped:
+            self.closing_pending = False
+            return ShutdownResult(completed=True)
+
+        self.closing_pending = True
+        pending_parts: list[str] = []
+        if not account_stopped:
+            pending_parts.append("账户刷新线程")
+            self._connect_deferred_close(self.account_worker)
+        if not worker_stopped:
+            pending_parts.append("策略引擎线程")
+            self._connect_deferred_close(self.engine_worker)
+        if account_stopped and worker_stopped and not bridge_stopped:
+            pending_parts.append("Bridge/Watchdog")
+        msg = (
+            f"[WARN] 停止超时，以下后台任务尚未退出 ({', '.join(pending_parts)})；"
+            "已延迟关闭窗口并保留引用，待阻塞解除后将自动完成退出"
+        )
+        return ShutdownResult(completed=False, pending_parts=tuple(pending_parts), message=msg)
