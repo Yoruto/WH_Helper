@@ -212,6 +212,7 @@ class Fix04UnifiedOrderStatusParsingTests(unittest.TestCase):
                 with (
                     patch.object(executor, "_prepare", return_value=(1001, 2000, snap)),
                     patch("bridges.wh6.executor._select_list_row", return_value=True),
+                    patch("bridges.wh6.executor._read_selected_list_row", return_value={"合同号": "C-9"}),
                     patch("bridges.wh6.executor._find_child_by_aid", return_value=5555),
                     patch("bridges.wh6.executor._click_hwnd"),
                     patch("bridges.wh6.executor.collect_dialogs", return_value=[]),
@@ -221,8 +222,8 @@ class Fix04UnifiedOrderStatusParsingTests(unittest.TestCase):
                 ):
                     res = executor._cancel_order_locked("C-9", dry_run=False)
                 self.assertFalse(res.ok)
-                self.assertNotEqual(res.reason, "CANCELED")
-                self.assertFalse(res.reason.startswith("FILLED"))
+                self.assertEqual(res.reason, "UNKNOWN")
+                self.assertFalse(res.definitely_not_sent)
 
     def test_bridge_cancel_status_does_not_assume_submitted_when_unreadable(self) -> None:
         status, cancel_state = WH6Bridge._map_cancel_status(

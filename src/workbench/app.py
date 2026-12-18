@@ -131,6 +131,7 @@ class StrategyWorkbench(QMainWindow):
         self._engine_ctrl.account_snapshot_ready.connect(self._apply_account_snapshot)
         self._engine_ctrl.account_refresh_failed.connect(self._on_account_refresh_failed)
         self._engine_ctrl.deferred_close_ready.connect(self.close)
+        self._engine_ctrl.deferred_close_failed.connect(self._on_deferred_close_failed)
 
         self._latest_snapshot: AccountSnapshot | None = None
         self._latest_account_report: AccountConnectionReport | None = None
@@ -161,6 +162,7 @@ class StrategyWorkbench(QMainWindow):
             if self._custom_bridge
             else (bridge_name or self.config.get("bridge", "wh6"))
         )
+        self._config_service.active_bridge_name = str(resolved_bridge_name).strip().lower()
         self._build_ui(default_bridge=resolved_bridge_name)
         self._apply_initial_geometry()
         self._load_saved_states()
@@ -666,19 +668,48 @@ class StrategyWorkbench(QMainWindow):
             self.edit_symbol(cid, updated)
 
     # --- Bridge, account & engine orchestration ---
+    def _restore_bridge_combo(self, bridge_name: str) -> None:
+        self.bridge_combo.blockSignals(True)
+        try:
+            idx = self.bridge_combo.findText(bridge_name)
+            if idx >= 0:
+                self.bridge_combo.setCurrentIndex(idx)
+        finally:
+            self.bridge_combo.blockSignals(False)
+
     def _on_bridge_changed(self, bridge_name: str) -> None:
         if self._custom_bridge:
             return
+        prev_bridge_name = self._config_service.active_bridge_name
+        if self._engine_ctrl.has_active_threads() or self._engine_ctrl.closing_pending:
+            self._restore_bridge_combo(prev_bridge_name)
+            self.append_log("[WARN] 策略引擎或后台刷新线程尚未退出，禁止切换 Bridge")
+            if self._is_interactive_ui(None):
+                QMessageBox.warning(self, "禁止切换", "请先等待策略与后台线程完全退出后再切换 Bridge。")
+            return
+        try:
+            self._account_service.switch_bridge(
+                bridge_name,
+                self.config,
+                pid=self.pid,
+                base_dir=self._config_service.base_dir,
+            )
+        except Exception as exc:
+            self._restore_bridge_combo(prev_bridge_name)
+            self.append_log(f"[ERROR] 切换 Bridge 失败: {exc}")
+            return
+        self._config_service.active_bridge_name = bridge_name.strip().lower()
         self._latest_snapshot = None
         self._latest_account_report = None
         self._last_account_state = None
-        self._account_service.switch_bridge(
-            bridge_name,
-            self.config,
-            pid=self.pid,
-            base_dir=self._config_service.base_dir,
+        self._latest_events.clear()
+        self._latest_warnings.clear()
+        self._last_logged_warnings.clear()
+        self.append_log(
+            f"切换 Bridge -> {bridge_name} (实单执行 | 状态文件: {self._config_service.state_file_path()})"
         )
-        self.append_log(f"切换 Bridge -> {bridge_name} (实单执行)")
+        self._load_saved_states()
+        self._populate_symbols_table()
         self.refresh_account_snapshot()
         self._refresh_diagnostics()
 
@@ -826,12 +857,17 @@ class StrategyWorkbench(QMainWindow):
             self._refresh_diagnostics()
         return res.ok
 
+    def _on_deferred_close_failed(self, message: str) -> None:
+        self._record_important_event("系统", message)
+        if self._is_interactive_ui(None):
+            QMessageBox.warning(self, "延迟退出仍受阻", message)
+
     def _on_engine_bridge_error(self, message: str) -> None:
         self._record_important_event("系统", f"Bridge 异常暂停/不可用: {message}")
         self._refresh_diagnostics()
 
     def start_engine(self, *, interactive: bool | None = None) -> bool:
-        if self._engine_ctrl.is_running():
+        if self._engine_ctrl.is_running() or self._engine_ctrl.closing_pending:
             return False
         report = self.check_account_connection(attempt_connect=True, blocking=True)
         gate = evaluate_start_gate(report)
@@ -841,6 +877,21 @@ class StrategyWorkbench(QMainWindow):
             self._record_important_event("系统", gate.event_text)
             if show_dialogs:
                 QMessageBox.warning(self, gate.title, gate.message)
+            self._refresh_alert_banner()
+            return False
+
+        # FIX-R07 / RR11: Refuse starting when out-of-list symbols have active positions/orders/pending states
+        unmanaged = self._config_service.find_unmanaged_active_symbols(self._latest_snapshot)
+        if unmanaged:
+            summary = "、".join(unmanaged)
+            msg = (
+                f"检测到当前合约清单之外存在活动持仓/挂单/未确认状态：{summary}。\n\n"
+                "为防止切换日夜盘或合约清单后失管，已拒绝启动策略；请切回原清单或先平仓/撤单确认后再启动。"
+            )
+            self.append_log(f"[ERROR] 拒绝启动（清单外存在活动状态）: {summary}")
+            self._record_important_event("系统", f"启动被拦截 (清单外活动状态): {summary}")
+            if show_dialogs:
+                QMessageBox.warning(self, "清单外存在活动状态", msg)
             self._refresh_alert_banner()
             return False
 
@@ -917,7 +968,13 @@ class StrategyWorkbench(QMainWindow):
                     warn_text = ", ".join(warns)
                     self.append_log(f"[WARN] [{cid}] 状态协调告警: {warn_text}")
                     if any(
-                        w.startswith(("UNTRACKED_POS:", "PENDING_AMBIGUOUS:", "PENDING_UNCONFIRMED:", "PENDING_UNKNOWN:"))
+                        w.startswith((
+                            "UNTRACKED_POS:",
+                            "PENDING_AMBIGUOUS:",
+                            "PENDING_UNCONFIRMED:",
+                            "PENDING_UNKNOWN:",
+                            "STATE_PERSIST_FAILED:",
+                        ))
                         for w in warns
                     ):
                         self._record_important_event(cid, f"协调告警: {warn_text}")

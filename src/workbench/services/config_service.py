@@ -13,6 +13,7 @@ from contracts import (
     TradingBridge,
     is_terminal_order_status,
     load_app_config,
+    resolve_bridge_state_path,
     save_runtime_config,
     save_symbols_config,
     save_trade_config,
@@ -31,6 +32,7 @@ class WorkbenchConfigService:
         config_path: str | Path | None = None,
         *,
         symbols_path: str | Path | None = None,
+        bridge_name: str | None = None,
     ) -> None:
         self.loaded: LoadedConfig = load_app_config(
             config_path,
@@ -41,6 +43,9 @@ class WorkbenchConfigService:
         self.config: dict[str, Any] = self.loaded.config
         self.config.setdefault("trade", {})
         self.config.setdefault("symbols", [])
+        self.active_bridge_name: str = str(
+            bridge_name or self.config.get("bridge") or "wh6"
+        ).strip().lower()
 
     @property
     def symbols(self) -> list[dict[str, Any]]:
@@ -50,8 +55,53 @@ class WorkbenchConfigService:
     def trade_settings(self) -> dict[str, Any]:
         return self.config.setdefault("trade", {})
 
-    def state_file_path(self) -> Path:
-        return self.loaded.resolve_path(self.config.get("state_file", ".local/wh6-bridge/state.json"))
+    def state_file_path(self, bridge_name: str | None = None) -> Path:
+        return resolve_bridge_state_path(
+            self.config,
+            bridge_name or self.active_bridge_name,
+            base=self.base_dir,
+        )
+
+    def find_unmanaged_active_symbols(
+        self,
+        latest_snapshot: AccountSnapshot | None = None,
+        *,
+        bridge_name: str | None = None,
+    ) -> list[str]:
+        """Detect active positions/orders/pending states outside the current configured symbols list (RR11)."""
+        configured = {resolve_contract_id(s).strip().upper() for s in self.symbols}
+        issues: list[str] = []
+        seen: set[str] = set()
+
+        def _add(contract: str, reason: str) -> None:
+            key = f"{contract.strip().upper()}:{reason}"
+            if key not in seen:
+                seen.add(key)
+                issues.append(f"{contract}({reason})")
+
+        saved = self.load_saved_states(bridge_name=bridge_name)
+        for cid, st in saved.items():
+            if not isinstance(st, dict):
+                continue
+            if cid.strip().upper() in configured:
+                continue
+            if st.get("position") is not None:
+                _add(cid, "状态文件持仓")
+            if st.get("pending_order") is not None:
+                _add(cid, "状态文件未终结/未确认委托")
+
+        if latest_snapshot is not None:
+            for pos in latest_snapshot.positions or []:
+                if pos.total_qty > 0 and pos.contract.strip().upper() not in configured:
+                    _add(pos.contract, f"账户持仓:{pos.direction}x{pos.total_qty}")
+            for order in latest_snapshot.orders or []:
+                if (
+                    not is_terminal_order_status(order.status)
+                    and order.contract.strip().upper() not in configured
+                ):
+                    _add(order.contract, f"账户活动委托:{order.order_id or order.status.value}")
+
+        return issues
 
     def _notify_bridge_map(self, bridge: TradingBridge | None) -> None:
         if bridge is not None:
@@ -86,9 +136,9 @@ class WorkbenchConfigService:
         self._notify_bridge_map(bridge)
         return snapshot
 
-    def load_saved_states(self) -> dict[str, dict[str, Any]]:
+    def load_saved_states(self, *, bridge_name: str | None = None) -> dict[str, dict[str, Any]]:
         """Load persisted per-symbol Strategy Core states from StateStore."""
-        state_file = self.state_file_path()
+        state_file = self.state_file_path(bridge_name=bridge_name)
         if not state_file.exists():
             return {}
         try:
@@ -100,6 +150,8 @@ class WorkbenchConfigService:
         self,
         contract_id: str,
         latest_snapshot: AccountSnapshot | None = None,
+        *,
+        bridge_name: str | None = None,
     ) -> bool:
         """Check whether a contract currently has an open position or non-terminal order."""
         target = contract_id.strip().upper()
@@ -110,7 +162,7 @@ class WorkbenchConfigService:
             for order in latest_snapshot.orders or []:
                 if order.contract.strip().upper() == target and not is_terminal_order_status(order.status):
                     return True
-        state_file = self.state_file_path()
+        state_file = self.state_file_path(bridge_name=bridge_name)
         if state_file.exists():
             saved = StateStore(state_file).load()
             sym_st = saved.get(contract_id) or next(

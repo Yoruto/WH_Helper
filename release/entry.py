@@ -25,7 +25,28 @@ def _ensure_src_on_path() -> None:
         sys.path.insert(0, src_dir)
 
 
-def _run_verify_runtime() -> int:
+def _emit_cli_json(payload: dict[str, Any], *, output_path: str | None = None, default_filename: str) -> None:
+    """Emit diagnostic JSON to stdout when attached/piped, and to file when requested or stdout is unavailable."""
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    target_path: Path | None = None
+    if output_path:
+        target_path = Path(output_path)
+    elif sys.stdout is None:
+        from contracts import resolve_app_path
+
+        target_path = resolve_app_path(f".local/{default_filename}")
+    if target_path is not None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(text + "\n", encoding="utf-8")
+    if sys.stdout is not None:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+        print(text, flush=True)
+
+
+def _run_verify_runtime(output_path: str | None = None) -> int:
     _ensure_src_on_path()
     from bridges.wh6.ui_tree import load_ui_map
     from contracts import app_root, bundle_root, default_config_path, is_frozen, load_app_config, load_build_info
@@ -80,12 +101,7 @@ def _run_verify_runtime() -> int:
         "checks": checks,
         "errors": errors,
     }
-    text = json.dumps(report, ensure_ascii=False, indent=2)
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
-    print(text)
+    _emit_cli_json(report, output_path=output_path, default_filename="verify_runtime_report.json")
     return 0 if not errors else 2
 
 
@@ -111,7 +127,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2) Self-check submode for portable package verification
     if args[:1] == ["--verify-runtime"]:
-        return _run_verify_runtime()
+        v_parser = argparse.ArgumentParser(prog="WH_Helper --verify-runtime")
+        v_parser.add_argument("--output", default=None, help="将自检 JSON 报告写入指定文件")
+        v_parsed = v_parser.parse_args(args[1:])
+        return _run_verify_runtime(output_path=v_parsed.output)
 
     # 3) Desktop Workbench GUI (default)
     _ensure_src_on_path()
@@ -122,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pid", type=int, default=None, help="WH6 模拟版进程 PID")
     parser.add_argument("--auto-start", action="store_true", help="启动工作台后自动检测账户并启动策略引擎")
     parser.add_argument("--smoke-test", action="store_true", help="离线加载并立即退出（仅用于打包验收）")
+    parser.add_argument("--output", default=None, help="将 --smoke-test 诊断 JSON 写入指定文件")
     parsed = parser.parse_args(args)
 
     try:
@@ -145,16 +165,16 @@ def main(argv: list[str] | None = None) -> int:
                 sym_count = len(win.config.get("symbols") or [])
                 if sym_count <= 0:
                     raise RuntimeError("配置中未加载到任何合约")
-                print(
-                    json.dumps(
-                        {
-                            "ok": True,
-                            "title": win.windowTitle(),
-                            "config_path": str(win.config_path),
-                            "symbols": sym_count,
-                        },
-                        ensure_ascii=False,
-                    )
+                _emit_cli_json(
+                    {
+                        "ok": True,
+                        "title": win.windowTitle(),
+                        "config_path": str(win.config_path),
+                        "symbols": sym_count,
+                        "state_file": str(win._config_service.state_file_path()),
+                    },
+                    output_path=parsed.output,
+                    default_filename="smoke_test_report.json",
                 )
             finally:
                 win.close()
@@ -169,8 +189,16 @@ def main(argv: list[str] | None = None) -> int:
             auto_start=parsed.auto_start,
         )
     except Exception as exc:
+        err_msg = f"[WH_Helper ERROR] {type(exc).__name__}: {exc}"
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or parsed.smoke_test:
-            print(f"[WH_Helper ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
+            if parsed.smoke_test:
+                _emit_cli_json(
+                    {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                    output_path=parsed.output,
+                    default_filename="smoke_test_report.json",
+                )
+            if sys.stderr is not None:
+                print(err_msg, file=sys.stderr, flush=True)
         else:
             try:
                 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -178,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
                 app = QApplication.instance() or QApplication([])
                 QMessageBox.critical(None, "WH_Helper 启动失败", f"{type(exc).__name__}: {exc}")
             except Exception:
-                print(f"[WH_Helper ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
+                if sys.stderr is not None:
+                    print(err_msg, file=sys.stderr, flush=True)
         return 2
 
 

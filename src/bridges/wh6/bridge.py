@@ -386,9 +386,13 @@ class WH6Bridge:
                 code="E_WH6_LOCK_TIMEOUT",
             )
 
-    def _handle_operation_timeout(self, op_name: str, elapsed: float) -> str:
-        """Isolate bridge when a UI operation hangs holding WH6_UI_LOCK so callers fail fast."""
-        reason = f"WH6 操作超时隔离 ({op_name}, {elapsed:.1f}s)，已暂停新委托等待协调与恢复"
+    def _isolate_send_uncertain(
+        self,
+        reason: str,
+        *,
+        action: str = "SEND_UNCERTAIN_ISOLATED",
+    ) -> None:
+        """Consistently pause and require manual reconciliation after uncertain send/cancel boundaries."""
         st = self._recovery.state
         st.healthy = False
         st.paused = True
@@ -397,8 +401,13 @@ class WH6Bridge:
         st.in_flight_uncertain = True
         st.paused_reason = reason
         st.last_error = reason
-        st.last_action = "OPERATION_TIMEOUT_ISOLATED"
+        st.last_action = action
         st.record_alert(reason)
+
+    def _handle_operation_timeout(self, op_name: str, elapsed: float) -> str:
+        """Isolate bridge when a UI operation hangs holding WH6_UI_LOCK so callers fail fast."""
+        reason = f"WH6 操作超时隔离 ({op_name}, {elapsed:.1f}s)，已暂停新委托等待协调与恢复"
+        self._isolate_send_uncertain(reason, action="OPERATION_TIMEOUT_ISOLATED")
         return "OPERATION_TIMEOUT_ISOLATED"
 
     def to_wh6_contract(self, contract: str) -> str:
@@ -858,7 +867,7 @@ class WH6Bridge:
                 kwargs: dict[str, Any] = {}
                 if "before_send_boundary" in sig.parameters:
                     kwargs["before_send_boundary"] = before_send_boundary
-                elif before_send_boundary is not None:
+                elif before_send_boundary is not None and not self.dry_run:
                     before_send_boundary({"known_ids": [], "unassigned_counts": {}})
                 if "check_execution_allowed" in sig.parameters and check_execution_allowed is not None:
                     kwargs["check_execution_allowed"] = check_execution_allowed
@@ -867,15 +876,10 @@ class WH6Bridge:
                 res: WH6ExecutionResult = executor.submit_order(wh6_intent, **kwargs)
             except WH6SafetyError as exc:
                 if getattr(exc, "send_possible", False):
-                    st = self._recovery.state
-                    st.in_flight_uncertain = True
-                    st.reconcile_required = True
-                    st.paused = True
-                    st.requires_manual = True
-                    st.healthy = False
-                    st.paused_reason = f"越过发送边界后异常，须核对委托状态: {exc}"
-                    st.last_error = str(exc)
-                    st.record_alert(st.paused_reason)
+                    self._isolate_send_uncertain(
+                        f"越过发送边界后异常，须核对委托状态: {exc}",
+                        action="SUBMIT_BOUNDARY_EXCEPTION",
+                    )
                     raise BridgeError(
                         str(exc),
                         code="E_WH6_SEND_UNCERTAIN",
@@ -887,14 +891,17 @@ class WH6Bridge:
                 was_timed_out = self._watchdog.mark_operation_end()
 
             if was_timed_out:
-                self._recovery.state.paused = True
-                self._recovery.state.reconcile_required = True
-                self._recovery.state.in_flight_uncertain = True
+                self._isolate_send_uncertain(
+                    f"下单操作超时返回 ({intent.contract})，须人工核对委托状态",
+                    action="OPERATION_TIMEOUT_ISOLATED",
+                )
 
             status = self._map_execution_status(res)
             if status == OrderStatus.UNKNOWN:
-                self._recovery.state.in_flight_uncertain = True
-                self._recovery.state.reconcile_required = True
+                self._isolate_send_uncertain(
+                    f"下单结果不确定 ({intent.contract}: {res.reason or 'UNKNOWN'})，已暂停新委托等待核对",
+                    action="SUBMIT_UNKNOWN_ISOLATED",
+                )
 
             order_id: str | None = None
             if res.reconciled_status and res.reconciled_status.startswith("ORDER:"):
@@ -903,6 +910,7 @@ class WH6Bridge:
                     order_id = parts[2].strip()
             raw_details: dict[str, Any] = {
                 "dry_run": res.dry_run,
+                "diagnostic_only": bool(res.dry_run),
                 "dialog_texts": res.dialog_texts,
                 "contract_readback": res.contract_readback,
                 "reconciled_status": res.reconciled_status,
@@ -927,7 +935,13 @@ class WH6Bridge:
         finally:
             self._ui_lock.release()
 
-    def cancel_order(self, order_id: str) -> ExecutionResult:
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        before_cancel_boundary: Callable[[], None] | None = None,
+        check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    ) -> ExecutionResult:
         if self._recovery.state.paused:
             raise BridgeError(
                 self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
@@ -944,11 +958,27 @@ class WH6Bridge:
             self._watchdog.mark_operation_start(f"cancel_order:{order_id}")
             was_timed_out = False
             try:
-                res = executor.cancel_order(order_id, dry_run=self.dry_run)
+                sig = inspect.signature(executor.cancel_order)
+                kwargs: dict[str, Any] = {"dry_run": self.dry_run}
+                if "check_execution_allowed" in sig.parameters:
+                    if check_execution_allowed is not None:
+                        kwargs["check_execution_allowed"] = check_execution_allowed
+                elif check_execution_allowed is not None:
+                    allowed, deny_reason = check_execution_allowed()
+                    if not allowed:
+                        raise WH6SafetyError(f"INTENT_EXPIRED:{deny_reason}", send_possible=False)
+                if "before_cancel_boundary" in sig.parameters:
+                    if before_cancel_boundary is not None:
+                        kwargs["before_cancel_boundary"] = before_cancel_boundary
+                elif before_cancel_boundary is not None and not self.dry_run:
+                    before_cancel_boundary()
+                res = executor.cancel_order(order_id, **kwargs)
             except WH6SafetyError as exc:
                 if getattr(exc, "send_possible", False):
-                    self._recovery.state.in_flight_uncertain = True
-                    self._recovery.state.reconcile_required = True
+                    self._isolate_send_uncertain(
+                        f"撤单越过发送边界后异常，须核对委托状态 ({order_id}): {exc}",
+                        action="CANCEL_BOUNDARY_EXCEPTION",
+                    )
                     raise BridgeError(
                         str(exc),
                         code="E_WH6_SEND_UNCERTAIN",
@@ -959,22 +989,39 @@ class WH6Bridge:
                 was_timed_out = self._watchdog.mark_operation_end()
 
             if was_timed_out:
-                self._recovery.state.paused = True
-                self._recovery.state.reconcile_required = True
-                self._recovery.state.in_flight_uncertain = True
+                self._isolate_send_uncertain(
+                    f"撤单操作超时返回 ({order_id})，须人工核对委托状态",
+                    action="OPERATION_TIMEOUT_ISOLATED",
+                )
 
             status, cancel_state = self._map_cancel_status(res)
+            definitely_not_sent = bool(getattr(res, "definitely_not_sent", False))
+            # FIX-R02: Truly uncertain cancel outcomes isolate consistently;
+            # normal in-flight CANCEL_REQUESTED, explicit terminal states, and provably definitely_not_sent do NOT pause.
+            if (
+                cancel_state == "UNKNOWN"
+                and not definitely_not_sent
+                and status not in {OrderStatus.CANCELED, OrderStatus.FILLED, OrderStatus.REJECTED, OrderStatus.DRY_RUN}
+            ):
+                self._isolate_send_uncertain(
+                    f"撤单结果不确定 ({order_id}: {res.reason or 'UNKNOWN'})，已暂停等待人工核对",
+                    action="CANCEL_UNKNOWN_ISOLATED",
+                )
+
             raw_details: dict[str, Any] = {
                 "dry_run": res.dry_run,
+                "diagnostic_only": bool(res.dry_run),
                 "dialog_texts": res.dialog_texts,
                 "reconciled_status": res.reconciled_status,
                 "filled_quantity": res.filled_quantity,
                 "cancel_state": cancel_state,
+                "definitely_not_sent": definitely_not_sent,
+                "send_possible": bool(getattr(res, "send_possible", False)),
             }
             if was_timed_out:
                 raw_details["timed_out_during_execution"] = True
             return ExecutionResult(
-                ok=(status == OrderStatus.CANCELED),
+                ok=(status == OrderStatus.CANCELED) or (res.dry_run and res.ok and status == OrderStatus.DRY_RUN),
                 status=status,
                 reason=res.reason,
                 order_id=order_id,
@@ -984,13 +1031,29 @@ class WH6Bridge:
             self._ui_lock.release()
 
     def get_watchlist(self) -> list[str]:
-        with self._ui_lock:
+        self._acquire_ui_lock_bounded("get_watchlist")
+        try:
             self._ensure_connected()
             return list(self._watchlist_cache)
+        finally:
+            self._ui_lock.release()
 
     def sync_watchlist(self, contracts: list[str]) -> WatchlistSyncResult:
-        with self._ui_lock:
+        if self._recovery.state.paused:
+            raise BridgeError(
+                self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
+                code="E_WH6_PAUSED",
+            )
+        self._acquire_ui_lock_bounded("sync_watchlist")
+        try:
+            if self._recovery.state.paused:
+                raise BridgeError(
+                    self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
+                    code="E_WH6_PAUSED",
+                )
             self._ensure_connected()
+            self._watchdog.mark_operation_start("sync_watchlist")
+            was_timed_out = False
             try:
                 res = sync_wh6_watchlist(
                     contracts,
@@ -999,16 +1062,28 @@ class WH6Bridge:
                 )
             except WH6SafetyError as exc:
                 raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
+            finally:
+                was_timed_out = self._watchdog.mark_operation_end()
+            if was_timed_out:
+                self._isolate_send_uncertain(
+                    "同步自选合约操作超时返回，已暂停等待确认",
+                    action="OPERATION_TIMEOUT_ISOLATED",
+                )
             for c in res.added:
                 if c not in self._watchlist_cache:
                     self._watchlist_cache.append(c)
             return res
+        finally:
+            self._ui_lock.release()
 
     @staticmethod
     def _map_cancel_status(res: WH6ExecutionResult) -> tuple[OrderStatus, str]:
-        """Distinguish CANCEL_REQUESTED / CANCELED / FILLED / UNKNOWN without assuming click == canceled."""
+        """Distinguish DRY_RUN / CANCEL_REQUESTED / CANCELED / FILLED / NOT_SENT / UNKNOWN without assuming click == canceled."""
         if res.dry_run and res.ok:
-            return OrderStatus.CANCELED, "CANCELED"
+            return OrderStatus.DRY_RUN, "DRY_RUN_VERIFIED"
+        reason_upper = (res.reason or "").upper()
+        if reason_upper.startswith("UNKNOWN"):
+            return OrderStatus.UNKNOWN, "UNKNOWN"
         if res.reconciled_status:
             mapped = map_wh6_order_status(res.reconciled_status)
             if mapped == OrderStatus.CANCELED:
@@ -1016,34 +1091,53 @@ class WH6Bridge:
             if mapped == OrderStatus.FILLED:
                 return OrderStatus.FILLED, "FILLED"
             if mapped == OrderStatus.REJECTED:
-                return OrderStatus.REJECTED, "UNKNOWN"
+                return OrderStatus.REJECTED, "REJECTED"
+            if getattr(res, "definitely_not_sent", False):
+                return mapped, "NOT_SENT"
             if res.reason == "CANCEL_REQUESTED":
                 return mapped, "CANCEL_REQUESTED"
-            return mapped, "UNKNOWN"
-        reason_upper = (res.reason or "").upper()
+            return OrderStatus.UNKNOWN, "UNKNOWN"
         if reason_upper.startswith("FILLED"):
             return OrderStatus.FILLED, "FILLED"
         if reason_upper == "CANCEL_REQUESTED":
             return OrderStatus.UNKNOWN, "CANCEL_REQUESTED"
         if res.ok and reason_upper in {"CANCELED", "CANCEL_CONFIRMED_NO_DIALOG"}:
             return OrderStatus.CANCELED, "CANCELED"
+        if getattr(res, "definitely_not_sent", False):
+            return OrderStatus.REJECTED, "NOT_SENT"
+        if reason_upper.startswith("CANCEL_REJECTED:"):
+            return OrderStatus.REJECTED, "REJECTED"
         return OrderStatus.UNKNOWN, "UNKNOWN"
 
     @staticmethod
     def _map_execution_status(res: WH6ExecutionResult) -> OrderStatus:
-        if res.dry_run and res.ok:
-            return OrderStatus.CANCELED
+        if res.dry_run:
+            if res.ok:
+                return OrderStatus.DRY_RUN
+            if getattr(res, "definitely_not_sent", False):
+                return OrderStatus.REJECTED
+            return OrderStatus.UNKNOWN
         if res.reconciled_status:
             if res.reconciled_status.startswith("REJECTED:"):
                 return OrderStatus.REJECTED
             if res.reconciled_status.startswith("UNKNOWN"):
                 return OrderStatus.UNKNOWN
+            if res.reconciled_status.startswith("ORDER:"):
+                parts = res.reconciled_status.split(":", 2)
+                raw_st = parts[1].strip() if len(parts) >= 2 else ""
+                order_id = parts[2].strip() if len(parts) >= 3 else ""
+                mapped = map_wh6_order_status(raw_st)
+                if mapped == OrderStatus.REJECTED:
+                    return OrderStatus.REJECTED
+                if not order_id or mapped == OrderStatus.UNKNOWN:
+                    return OrderStatus.UNKNOWN
+                return mapped
             return map_wh6_order_status(res.reconciled_status)
         if not res.ok:
             if getattr(res, "definitely_not_sent", False):
                 return OrderStatus.REJECTED
             reason = res.reason or ""
-            if reason.startswith(("REJECTED:", "PRE_SEND_REJECTED:", "DIALOG_MISMATCH", "NO_CONFIRM_BTN")):
+            if reason.startswith(("REJECTED:", "PRE_SEND_REJECTED:")):
                 return OrderStatus.REJECTED
             return OrderStatus.UNKNOWN
-        return OrderStatus.SUBMITTED
+        return OrderStatus.UNKNOWN

@@ -8,9 +8,9 @@ from pathlib import Path
 import threading
 from typing import Any, Mapping
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
-from contracts import BridgeError, MarketFeed, TradingBridge, resolve_app_path
+from contracts import BridgeError, MarketFeed, TradingBridge, resolve_app_path, resolve_bridge_state_path
 from strategy_core.runtime import MultiSymbolRunner
 from strategy_core.scheduling import TradingCalendar
 from workbench.services.account_service import AccountService
@@ -144,6 +144,7 @@ class EngineWorker(QThread):
             with self._runner_lock:
                 initial_trade = dict(self._staged_trade or self.config["trade"])
                 self._staged_trade = None
+            active_bridge_name = self.bridge.get_status().bridge_name
             runner = MultiSymbolRunner(
                 ctp_front=self.config.get("ctp_front", "tcp://182.254.243.31:30011"),
                 symbols=self.config["symbols"],
@@ -151,8 +152,9 @@ class EngineWorker(QThread):
                 bridge=self.bridge,
                 market_feed=self.market_feed,
                 calendar=self.calendar,
-                state_path=resolve_app_path(
-                    self.config.get("state_file", ".local/wh6-bridge/state.json"),
+                state_path=resolve_bridge_state_path(
+                    self.config,
+                    active_bridge_name,
                     base=self.base_dir,
                 ),
                 broker_id=self.config.get("broker_id", "9999"),
@@ -215,6 +217,7 @@ class WorkbenchEngineController(QObject):
     account_snapshot_ready = Signal(object, object, object)
     account_refresh_failed = Signal(str, object, object)
     deferred_close_ready = Signal()
+    deferred_close_failed = Signal(str)
 
     def __init__(
         self,
@@ -240,13 +243,23 @@ class WorkbenchEngineController(QObject):
         self.closing_pending: bool = False
         self.close_account_wait_ms: int = 2000
         self.close_worker_wait_ms: int = 5000
+        self.close_bridge_retry_interval_ms: int = 250
+        self.close_bridge_max_retries: int = 8
+        self._close_bridge_retries: int = 0
+        self._closing_bridge: TradingBridge | None = None
         self._deferred_close_connected: set[int] = set()
+        self._close_retry_timer = QTimer(self)
+        self._close_retry_timer.timeout.connect(self._on_bridge_disconnect_retry)
 
     def is_running(self) -> bool:
         return self.engine_worker is not None and self.engine_worker.isRunning()
 
+    def has_active_threads(self) -> bool:
+        acct_running = self.account_worker is not None and self.account_worker.isRunning()
+        return self.is_running() or acct_running
+
     def start_engine(self, config: Mapping[str, Any], *, bridge: TradingBridge) -> bool:
-        if self.is_running():
+        if self.is_running() or self.closing_pending:
             return False
         worker = EngineWorker(
             config,
@@ -290,7 +303,35 @@ class WorkbenchEngineController(QObject):
         acct_running = self.account_worker is not None and self.account_worker.isRunning()
         worker_running = self.engine_worker is not None and self.engine_worker.isRunning()
         if not acct_running and not worker_running:
+            self._close_retry_timer.stop()
             self.deferred_close_ready.emit()
+
+    def _on_bridge_disconnect_retry(self) -> None:
+        """Bounded Qt timer retry when workers exited but only bridge.disconnect() timed out (R06-a)."""
+        if not self.closing_pending or self._closing_bridge is None:
+            self._close_retry_timer.stop()
+            return
+        if self.has_active_threads():
+            return
+        try:
+            disc_res = self._closing_bridge.disconnect()
+        except Exception:
+            disc_res = False
+        if disc_res is not False:
+            self._close_retry_timer.stop()
+            self._closing_bridge = None
+            self._close_bridge_retries = 0
+            self.deferred_close_ready.emit()
+            return
+        self._close_bridge_retries += 1
+        if self._close_bridge_retries >= max(1, int(self.close_bridge_max_retries)):
+            self._close_retry_timer.stop()
+            msg = (
+                f"[ERROR] Bridge/Watchdog 断开重试已达上限 ({self._close_bridge_retries} 次) 仍未解除阻塞；"
+                "已保留后台引用并禁止重新启动策略，请排查 WH6 阻塞后再次点击关闭窗口重试退出"
+            )
+            self.log_line.emit(msg)
+            self.deferred_close_failed.emit(msg)
 
     def _connect_deferred_close(self, thread_obj: Any) -> None:
         if thread_obj is None or not hasattr(thread_obj, "finished"):
@@ -306,6 +347,7 @@ class WorkbenchEngineController(QObject):
 
     def request_shutdown(self, bridge: TradingBridge) -> ShutdownResult:
         """Stop workers and disconnect bridge safely; defer close if any thread/watchdog times out."""
+        self._close_retry_timer.stop()
         account_stopped = True
         if self.account_worker is not None and self.account_worker.isRunning():
             account_stopped = (
@@ -333,6 +375,8 @@ class WorkbenchEngineController(QObject):
 
         if account_stopped and worker_stopped and bridge_stopped:
             self.closing_pending = False
+            self._closing_bridge = None
+            self._close_bridge_retries = 0
             return ShutdownResult(completed=True)
 
         self.closing_pending = True
@@ -345,6 +389,11 @@ class WorkbenchEngineController(QObject):
             self._connect_deferred_close(self.engine_worker)
         if account_stopped and worker_stopped and not bridge_stopped:
             pending_parts.append("Bridge/Watchdog")
+            # R06-a (AUD-06): All QThreads already exited so no finished signal will fire;
+            # schedule bounded Qt timer retry for bridge.disconnect().
+            self._closing_bridge = bridge
+            self._close_bridge_retries = 0
+            self._close_retry_timer.start(max(10, int(self.close_bridge_retry_interval_ms)))
         msg = (
             f"[WARN] 停止超时，以下后台任务尚未退出 ({', '.join(pending_parts)})；"
             "已延迟关闭窗口并保留引用，待阻塞解除后将自动完成退出"

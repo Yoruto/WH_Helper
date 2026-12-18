@@ -35,7 +35,7 @@ from strategy_core.execution.order_risk import (
     order_risk,
 )
 from strategy_core.execution.policy import select_price
-from strategy_core.execution.types import BrokerOrderState, CancelCapability, SendState
+from strategy_core.execution.types import BrokerOrderState, CancelCapability, CancelStatus, SendState
 from strategy_core.market.ctp_adapter import create_ctp_market_client, snapshot_to_dsv_tick
 from strategy_core.runtime.bars import BarAggregator
 from strategy_core.scheduling import (
@@ -470,6 +470,13 @@ def _build_pending_payload(
     return payload
 
 
+def _is_dry_run_diagnostic(res: ExecutionResult) -> bool:
+    raw = res.raw_details or {}
+    return res.status == OrderStatus.DRY_RUN or (
+        bool(raw.get("dry_run")) and bool(raw.get("definitely_not_sent") or raw.get("diagnostic_only"))
+    )
+
+
 def _record_order_outcome(
     state: dict[str, Any],
     intent: OrderIntent,
@@ -487,6 +494,11 @@ def _record_order_outcome(
         isinstance(existing_pending, dict)
         and existing_pending.get("client_order_id") == intent.client_order_id
     )
+    if _is_dry_run_diagnostic(res):
+        if same_staged_pending:
+            state["pending_order"] = None
+        return
+
     baseline_ids: list[str] | None = None
     if isinstance(raw.get("baseline_order_ids"), (list, tuple)):
         baseline_ids = [str(x) for x in raw["baseline_order_ids"]]
@@ -523,25 +535,29 @@ def _record_order_outcome(
         )
         return
 
-    # Always preserve pending_order for UNKNOWN (even when res.ok is False) and non-terminal active orders
+    # Always preserve pending_order for UNKNOWN (even when res.ok is False) and non-terminal active orders.
+    # Defensive FIX-R01 guard: a non-terminal active order without an assigned order_id MUST stay UNKNOWN.
     if res.status == OrderStatus.UNKNOWN or (res.ok and not is_terminal_order_status(res.status)):
+        resolved_oid = str(res.order_id or "").strip() or None
+        is_unknown_outcome = res.status == OrderStatus.UNKNOWN or resolved_oid is None
         send_state = (
             SendState.UNKNOWN.value
-            if res.status == OrderStatus.UNKNOWN
+            if is_unknown_outcome
             else SendState.CALL_RETURNED.value
         )
         broker_state = (
             BrokerOrderState.NOT_SEEN.value
-            if res.status == OrderStatus.UNKNOWN
+            if is_unknown_outcome
             else BrokerOrderState.ALIVE.value
         )
+        status_val = OrderStatus.UNKNOWN.value if is_unknown_outcome else res.status.value
         pending_payload = _build_pending_payload(
             intent,
             trading_day=trading_day,
             send_state=send_state,
             broker_state=broker_state,
-            status_val=res.status.value,
-            order_id=res.order_id,
+            status_val=status_val,
+            order_id=None if is_unknown_outcome else resolved_oid,
             target_meta=target_meta,
             entry_kind=entry_kind,
             baseline_order_ids=baseline_ids,
@@ -564,6 +580,29 @@ def _record_order_outcome(
         and err_code not in _SKIP_OPEN_REJECT_ERROR_CODES
     ):
         record_open_reject(state)
+
+
+def _save_state_with_short_retry(
+    store: StateStore,
+    all_states: dict[str, dict[str, Any]],
+    *,
+    max_attempts: int = 3,
+    retry_delay: float = 0.015,
+) -> None:
+    """Persist state JSON with brief bounded backoff for transient Windows file locks (R06-d)."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, int(max_attempts))):
+        try:
+            store.save(all_states)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts and isinstance(exc, OSError):
+                time.sleep(retry_delay)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
 
 
 def _submit_order_with_boundary(
@@ -614,7 +653,7 @@ def _submit_order_with_boundary(
         state["pending_order"] = staged
         if store is not None and all_states is not None:
             try:
-                store.save(all_states)
+                _save_state_with_short_retry(store, all_states)
             except Exception as exc:
                 state["pending_order"] = prev_pending
                 raise BridgeError(
@@ -648,7 +687,8 @@ def _submit_order_with_boundary(
                         code="E_WH6_PRE_SEND",
                         send_possible=False,
                     )
-            _persist_before_send({"known_ids": account_baseline_ids, "unassigned_counts": {}})
+            if not getattr(bridge, "dry_run", False):
+                _persist_before_send({"known_ids": account_baseline_ids, "unassigned_counts": {}})
             res = bridge.submit_order(intent, **submit_kwargs)  # type: ignore[call-arg]
     except BridgeError as exc:
         if _is_definitely_not_sent_error(exc):
@@ -684,11 +724,26 @@ def _submit_order_with_boundary(
         entry_kind=entry_kind,
         is_night=is_night,
     )
-    if store is not None and all_states is not None:
+    if store is not None and all_states is not None and not _is_dry_run_diagnostic(res):
         try:
-            store.save(all_states)
-        except Exception:
-            pass
+            _save_state_with_short_retry(store, all_states)
+            state.pop("persist_error", None)
+        except Exception as exc:
+            # R06-d (AUD-12): NEVER swallow post-send save failure or remap outcome to not-sent.
+            # Keep pending_order intact and block unsafe future sends until persisted cleanly.
+            err_msg = f"发单后状态写盘失败: {exc}"
+            state["persist_error"] = err_msg
+            raw_copy = dict(res.raw_details or {})
+            raw_copy["persist_save_error"] = err_msg
+            res = ExecutionResult(
+                ok=res.ok,
+                status=res.status,
+                reason=res.reason,
+                order_id=res.order_id,
+                client_order_id=res.client_order_id,
+                contract=res.contract,
+                raw_details=raw_copy,
+            )
     return res
 
 
@@ -771,6 +826,7 @@ def _dispatch_close(
     urgent: bool = False,
     store: StateStore | None = None,
     all_states: dict[str, dict[str, Any]] | None = None,
+    check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
 ) -> tuple[list[OrderIntent], ExecutionResult | None]:
     side = "SELL" if direction == "LONG" else "BUY"
     routes = _plan_close_offsets(
@@ -801,6 +857,14 @@ def _dispatch_close(
     for offset, qty in routes:
         if qty <= 0:
             continue
+        # FIX-R03: Re-check execution permission before every close leg (including split legs)
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                if intents:
+                    # Prior leg already crossed boundary; stop opening new legs cleanly
+                    break
+                return [], None
         intent = OrderIntent(
             contract=contract_id,
             side=side,
@@ -819,6 +883,7 @@ def _dispatch_close(
             trading_day=trading_day,
             store=store,
             all_states=all_states,
+            check_execution_allowed=check_execution_allowed,
         )
         if not last_res.ok or not is_terminal_order_status(last_res.status):
             break
@@ -987,6 +1052,23 @@ def run_once(
         trading_day=reconcile_day,
     )
 
+    # R06-d (AUD-12): If a prior post-send state save failed, retry saving before allowing
+    # any new sends; keep blocking unsafe sends and surface visible warning until saved cleanly.
+    eff_check_execution_allowed = check_execution_allowed
+    if state.get("persist_error"):
+        recovered_save = False
+        if store is not None and all_states is not None:
+            try:
+                _save_state_with_short_retry(store, all_states)
+                state.pop("persist_error", None)
+                recovered_save = True
+            except Exception as exc:
+                state["persist_error"] = f"状态写盘持续失败: {exc}"
+        if not recovered_save:
+            persist_err = str(state.get("persist_error") or "STATE_PERSIST_DIRTY")
+            reconcile_warnings.append(f"STATE_PERSIST_FAILED:{persist_err}")
+            eff_check_execution_allowed = lambda _err=persist_err: (False, f"STATE_PERSIST_DIRTY:{_err}")
+
     if calendar_unknown:
         return {
             "decision": {
@@ -1015,7 +1097,15 @@ def run_once(
             attempts = int(pending.get("cancel_attempts", 0))
             last_cancel = float(pending.get("last_cancel_at", 0.0))
             order_id = risk.cancel_identity or str(pending.get("order_id") or "").strip()
-            can_cancel = risk.cancel_capability == CancelCapability.READY.value or risk.cancel_retry_eligible
+            cancel_state_now = pending.get("cancel_status")
+            cancel_uncertain = cancel_state_now in {
+                CancelStatus.SEND_POSSIBLE.value,
+                CancelStatus.UNKNOWN.value,
+            }
+            can_cancel = (
+                not cancel_uncertain
+                and (risk.cancel_capability == CancelCapability.READY.value or risk.cancel_retry_eligible)
+            )
             if (
                 order_id
                 and age_sec >= ttl_sec
@@ -1023,28 +1113,116 @@ def run_once(
                 and attempts < MAX_CANCEL_ATTEMPTS
                 and (time.time() - last_cancel) >= CANCEL_RETRY_INTERVAL_SECONDS
             ):
-                pending["cancel_attempts"] = int(pending.get("cancel_attempts", 0)) + 1
-                pending["cancel_attempt"] = int(pending.get("cancel_attempt", 0)) + 1
-                pending["last_cancel_at"] = time.time()
+                # FIX-R03: Auto-cancel respects stop-strategy execution permission
+                if eff_check_execution_allowed is not None:
+                    allowed, deny_reason = eff_check_execution_allowed()
+                    if not allowed:
+                        return {
+                            "decision": {
+                                "reason": "PENDING_ORDER_ACTIVE",
+                                "send_uncertain": risk.send_uncertain,
+                                "cancel_blocked": deny_reason,
+                                "warnings": reconcile_warnings,
+                            }
+                        }, None
+
+                prev_cancel_attempts = int(pending.get("cancel_attempts", 0))
+                prev_cancel_attempt = int(pending.get("cancel_attempt", 0))
+                prev_last_cancel_at = float(pending.get("last_cancel_at", 0.0))
+                prev_cancel_status = pending.get("cancel_status")
+                cancel_boundary_crossed = False
+
+                def _persist_before_cancel() -> None:
+                    nonlocal cancel_boundary_crossed
+                    pending["cancel_attempts"] = prev_cancel_attempts + 1
+                    pending["cancel_attempt"] = prev_cancel_attempt + 1
+                    pending["last_cancel_at"] = time.time()
+                    pending["cancel_status"] = CancelStatus.SEND_POSSIBLE.value
+                    if store is not None and all_states is not None:
+                        try:
+                            _save_state_with_short_retry(store, all_states)
+                        except Exception as exc:
+                            pending["cancel_attempts"] = prev_cancel_attempts
+                            pending["cancel_attempt"] = prev_cancel_attempt
+                            pending["last_cancel_at"] = prev_last_cancel_at
+                            if prev_cancel_status is None:
+                                pending.pop("cancel_status", None)
+                            else:
+                                pending["cancel_status"] = prev_cancel_status
+                            raise BridgeError(
+                                f"撤单前状态落盘失败，已中止撤单: {exc}",
+                                code="E_STATE_PERSIST_FAILED",
+                                send_possible=False,
+                            ) from exc
+                    cancel_boundary_crossed = True
+
+                def _restore_pre_cancel_fields() -> None:
+                    pending["cancel_attempts"] = prev_cancel_attempts
+                    pending["cancel_attempt"] = prev_cancel_attempt
+                    pending["last_cancel_at"] = prev_last_cancel_at
+                    if prev_cancel_status is None:
+                        pending.pop("cancel_status", None)
+                    else:
+                        pending["cancel_status"] = prev_cancel_status
+
                 try:
-                    res = bridge.cancel_order(order_id)
+                    c_sig = inspect.signature(bridge.cancel_order)
+                    supports_cancel_boundary_cb = "before_cancel_boundary" in c_sig.parameters
+                    supports_cancel_allow_cb = "check_execution_allowed" in c_sig.parameters
+                except (TypeError, ValueError):
+                    supports_cancel_boundary_cb = False
+                    supports_cancel_allow_cb = False
+
+                try:
+                    cancel_kwargs: dict[str, Any] = {}
+                    if supports_cancel_allow_cb and eff_check_execution_allowed is not None:
+                        cancel_kwargs["check_execution_allowed"] = eff_check_execution_allowed
+                    if supports_cancel_boundary_cb:
+                        cancel_kwargs["before_cancel_boundary"] = _persist_before_cancel
+                        res = bridge.cancel_order(order_id, **cancel_kwargs)  # type: ignore[call-arg]
+                    else:
+                        if eff_check_execution_allowed is not None:
+                            allowed, deny_reason = eff_check_execution_allowed()
+                            if not allowed:
+                                raise BridgeError(
+                                    f"执行许可已失效: {deny_reason}",
+                                    code="E_WH6_PRE_SEND",
+                                    send_possible=False,
+                                )
+                        if not getattr(bridge, "dry_run", False):
+                            _persist_before_cancel()
+                        res = bridge.cancel_order(order_id, **cancel_kwargs)  # type: ignore[call-arg]
                 except BridgeError as exc:
-                    cancel_status = (
-                        OrderStatus.REJECTED
-                        if _is_definitely_not_sent_error(exc)
-                        else OrderStatus.UNKNOWN
-                    )
+                    is_not_sent = _is_definitely_not_sent_error(exc) and not cancel_boundary_crossed
+                    cancel_status = OrderStatus.REJECTED if is_not_sent else OrderStatus.UNKNOWN
                     res = ExecutionResult(
                         ok=False,
                         status=cancel_status,
                         reason=str(exc),
                         order_id=order_id,
                         contract=target_contract,
-                        raw_details={"error_code": exc.code},
+                        raw_details={
+                            "error_code": exc.code,
+                            "definitely_not_sent": is_not_sent,
+                            "send_possible": not is_not_sent,
+                        },
                     )
+
+                raw_cancel = res.raw_details or {}
+                if _is_dry_run_diagnostic(res):
+                    _restore_pre_cancel_fields()
+                    return {
+                        "decision": {
+                            "reason": "PENDING_ORDER_ACTIVE",
+                            "send_uncertain": risk.send_uncertain,
+                            "dry_run_cancel": True,
+                            "warnings": reconcile_warnings,
+                        }
+                    }, res
+
                 if (res.ok and res.status == OrderStatus.CANCELED) or res.status == OrderStatus.FILLED:
                     acct_order = next((o for o in (account.orders or []) if o.order_id == order_id), None)
-                    raw_filled = (res.raw_details or {}).get("filled_quantity")
+                    raw_filled = raw_cancel.get("filled_quantity")
                     pre_cancel_acct_filled = int(acct_order.filled_quantity) if acct_order is not None else 0
                     partial_qty = max(
                         int(pending.get("filled_qty") or 0),
@@ -1102,10 +1280,34 @@ def run_once(
                                     else:
                                         cur_pos["owned"] = remaining
                     state["pending_order"] = None
-                elif res.status == OrderStatus.PARTIAL:
-                    raw_filled = (res.raw_details or {}).get("filled_quantity")
+                else:
+                    raw_filled = raw_cancel.get("filled_quantity")
                     if raw_filled is not None:
-                        pending["filled_qty"] = max(int(pending.get("filled_qty") or 0), int(raw_filled))
+                        monotonic_filled = max(int(pending.get("filled_qty") or 0), int(raw_filled))
+                        pending["filled_qty"] = monotonic_filled
+                        pending["reported_fill_qty"] = max(int(pending.get("reported_fill_qty") or 0), monotonic_filled)
+                    if bool(raw_cancel.get("definitely_not_sent")):
+                        # Provably not sent before cancel click or verified dismissed -> restore cancel_status
+                        if prev_cancel_status is None:
+                            pending.pop("cancel_status", None)
+                        else:
+                            pending["cancel_status"] = prev_cancel_status
+                        if raw_cancel.get("error_code") == "E_STATE_PERSIST_FAILED" or (res.reason or "").startswith("INTENT_EXPIRED:"):
+                            _restore_pre_cancel_fields()
+                    elif raw_cancel.get("cancel_state") == "CANCEL_REQUESTED" or res.reason == "CANCEL_REQUESTED":
+                        pending["cancel_status"] = CancelStatus.CALL_RETURNED.value
+                    elif res.status == OrderStatus.PARTIAL and raw_cancel.get("cancel_state") != "UNKNOWN":
+                        pending["cancel_status"] = CancelStatus.CALL_RETURNED.value
+                    else:
+                        pending["cancel_status"] = CancelStatus.UNKNOWN.value
+
+                if store is not None and all_states is not None:
+                    try:
+                        _save_state_with_short_retry(store, all_states)
+                        state.pop("persist_error", None)
+                    except Exception as exc:
+                        reconcile_warnings.append(f"STATE_PERSIST_FAILED:cancel:{exc}")
+                        state["persist_error"] = f"撤单后状态写盘失败: {exc}"
                 return {
                     "decision": {
                         "reason": "PENDING_TIMEOUT_CANCEL",
@@ -1117,6 +1319,7 @@ def run_once(
                 "decision": {
                     "reason": "PENDING_ORDER_ACTIVE",
                     "send_uncertain": risk.send_uncertain,
+                    "cancel_uncertain": cancel_uncertain,
                     "warnings": reconcile_warnings,
                 }
             }, None
@@ -1130,7 +1333,17 @@ def run_once(
             close_before_seconds=close_before,
         ):
             close_lots = int(prev_pos["owned"])
-            if "close_started" not in prev_pos:
+            if eff_check_execution_allowed is not None:
+                allowed, deny_reason = eff_check_execution_allowed()
+                if not allowed:
+                    return {
+                        "decision": {
+                            "reason": f"EXECUTION_STOPPED:{deny_reason}",
+                            "blocked_action": "SCHEDULED_CLOSE",
+                            "warnings": reconcile_warnings,
+                        }
+                    }, None
+            if "close_started" not in prev_pos and not getattr(bridge, "dry_run", False):
                 prev_pos["close_started"] = str(wall_dt.timestamp())
                 prev_pos["exit_target"] = 0
                 if is_night and state.get("night_reference"):
@@ -1155,13 +1368,27 @@ def run_once(
                     urgent=True,
                     store=store,
                     all_states=all_states,
+                    check_execution_allowed=eff_check_execution_allowed,
                 )
+                if res is not None and (res.raw_details or {}).get("persist_save_error"):
+                    reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
                 return {
                     "decision": {"reason": "SCHEDULED_CLOSE", "remaining": 0},
                     "intent": intents[-1] if intents else None,
                     "intents": intents,
                     "warnings": reconcile_warnings,
                 }, res
+
+        if eff_check_execution_allowed is not None:
+            allowed, deny_reason = eff_check_execution_allowed()
+            if not allowed:
+                return {
+                    "decision": {
+                        "reason": f"EXECUTION_STOPPED:{deny_reason}",
+                        "blocked_action": "PROTECT",
+                        "warnings": reconcile_warnings,
+                    }
+                }, None
 
         prev_target = (
             prev_pos["owned"]
@@ -1190,6 +1417,16 @@ def run_once(
                 else max(0, int(prev_target) - int(remaining))
             )
             if close_lots > 0:
+                if eff_check_execution_allowed is not None:
+                    allowed, deny_reason = eff_check_execution_allowed()
+                    if not allowed:
+                        return {
+                            "decision": {
+                                "reason": f"EXECUTION_STOPPED:{deny_reason}",
+                                "blocked_action": selected_exit.get("reason"),
+                                "warnings": reconcile_warnings,
+                            }
+                        }, None
                 intents, res = _dispatch_close(
                     state=state,
                     contract_id=target_contract,
@@ -1202,7 +1439,10 @@ def run_once(
                     urgent=str(selected_exit.get("reason") or "") in _URGENT_CLOSE_REASONS,
                     store=store,
                     all_states=all_states,
+                    check_execution_allowed=eff_check_execution_allowed,
                 )
+                if res is not None and (res.raw_details or {}).get("persist_save_error"):
+                    reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
                 return {
                     "decision": selected_exit,
                     "intent": intents[-1] if intents else None,
@@ -1221,7 +1461,18 @@ def run_once(
                     },
                     "warnings": reconcile_warnings,
                 }, None
-            state["last_exit_retry_at"] = now_ts
+            if eff_check_execution_allowed is not None:
+                allowed, deny_reason = eff_check_execution_allowed()
+                if not allowed:
+                    return {
+                        "decision": {
+                            "reason": f"EXECUTION_STOPPED:{deny_reason}",
+                            "blocked_action": "EXIT_RETRY",
+                            "warnings": reconcile_warnings,
+                        }
+                    }, None
+            if not getattr(bridge, "dry_run", False):
+                state["last_exit_retry_at"] = now_ts
             close_lots = int(updated_pos["owned"]) - int(updated_pos["exit_target"])
             intents, res = _dispatch_close(
                 state=state,
@@ -1235,7 +1486,10 @@ def run_once(
                 urgent=True,
                 store=store,
                 all_states=all_states,
+                check_execution_allowed=eff_check_execution_allowed,
             )
+            if res is not None and (res.raw_details or {}).get("persist_save_error"):
+                reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
             return {
                 "decision": {"reason": "EXIT_RETRY", "remaining": int(updated_pos["exit_target"])},
                 "intent": intents[-1] if intents else None,
@@ -1347,10 +1601,25 @@ def run_once(
         state["continuation_attempted"] = True
 
     if decision.get("reason") in {"NORMAL_ENTRY", "CONTINUATION_ENTRY"} and "target" in decision:
+        if eff_check_execution_allowed is not None:
+            allowed, deny_reason = eff_check_execution_allowed()
+            if not allowed:
+                return {
+                    "decision": {
+                        "reason": f"EXECUTION_STOPPED:{deny_reason}",
+                        "blocked_action": decision.get("reason"),
+                        "warnings": reconcile_warnings,
+                    }
+                }, None
         target = decision["target"]
-        state["last_order_ms"] = target["order_ms"]
-        state["last_order_direction"] = target["direction"]
-        state["target_count"] = int(state.get("target_count", 0)) + 1
+        is_dry = bool(getattr(bridge, "dry_run", False))
+        prev_last_order_ms = state.get("last_order_ms")
+        prev_last_order_dir = state.get("last_order_direction")
+        prev_target_count = state.get("target_count")
+        if not is_dry:
+            state["last_order_ms"] = target["order_ms"]
+            state["last_order_direction"] = target["direction"]
+            state["target_count"] = int(state.get("target_count", 0)) + 1
 
         side = "BUY" if target["direction"] == "LONG" else "SELL"
         policy_market = _canonical_policy_market(tick)
@@ -1382,8 +1651,17 @@ def run_once(
             is_night=is_night,
             store=store,
             all_states=all_states,
-            check_execution_allowed=check_execution_allowed,
+            check_execution_allowed=eff_check_execution_allowed,
         )
+        if res.raw_details and res.raw_details.get("persist_save_error"):
+            reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
+        if _is_dry_run_diagnostic(res):
+            state["last_order_ms"] = prev_last_order_ms
+            state["last_order_direction"] = prev_last_order_dir
+            if prev_target_count is None:
+                state.pop("target_count", None)
+            else:
+                state["target_count"] = prev_target_count
         return {
             "decision": decision,
             "price_proposal": price_proposal,
@@ -1742,6 +2020,7 @@ class MultiSymbolRunner:
                     allow_entry=False,
                     store=self.store,
                     all_states=self.state_by_symbol,
+                    check_execution_allowed=self.check_execution_allowed,
                 )
                 if exec_res is not None:
                     account_dirty = True
@@ -1755,7 +2034,22 @@ class MultiSymbolRunner:
                     }
                 )
 
-        self.store.save(self.state_by_symbol)
+        try:
+            _save_state_with_short_retry(self.store, self.state_by_symbol)
+            for st in self.state_by_symbol.values():
+                if isinstance(st, dict):
+                    st.pop("persist_error", None)
+        except Exception as exc:
+            err_msg = f"步骤末尾状态写盘失败: {exc}"
+            for ev in events:
+                cid = ev.get("contract_id")
+                if cid in self.state_by_symbol:
+                    self.state_by_symbol[cid]["persist_error"] = err_msg
+                out = ev.get("outcome")
+                if isinstance(out, dict):
+                    warns = out.setdefault("warnings", [])
+                    if isinstance(warns, list):
+                        warns.append(f"STATE_PERSIST_FAILED:{err_msg}")
         return events
 
     def stop(self) -> None:

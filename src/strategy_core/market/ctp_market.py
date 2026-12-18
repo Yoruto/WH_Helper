@@ -11,12 +11,15 @@ Architecture boundary (approved read-only exception):
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import importlib.util
 import json
 import logging
+import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -31,6 +34,16 @@ from strategy_core.market.market_data import (
 
 
 _LOGGER = logging.getLogger(__name__)
+_CREDENTIAL_REDACT_RE = re.compile(
+    r"(?i)(password|passwd|auth_?code|app_?id|user_?id|investor_?id|secret|token)\s*[:=]\s*[^\s,;\"'}]+"
+)
+
+
+def _sanitize_stderr_line(line: str, *, max_len: int = 240) -> str:
+    cleaned = _CREDENTIAL_REDACT_RE.sub(lambda m: f"{m.group(1)}=<REDACTED>", line.strip())
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
 _IPC_PROTOCOL_VERSION = 'CTP_MD_WORKER/1'
 _MAX_IPC_LINE_BYTES = 16_384
 _KNOWN_CTP_MD_MODULES = ('openctp_ctp', 'ctp_md', 'ctp')
@@ -298,6 +311,8 @@ class SubprocessCtpMarketClient:
         self._ctrl_queue: queue.Queue[dict[str, Any] | None] | None = None
         self._writer_thread: threading.Thread | None = None
         self._reader_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=20)
         self._state = 'INIT'
         self._reason: str | None = None
         self._worker_epoch = 0
@@ -334,13 +349,15 @@ class SubprocessCtpMarketClient:
         self._worker_epoch += 1
         self._state = 'CONNECTING'
         self._reason = None
+        self._stderr_tail.clear()
         try:
             popen_kwargs: dict[str, Any] = {
                 'stdin': subprocess.PIPE,
                 'stdout': subprocess.PIPE,
-                'stderr': subprocess.DEVNULL,
+                'stderr': subprocess.PIPE,
                 'text': True,
                 'encoding': 'utf-8',
+                'errors': 'replace',
                 'bufsize': 1,
             }
             if self._env_override is not None:
@@ -384,6 +401,34 @@ class SubprocessCtpMarketClient:
             daemon=True,
         )
         self._reader_thread.start()
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_loop,
+            args=(proc, epoch),
+            name=f'ctp-md-stderr-{epoch}',
+            daemon=True,
+        )
+        self._stderr_thread.start()
+
+    def _stderr_loop(self, proc: subprocess.Popen[str], epoch: int) -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            for raw_line in stream:
+                sanitized = _sanitize_stderr_line(raw_line)
+                if not sanitized:
+                    continue
+                with self._lock:
+                    if epoch == self._worker_epoch:
+                        self._stderr_tail.append(sanitized)
+                _LOGGER.warning("[ctp-worker-%d stderr] %s", epoch, sanitized)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
     def update_subscriptions(self, contracts: Iterable[str]) -> None:
         with self._lock:
@@ -506,6 +551,9 @@ class SubprocessCtpMarketClient:
                     exit_code = proc.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
                     exit_code = proc.poll()
+            stderr_t = self._stderr_thread
+            if stderr_t is not None and stderr_t.is_alive():
+                stderr_t.join(timeout=0.05)
             with self._lock:
                 if (
                     epoch == self._worker_epoch
@@ -516,7 +564,12 @@ class SubprocessCtpMarketClient:
                     delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
                     self._reconnect_attempts += 1
                     self._state = 'RECONNECTING'
-                    self._reason = f'WORKER_EXITED:{exit_code}'
+                    last_err = self._stderr_tail[-1] if self._stderr_tail else ""
+                    self._reason = (
+                        f'WORKER_EXITED:{exit_code}:{last_err}'
+                        if last_err
+                        else f'WORKER_EXITED:{exit_code}'
+                    )
                     self._next_reconnect_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
 
     def _handle_worker_line(self, line: str, epoch: int) -> None:
@@ -609,6 +662,7 @@ class SubprocessCtpMarketClient:
                 'reconnect_attempts': self._reconnect_attempts,
                 'subscribed_contracts': sorted(self._contracts),
                 'dropped_ipc_lines': self._dropped_ipc_lines,
+                'last_stderr_tail': list(self._stderr_tail),
                 'mailbox': self._mailbox.stats(),
             }
 
@@ -645,5 +699,10 @@ class SubprocessCtpMarketClient:
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
                 except OSError:
                     pass

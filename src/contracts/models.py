@@ -22,6 +22,7 @@ class OrderStatus(str, Enum):
     CANCELED = "CANCELED"
     REJECTED = "REJECTED"
     UNKNOWN = "UNKNOWN"
+    DRY_RUN = "DRY_RUN"
 
 
 TERMINAL_ORDER_STATUSES: frozenset[OrderStatus] = frozenset(

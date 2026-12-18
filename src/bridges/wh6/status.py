@@ -51,6 +51,11 @@ def parse_wh6_order_status(raw_status: str | None) -> OrderStatus:
         text = parts[1].strip() if len(parts) >= 2 else ""
         if not text:
             return OrderStatus.UNKNOWN
+        mapped = _EXACT_STATUS_MAP.get(text, OrderStatus.UNKNOWN)
+        order_id = parts[2].strip() if len(parts) >= 3 else ""
+        if mapped != OrderStatus.REJECTED and not order_id:
+            return OrderStatus.UNKNOWN
+        return mapped
     return _EXACT_STATUS_MAP.get(text, OrderStatus.UNKNOWN)
 
 

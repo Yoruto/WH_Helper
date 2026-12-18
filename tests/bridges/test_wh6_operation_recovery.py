@@ -71,6 +71,7 @@ class _FakeWH6UI:
         self.on_trade_click = None
         self.on_confirm_click = None
         self.on_select_pos_row = None
+        self.selected_pos_row: dict[str, str] | None = None
         self.orders_readable = True
 
         # Counters
@@ -206,9 +207,15 @@ def _bind_fake_ui(stack: ExitStack, executor: WH6Executor, ui: _FakeWH6UI) -> No
             ui.dialogs[:] = [d for d in ui.dialogs if d.hwnd != active_confirm["hwnd"]]
 
     def _select_row(pid, acct_hwnd, table_aid, predicate):
+        matched = next((r for r in ui.positions if predicate(r)), None)
+        if matched is not None:
+            ui.selected_pos_row = dict(matched)
         if ui.on_select_pos_row is not None:
             ui.on_select_pos_row(ui)
         return True
+
+    def _read_sel_row(pid, acct_hwnd, table_aid):
+        return dict(ui.selected_pos_row) if ui.selected_pos_row is not None else None
 
     stack.enter_context(patch.object(executor, "_prepare", side_effect=_prepare))
     stack.enter_context(patch.object(executor, "set_contract", side_effect=_set_contract))
@@ -223,6 +230,7 @@ def _bind_fake_ui(stack: ExitStack, executor: WH6Executor, ui: _FakeWH6UI) -> No
     stack.enter_context(patch("bridges.wh6.executor._focus_child_by_click", side_effect=_focus_click))
     stack.enter_context(patch("bridges.wh6.executor._click_hwnd", side_effect=_click_hwnd))
     stack.enter_context(patch("bridges.wh6.executor._select_list_row", side_effect=_select_row))
+    stack.enter_context(patch("bridges.wh6.executor._read_selected_list_row", side_effect=_read_sel_row))
     stack.enter_context(patch("bridges.wh6.executor.collect_dialogs", side_effect=lambda *a, **kw: list(ui.dialogs)))
     stack.enter_context(patch("bridges.wh6.executor._read_dialog_texts", side_effect=lambda _h: (list(active_confirm["texts"]), dict(active_confirm["buttons"]))))
     stack.enter_context(patch("bridges.wh6.executor.read_account_snapshot", side_effect=lambda *a, **kw: ui.make_snap()))
@@ -535,25 +543,28 @@ class WH6OperationRecoveryMatrixTests(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertEqual(ui.dismissed_popups, [(6001, "我知道了")])
 
-    def test_r09_confirm_mismatch_cancels_and_rolls_back_only_when_provably_unsent(self) -> None:
-        # (a) First confirm shows 10手 instead of 1手 -> canceled & verified 0 new orders -> rolls back & succeeds
+    def test_r09_confirm_mismatch_cancels_without_retrying_inside_executor(self) -> None:
+        # FIX-R01: After crossing S07, confirm mismatch NEVER clears send_possible or retries inside Executor.
+        # (a) Confirm shows 10手 instead of 1手 -> canceled, dialog closed & 0 new orders -> returns definitely_not_sent=True
         ui = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
         ui.confirm_texts_queue.append(
             (["操作确认", "合约：IF2701", "买开", "手数：10手", "价格：3520.0"], {"确定": 9001, "取消": 9002})
         )
-        ui.confirm_texts_queue.append(
-            (["操作确认", "合约：IF2701", "买开", "手数：1手", "价格：3520.0"], {"确定": 9001, "取消": 9002})
-        )
         executor = WH6Executor(pid=5001)
         intent = WH6OrderIntent(contract="IF2701", action="BUY_OPEN", lots=1, price_mode="LIMIT", price="3520.0")
+        boundary_calls: list[dict] = []
         with ExitStack() as stack:
             _bind_fake_ui(stack, executor, ui)
-            res = executor.submit_order(intent)
-        self.assertTrue(res.ok)
+            res = executor.submit_order(intent, before_send_boundary=lambda b: boundary_calls.append(b))
+        self.assertFalse(res.ok)
+        self.assertTrue(res.definitely_not_sent)
+        self.assertIn("DIALOG_MISMATCH", res.reason)
+        self.assertEqual(len(boundary_calls), 1)
+        self.assertEqual(ui.trade_btn_clicks, 1)
         self.assertEqual(ui.cancel_clicks, 1)
-        self.assertEqual(ui.confirm_clicks, 1)
+        self.assertEqual(ui.confirm_clicks, 0)
 
-        # (b) Confirm mismatches AND orders table becomes unreadable -> MUST NOT roll back, returns UNKNOWN!
+        # (b) Confirm mismatches AND orders table becomes unreadable -> MUST NOT claim not-sent, returns UNKNOWN!
         ui2 = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
 
         def _mismatch_and_unreadable(fake_ui: _FakeWH6UI, active_confirm: dict) -> None:
@@ -788,6 +799,509 @@ class WH6OperationRecoveryMatrixTests(unittest.TestCase):
             hwnd_b = wh6_win.ensure_account_window(5001, open_if_missing=True, timeout=6.0)
         self.assertEqual(hwnd_b, 8765)
         self.assertEqual(hotkey_count["n"], 2)
+
+
+class ReviewRemediationWH6Tests(unittest.TestCase):
+    """Directed regressions RR01-RR04, RR07-RR09 for FIX-R01/R02/R04/R05/R06."""
+
+    def test_rr01_empty_order_id_in_s07_and_s08_returns_unknown_pauses_bridge_and_reconciles_late_id(self) -> None:
+        from contracts import AccountSnapshot as NormSnap, Order as NormOrder
+        from strategy_core.execution.types import BrokerOrderState, SendState
+        from strategy_core.runtime.runner import _record_order_outcome
+        from strategy_core.state import default_symbol_state, reconcile_symbol_state
+
+        # (a) S08 confirm dialog path produces transient row without 合同号
+        ui_s08 = _FakeWH6UI(
+            contract_edit="IF2701",
+            panel_contract="IF2701",
+            lots_edit="1",
+            price_edit="3520.0",
+            orders=[{"合同号": "HIST-01", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "全挂"}],
+        )
+        ui_s08.on_confirm_click = lambda u: u.orders.append(
+            {"合同号": "", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "已发"}
+        )
+        bridge = WH6Bridge(pid=5001, auto_start_watchdog=False)
+        bridge._bind_process(_fake_proc(5001))
+        assert bridge._executor is not None
+        clock = {"t": 0.0}
+
+        def _tick(dt: float = 0.0) -> None:
+            clock["t"] += max(0.5, float(dt))
+
+        intent = OrderIntent(
+            contract="CFFEX.IF2701",
+            side="BUY",
+            offset="OPEN",
+            quantity=1,
+            price_type="LIMIT",
+            price="3520.0",
+            client_order_id="cid-rr01-s08",
+        )
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, bridge._executor, ui_s08)
+            stack.enter_context(patch("bridges.wh6.executor.time.sleep", side_effect=_tick))
+            stack.enter_context(patch("bridges.wh6.executor.time.monotonic", side_effect=lambda: clock["t"]))
+            res_s08 = bridge.submit_order(intent)
+
+        self.assertFalse(res_s08.ok)
+        self.assertEqual(res_s08.status, OrderStatus.UNKNOWN)
+        self.assertIsNone(res_s08.order_id)
+        self.assertTrue(bridge._recovery.state.paused)
+        self.assertTrue(bridge._recovery.state.requires_manual)
+        self.assertTrue(bridge._recovery.state.reconcile_required)
+        self.assertTrue(bridge._recovery.state.in_flight_uncertain)
+
+        # Core preserves pending_order as UNKNOWN/NOT_SEEN with S06 baseline, NEVER CALL_RETURNED/ALIVE
+        st = default_symbol_state()
+        _record_order_outcome(st, intent, res_s08, trading_day="2026-12-18")
+        pending = st["pending_order"]
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["send_state"], SendState.UNKNOWN.value)
+        self.assertEqual(pending["broker_state"], BrokerOrderState.NOT_SEEN.value)
+        self.assertIsNone(pending["order_id"])
+        self.assertEqual(pending["baseline_order_ids"], ["HIST-01"])
+
+        # Later a unique 合同号 arrives -> reconcile binds ONLY the new ID, never HIST-01
+        late_snap = NormSnap(
+            captured_at="2026-12-18T10:00:05+08:00",
+            equity=Decimal("1000000"),
+            available=Decimal("850000"),
+            risk_ratio=Decimal("0.15"),
+            positions=[],
+            orders=[
+                NormOrder(order_id="HIST-01", contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=0, status=OrderStatus.SUBMITTED, price=Decimal("3520.0")),
+                NormOrder(order_id="LATE-99", contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=0, status=OrderStatus.SUBMITTED, price=Decimal("3520.0")),
+            ],
+        )
+        reconcile_symbol_state(st, "CFFEX.IF2701", late_snap, trading_day="2026-12-18")
+        self.assertEqual(st["pending_order"]["order_id"], "LATE-99")
+        self.assertEqual(st["pending_order"]["send_state"], SendState.NATIVE_SEEN.value)
+
+        # (b) S07 no-confirm-dialog path with empty 合同号 also yields UNKNOWN & pauses Bridge
+        ui_s07 = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+        ui_s07.on_trade_click = lambda u, _a: u.orders.append(
+            {"合同号": "", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "已发"}
+        )
+        bridge2 = WH6Bridge(pid=5001, auto_start_watchdog=False)
+        bridge2._bind_process(_fake_proc(5001))
+        assert bridge2._executor is not None
+        clock2 = {"t": 0.0}
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, bridge2._executor, ui_s07)
+            stack.enter_context(patch("bridges.wh6.executor.time.sleep", side_effect=lambda dt=0.0: clock2.__setitem__("t", clock2["t"] + max(0.5, float(dt)))))
+            stack.enter_context(patch("bridges.wh6.executor.time.monotonic", side_effect=lambda: clock2["t"]))
+            res_s07 = bridge2.submit_order(intent)
+        self.assertFalse(res_s07.ok)
+        self.assertEqual(res_s07.status, OrderStatus.UNKNOWN)
+        self.assertTrue(bridge2._recovery.state.paused)
+        self.assertEqual(ui_s07.trade_btn_clicks, 1)
+
+    def test_rr02_confirm_mismatch_cancel_fail_and_late_order_never_reclick_or_rewrite_baseline(self) -> None:
+        intent = WH6OrderIntent(contract="IF2701", action="BUY_OPEN", lots=1, price_mode="LIMIT", price="3520.0")
+
+        # (a) Dialog fails to close after clicking cancel -> UNKNOWN, 1 boundary cb, 1 trade click, 0 confirm clicks
+        ui_stuck = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+        ui_stuck.confirm_texts_queue.append(
+            (["操作确认", "合约：IF2701", "买开", "手数：10手", "价格：3520.0"], {"确定": 9001, "取消": 9002})
+        )
+        executor_stuck = WH6Executor(pid=5001)
+        callbacks: list[dict] = []
+        clock = {"t": 0.0}
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, executor_stuck, ui_stuck)
+            # Keep dialog visible even after cancel clicked
+            stack.enter_context(patch("bridges.wh6.executor.win32gui.IsWindowVisible", return_value=True))
+            stack.enter_context(patch("bridges.wh6.executor.win32gui.IsWindow", return_value=True))
+            stack.enter_context(patch("bridges.wh6.executor.time.sleep", side_effect=lambda dt=0.0: clock.__setitem__("t", clock["t"] + 0.5)))
+            stack.enter_context(patch("bridges.wh6.executor.time.monotonic", side_effect=lambda: clock["t"]))
+            res = executor_stuck.submit_order(intent, before_send_boundary=lambda b: callbacks.append(b))
+        self.assertFalse(res.ok)
+        self.assertFalse(res.definitely_not_sent)
+        self.assertEqual(WH6Bridge._map_execution_status(res), OrderStatus.UNKNOWN)
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(ui_stuck.trade_btn_clicks, 1)
+        self.assertEqual(ui_stuck.confirm_clicks, 0)
+
+        # (b) Late order appears right after canceling mismatched confirm dialog -> reconciles actual order without re-clicking
+        ui_late = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+        ui_late.confirm_texts_queue.append(
+            (["操作确认", "合约：IF2701", "买开", "手数：10手", "价格：3520.0"], {"确定": 9001, "取消": 9002})
+        )
+        executor_late = WH6Executor(pid=5001)
+        callbacks2: list[dict] = []
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, executor_late, ui_late)
+            orig_click = None
+
+            def _cancel_adds_late_order(hwnd: int) -> None:
+                if hwnd == 9002:
+                    ui_late.cancel_clicks += 1
+                    ui_late.confirm_dialog_visible = False
+                    ui_late.dialogs.clear()
+                    ui_late.orders.append(
+                        {"合同号": "ORD-LATE-7", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "全挂"}
+                    )
+
+            stack.enter_context(patch("bridges.wh6.executor._click_hwnd", side_effect=_cancel_adds_late_order))
+            res_late = executor_late.submit_order(intent, before_send_boundary=lambda b: callbacks2.append(b))
+        self.assertTrue(res_late.ok)
+        self.assertFalse(res_late.definitely_not_sent)
+        self.assertEqual(res_late.reconciled_status, "ORDER:全挂:ORD-LATE-7")
+        self.assertEqual(len(callbacks2), 1)
+        self.assertEqual(ui_late.trade_btn_clicks, 1)
+        self.assertEqual(ui_late.confirm_clicks, 0)
+
+    def test_rr03_ambiguous_historical_rejected_partial_and_filled_classifications(self) -> None:
+        intent = WH6OrderIntent(contract="IF2701", action="BUY_OPEN", lots=2, price_mode="LIMIT", price="3520.0")
+        # (a) Two matching new rows -> UNKNOWN_AMBIGUOUS
+        ui_amb = _FakeWH6UI(
+            contract_edit="IF2701",
+            panel_contract="IF2701",
+            lots_edit="2",
+            price_edit="3520.0",
+            orders=[{"合同号": "HIST-OLD", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"}],
+        )
+        ui_amb.on_confirm_click = lambda u: u.orders.extend([
+            {"合同号": "NEW-1", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"},
+            {"合同号": "NEW-2", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"},
+        ])
+        ex_amb = WH6Executor(pid=5001)
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, ex_amb, ui_amb)
+            res_amb = ex_amb.submit_order(intent)
+        self.assertFalse(res_amb.ok)
+        self.assertEqual(res_amb.reason, "UNKNOWN_AMBIGUOUS")
+        self.assertEqual(WH6Bridge._map_execution_status(res_amb), OrderStatus.UNKNOWN)
+
+        # (b) Explicit rejection without 合同号 -> REJECTED
+        ui_rej = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="2", price_edit="3520.0")
+        ui_rej.on_confirm_click = lambda u: u.orders.append(
+            {"合同号": "", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "废单", "状态说明": "资金不足"}
+        )
+        ex_rej = WH6Executor(pid=5001)
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, ex_rej, ui_rej)
+            res_rej = ex_rej.submit_order(intent)
+        self.assertFalse(res_rej.ok)
+        self.assertTrue(res_rej.reason.startswith("REJECTED:"))
+        self.assertEqual(WH6Bridge._map_execution_status(res_rej), OrderStatus.REJECTED)
+
+        # (c) Partial fill & full fill with unique 合同号
+        for raw_st, exp_st in [("部成", OrderStatus.PARTIAL), ("全成", OrderStatus.FILLED)]:
+            ui_ok = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="2", price_edit="3520.0")
+            ui_ok.on_confirm_click = lambda u, s=raw_st: u.orders.append(
+                {"合同号": "ORD-OK", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": s}
+            )
+            ex_ok = WH6Executor(pid=5001)
+            with ExitStack() as stack:
+                _bind_fake_ui(stack, ex_ok, ui_ok)
+                res_ok = ex_ok.submit_order(intent)
+            self.assertTrue(res_ok.ok)
+            self.assertEqual(WH6Bridge._map_execution_status(res_ok), exp_st)
+
+    def test_rr04_cancel_unreadable_row_unverified_cancel_dialog_boundary_exc_and_pause_consistency(self) -> None:
+        # (a) Unreadable selected row (None) MUST NOT click cancel_btn
+        snap_live = WH6RawSnapshot(
+            captured_at="2026-12-18T10:00:00+08:00",
+            process=_fake_proc(5001),
+            account_hwnd=2000,
+            account_window_minimized=False,
+            current_contract="IF2701",
+            funds={},
+            positions=[],
+            orders=[{"合同号": "ORD-1", "合约": "IF2701", "状态": "全挂", "已成交": "0"}],
+            trades=[],
+        )
+        bridge = WH6Bridge(pid=5001, auto_start_watchdog=False)
+        bridge._bind_process(_fake_proc(5001))
+        assert bridge._executor is not None
+        with (
+            patch.object(bridge._executor, "_prepare", return_value=(5001, 2000, snap_live)),
+            patch("bridges.wh6.executor._select_list_row", return_value=True),
+            patch("bridges.wh6.executor._read_selected_list_row", return_value=None),
+            patch("bridges.wh6.executor._click_hwnd") as mock_click,
+        ):
+            res_unreadable = bridge.cancel_order("ORD-1")
+        mock_click.assert_not_called()
+        self.assertFalse(res_unreadable.ok)
+        self.assertTrue(res_unreadable.raw_details["definitely_not_sent"])
+        self.assertFalse(bridge._recovery.state.paused)
+
+        # (b) Cancel confirm dialog fails to close -> UNKNOWN & Bridge pauses consistently
+        clock = {"t": 0.0}
+        with (
+            patch.object(bridge._executor, "_prepare", return_value=(5001, 2000, snap_live)),
+            patch("bridges.wh6.executor._select_list_row", return_value=True),
+            patch("bridges.wh6.executor._read_selected_list_row", return_value={"合同号": "ORD-1"}),
+            patch("bridges.wh6.executor._find_child_by_aid", return_value=7777),
+            patch("bridges.wh6.executor._click_hwnd"),
+            patch(
+                "bridges.wh6.executor.collect_dialogs",
+                return_value=[DialogObservation(hwnd=8801, title="撤单确认", class_name="#32770", body_texts=("合同号：WRONG-2",), buttons={"确定": 9101, "取消": 9102})],
+            ),
+            patch("bridges.wh6.executor._read_dialog_texts", return_value=(["撤单确认", "合同号：WRONG-2"], {"确定": 9101, "取消": 9102})),
+            patch("bridges.wh6.executor.win32gui.IsWindow", return_value=True),
+            patch("bridges.wh6.executor.win32gui.IsWindowVisible", return_value=True),
+            patch("bridges.wh6.executor.read_account_snapshot", return_value=snap_live),
+            patch("bridges.wh6.executor.time.sleep", side_effect=lambda dt=0.0: clock.__setitem__("t", clock["t"] + 0.5)),
+            patch("bridges.wh6.executor.time.monotonic", side_effect=lambda: clock["t"]),
+        ):
+            res_stuck = bridge.cancel_order("ORD-1")
+        self.assertFalse(res_stuck.ok)
+        self.assertEqual(res_stuck.status, OrderStatus.UNKNOWN)
+        self.assertFalse(res_stuck.raw_details["definitely_not_sent"])
+        self.assertTrue(bridge._recovery.state.paused)
+        self.assertTrue(bridge._recovery.state.requires_manual)
+        self.assertTrue(bridge._recovery.state.reconcile_required)
+        self.assertTrue(bridge._recovery.state.in_flight_uncertain)
+
+        # (c) Post-boundary cancel exception -> Bridge pauses consistently
+        bridge_exc = WH6Bridge(pid=5001, auto_start_watchdog=False)
+        bridge_exc._bind_process(_fake_proc(5001))
+        assert bridge_exc._executor is not None
+        with patch.object(bridge_exc._executor, "cancel_order", side_effect=WH6SafetyError("boom", send_possible=True)):
+            from contracts import BridgeError
+            with self.assertRaises(BridgeError) as exc_ctx:
+                bridge_exc.cancel_order("ORD-1")
+        self.assertTrue(exc_ctx.exception.send_possible)
+        self.assertTrue(bridge_exc._recovery.state.paused)
+        self.assertTrue(bridge_exc._recovery.state.requires_manual)
+        self.assertTrue(bridge_exc._recovery.state.reconcile_required)
+
+        # (d) Normal in-flight CANCEL_REQUESTED does NOT pause Bridge and is NOT CANCELED
+        bridge_req = WH6Bridge(pid=5001, auto_start_watchdog=False)
+        bridge_req._bind_process(_fake_proc(5001))
+        assert bridge_req._executor is not None
+        from bridges.wh6.executor import ExecutionResult as WH6ExecRes
+        with patch.object(
+            bridge_req._executor,
+            "cancel_order",
+            return_value=WH6ExecRes(False, False, "CANCEL_REQUESTED", ["撤单确认"], reconciled_status="未成交", filled_quantity=0, send_possible=True),
+        ):
+            res_req = bridge_req.cancel_order("ORD-1")
+        self.assertFalse(res_req.ok)
+        self.assertEqual(res_req.raw_details["cancel_state"], "CANCEL_REQUESTED")
+        self.assertFalse(bridge_req._recovery.state.paused)
+
+    def test_rr07_dry_run_under_no_confirm_mode_clicks_zero_buttons_and_mutates_zero_state(self) -> None:
+        from contracts import AccountSnapshot as NormSnap
+        from strategy_core.runtime.runner import _submit_order_with_boundary
+        from strategy_core.state import default_symbol_state
+
+        ui = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+        # Simulate WH6 with confirmation dialog disabled (clicking button immediately submits real order!)
+        ui.on_trade_click = lambda u, _a: u.orders.append(
+            {"合同号": "UNWANTED-REAL", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "全成"}
+        )
+        bridge = WH6Bridge(pid=5001, dry_run=True, auto_start_watchdog=False)
+        bridge._bind_process(_fake_proc(5001))
+        assert bridge._executor is not None
+
+        boundary_calls: list = []
+        state = default_symbol_state()
+        intent = OrderIntent(
+            contract="CFFEX.IF2701",
+            side="BUY",
+            offset="OPEN",
+            quantity=1,
+            price_type="LIMIT",
+            price="3520.0",
+            client_order_id="cid-dry-01",
+        )
+        acct = NormSnap(
+            captured_at="2026-12-18T10:00:00+08:00",
+            equity=Decimal("1000000"),
+            available=Decimal("850000"),
+            risk_ratio=Decimal("0.15"),
+            positions=[],
+            orders=[],
+        )
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, bridge._executor, ui)
+            # Test direct executor boundary callback too
+            orig_submit = bridge.submit_order
+
+            def _wrapped_submit(it, **kw):
+                orig_cb = kw.get("before_send_boundary")
+                if orig_cb is not None:
+                    kw["before_send_boundary"] = lambda b: (boundary_calls.append(b), orig_cb(b))
+                return orig_submit(it, **kw)
+
+            with patch.object(bridge, "submit_order", side_effect=_wrapped_submit):
+                res = _submit_order_with_boundary(
+                    state=state,
+                    intent=intent,
+                    account=acct,
+                    bridge=bridge,
+                    trading_day="2026-12-18",
+                )
+
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, OrderStatus.DRY_RUN)
+        self.assertEqual(ui.trade_btn_clicks, 0)
+        self.assertEqual(ui.confirm_clicks, 0)
+        self.assertEqual(ui.orders, [])
+        self.assertEqual(boundary_calls, [])
+        self.assertIsNone(state["pending_order"])
+        self.assertEqual(state["daily_orders_count"], 0)
+        self.assertEqual(state["fills"], [])
+
+        # Also test cancel_order dry_run under no-confirm mode -> 0 clicks, 0 boundary callbacks
+        snap_live = WH6RawSnapshot(
+            captured_at="2026-12-18T10:00:00+08:00",
+            process=_fake_proc(5001),
+            account_hwnd=2000,
+            account_window_minimized=False,
+            current_contract="IF2701",
+            funds={},
+            positions=[],
+            orders=[{"合同号": "ORD-DRY", "合约": "IF2701", "状态": "全挂", "已成交": "0"}],
+            trades=[],
+        )
+        cancel_cb = []
+        with (
+            patch.object(bridge._executor, "_prepare", return_value=(5001, 2000, snap_live)),
+            patch("bridges.wh6.executor._select_list_row", return_value=True),
+            patch("bridges.wh6.executor._read_selected_list_row", return_value={"合同号": "ORD-DRY"}),
+            patch("bridges.wh6.executor._find_child_by_aid", return_value=7777),
+            patch("bridges.wh6.executor._click_hwnd") as mock_cancel_click,
+        ):
+            res_c = bridge.cancel_order("ORD-DRY", before_cancel_boundary=lambda: cancel_cb.append(1))
+        mock_cancel_click.assert_not_called()
+        self.assertEqual(cancel_cb, [])
+        self.assertTrue(res_c.ok)
+        self.assertEqual(res_c.status, OrderStatus.DRY_RUN)
+
+    def test_rr08_close_verifies_selected_position_row_and_available_qty_in_s06(self) -> None:
+        # (a) User switches highlighted position row to opposite direction before S06 -> recovers via S05 & closes once
+        ui = _FakeWH6UI(
+            contract_edit="IF2701",
+            panel_contract="IF2701",
+            lots_edit="1",
+            price_edit="对手价",
+            positions=[
+                {"合约": "IF2701", "方向": "多", "总仓": "2", "可用": "2"},
+                {"合约": "IF2701", "方向": "空", "总仓": "1", "可用": "1"},
+            ],
+        )
+        tampered = {"done": False}
+        executor = WH6Executor(pid=5001)
+        orig_verify = executor._verify_all_s06
+
+        def _tamper_selected_row(ctx, it):
+            if not tampered["done"]:
+                tampered["done"] = True
+                ui.selected_pos_row = {"合约": "IF2701", "方向": "空", "总仓": "1", "可用": "1"}
+            return orig_verify(ctx, it)
+
+        ui.confirm_texts_queue.append(
+            (["操作确认", "合约：IF2701", "卖平", "1手", "出价：对手价"], {"确定": 9001, "取消": 9002})
+        )
+        ui.on_confirm_click = lambda u: u.orders.append(
+            {"合同号": "ORD-RR08", "合约": "IF2701", "买卖": "卖", "开平": "平", "委托量": "1", "状态": "全成"}
+        )
+        intent = WH6OrderIntent(contract="IF2701", action="SELL_CLOSE", lots=1, price_mode="OPPONENT")
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, executor, ui)
+            stack.enter_context(patch.object(executor, "_verify_all_s06", side_effect=_tamper_selected_row))
+            res = executor.submit_order(intent)
+        self.assertTrue(res.ok)
+        self.assertEqual(ui.trade_btn_clicks, 1)
+        self.assertEqual(ui.confirm_clicks, 1)
+
+        # (b) Selected position row unreadable persistently -> aborts with 0 clicks
+        ui2 = _FakeWH6UI(
+            contract_edit="IF2701",
+            panel_contract="IF2701",
+            lots_edit="1",
+            price_edit="对手价",
+            positions=[{"合约": "IF2701", "方向": "多", "总仓": "2", "可用": "2"}],
+        )
+        ex2 = WH6Executor(pid=5001, max_step_retries=1, max_full_restarts=0)
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, ex2, ui2)
+            stack.enter_context(patch("bridges.wh6.executor._read_selected_list_row", return_value=None))
+            res2 = ex2.submit_order(intent)
+        self.assertFalse(res2.ok)
+        self.assertTrue(res2.definitely_not_sent)
+        self.assertEqual(ui2.trade_btn_clicks, 0)
+
+        # (c) Available closeable qty < intent.lots -> rejected with 0 clicks
+        ui3 = _FakeWH6UI(
+            contract_edit="IF2701",
+            panel_contract="IF2701",
+            lots_edit="2",
+            price_edit="对手价",
+            positions=[{"合约": "IF2701", "方向": "多", "总仓": "2", "可用": "1"}],
+        )
+        ex3 = WH6Executor(pid=5001)
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, ex3, ui3)
+            with self.assertRaises(WH6SafetyError) as ctx_err:
+                ex3.submit_order(WH6OrderIntent(contract="IF2701", action="SELL_CLOSE", lots=2, price_mode="OPPONENT"))
+        self.assertIn("可平数量不足", str(ctx_err.exception))
+        self.assertEqual(ui3.trade_btn_clicks, 0)
+
+    def test_rr09_unknown_popup_in_s07_alerts_without_clicking_and_watchlist_uses_bounded_lock(self) -> None:
+        import threading
+        from contracts import BridgeError
+
+        # (a) UNKNOWN popup during S07 -> never clicked, never REJECTED, pauses Bridge & records alert
+        ui = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+
+        def _spawn_unknown_popup(fake_ui: _FakeWH6UI, _active: dict) -> None:
+            fake_ui.dialogs.append(
+                DialogObservation(
+                    hwnd=9901,
+                    title="神秘系统弹窗",
+                    class_name="#32770",
+                    body_texts=("未知提示内容",),
+                    buttons={"确定": 9902},
+                )
+            )
+
+        ui.on_trade_click = _spawn_unknown_popup
+        bridge = WH6Bridge(pid=5001, auto_start_watchdog=False)
+        bridge._bind_process(_fake_proc(5001))
+        assert bridge._executor is not None
+        intent = OrderIntent(contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, price_type="LIMIT", price="3520.0")
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, bridge._executor, ui)
+            res = bridge.submit_order(intent)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, OrderStatus.UNKNOWN)
+        self.assertIn("UNKNOWN_POPUP", res.reason)
+        self.assertEqual(ui.confirm_clicks, 0)
+        self.assertEqual(ui.dismissed_popups, [])
+        self.assertTrue(bridge._recovery.state.paused)
+        self.assertTrue(any("神秘系统弹窗" in a for a in bridge._recovery.state.alerts))
+
+        # (b) Watchlist get/sync use bounded lock instead of hanging indefinitely (R06-c)
+        bridge_lock = WH6Bridge(pid=5001, auto_start_watchdog=False)
+        bridge_lock._bind_process(_fake_proc(5001))
+        bridge_lock._lock_wait_timeout = 0.05
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _hold_lock() -> None:
+            with bridge_lock._ui_lock:
+                entered.set()
+                release.wait(timeout=2.0)
+
+        t = threading.Thread(target=_hold_lock, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+        try:
+            with self.assertRaises(BridgeError) as e_get:
+                bridge_lock.get_watchlist()
+            self.assertEqual(e_get.exception.code, "E_WH6_LOCK_TIMEOUT")
+            with self.assertRaises(BridgeError) as e_sync:
+                bridge_lock.sync_watchlist(["CFFEX.IF2701"])
+            self.assertEqual(e_sync.exception.code, "E_WH6_LOCK_TIMEOUT")
+        finally:
+            release.set()
+            t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ from typing import Any, Mapping
 APP_VERSION = "0.1.0"
 DEFAULT_RUNTIME_CONFIG_REL = Path("config") / "runtime.json"
 LEGACY_SINGLE_CONFIG_REL = Path("config") / "symbols_sim.json"
+DEFAULT_WH6_STATE_FILE = ".local/wh6-bridge/state.json"
+DEFAULT_MOCK_STATE_FILE = ".local/mock-bridge/state.json"
 
 
 def is_frozen() -> bool:
@@ -51,6 +53,33 @@ def resolve_app_path(path: str | Path, *, base: Path | None = None) -> Path:
     if p.is_absolute():
         return p
     return ((base if base is not None else app_root()) / p).resolve()
+
+
+def resolve_bridge_state_path(
+    config: Mapping[str, Any],
+    bridge_name: str | None = None,
+    *,
+    base: Path | None = None,
+) -> Path:
+    """Resolve the active StateStore path isolated by Bridge type (FIX-R07).
+
+    - ``wh6`` uses ``config['state_file']`` (default ``.local/wh6-bridge/state.json``).
+    - ``mock`` isolates default WH6 paths to ``.local/mock-bridge/state.json`` while
+      honoring explicitly configured non-WH6 paths (e.g. test temp files).
+    """
+    active_bridge = str(bridge_name or config.get("bridge") or "wh6").strip().lower()
+    raw_state = str(config.get("state_file") or "").strip()
+    if active_bridge == "mock":
+        norm = raw_state.replace("\\", "/").lstrip("./")
+        if (
+            not raw_state
+            or norm == DEFAULT_WH6_STATE_FILE
+            or norm == DEFAULT_WH6_STATE_FILE.lstrip(".")
+            or norm.endswith("/" + DEFAULT_WH6_STATE_FILE)
+        ):
+            return resolve_app_path(DEFAULT_MOCK_STATE_FILE, base=base)
+        return resolve_app_path(raw_state, base=base)
+    return resolve_app_path(raw_state or DEFAULT_WH6_STATE_FILE, base=base)
 
 
 def default_config_path(*, base: Path | None = None) -> Path:

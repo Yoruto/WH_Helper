@@ -198,6 +198,26 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
         self.assertEqual(APP_VERSION, "0.1.0")
         self.assertEqual(resolve_app_path("config/runtime.json"), (_REPO_ROOT / "config" / "runtime.json").resolve())
 
+    def test_verify_runtime_output_file_and_none_stdout_fallback(self) -> None:
+        import importlib.util
+
+        entry_spec = importlib.util.spec_from_file_location("wh_entry", _REPO_ROOT / "release" / "entry.py")
+        assert entry_spec is not None and entry_spec.loader is not None
+        entry_mod = importlib.util.module_from_spec(entry_spec)
+        entry_spec.loader.exec_module(entry_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "report.json"
+            with patch.object(sys, "stdout", None):
+                entry_mod._emit_cli_json({"ok": True, "mode": "explicit"}, output_path=str(out_file), default_filename="verify_runtime_report.json")
+            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["mode"], "explicit")
+
+            with patch.dict(os.environ, {"WH_HELPER_ROOT": tmp}), patch.object(sys, "stdout", None):
+                entry_mod._emit_cli_json({"ok": True, "mode": "fallback"}, output_path=None, default_filename="verify_runtime_report.json")
+            fallback_file = Path(tmp) / ".local" / "verify_runtime_report.json"
+            self.assertTrue(fallback_file.is_file())
+            self.assertEqual(json.loads(fallback_file.read_text(encoding="utf-8"))["mode"], "fallback")
+
 
 if __name__ == "__main__":
     unittest.main()

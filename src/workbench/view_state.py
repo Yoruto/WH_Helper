@@ -282,12 +282,13 @@ def derive_alert_banner(
             if (
                 str(pending.get("status") or "").upper() == "UNKNOWN"
                 or str(pending.get("send_state") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+                or str(pending.get("cancel_status") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
             ):
                 unknown_contracts.append(cid)
 
     for cid, warns in (warnings_by_contract or {}).items():
         for w in warns:
-            if w.startswith(("UNTRACKED_POS:", "PENDING_AMBIGUOUS:", "PENDING_UNCONFIRMED:", "PENDING_UNKNOWN:")):
+            if w.startswith(("UNTRACKED_POS:", "PENDING_AMBIGUOUS:", "PENDING_UNCONFIRMED:", "PENDING_UNKNOWN:", "STATE_PERSIST_FAILED:")):
                 untracked_warnings.append(f"{cid}({w})")
 
     if unknown_contracts:

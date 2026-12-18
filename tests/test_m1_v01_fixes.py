@@ -44,12 +44,13 @@ from strategy_core.market.ctp_adapter import snapshot_to_dsv_tick
 from strategy_core.market.ctp_worker import _copy_depth_payload
 from strategy_core.market.market_data import normalize_ctp_depth
 from strategy_core.runtime import MultiSymbolRunner, build_market_context, run_once
-from strategy_core.scheduling import SessionWindow
+from strategy_core.scheduling import SessionWindow, resolve_session_window
 from strategy_core.state import StateStore, default_symbol_state, reconcile_symbol_state
 from workbench.services import AccountService, StartGateAction, evaluate_start_gate
 from workbench.view_state import derive_alert_banner, derive_diagnostics_rows
 
 _BJ = timezone(timedelta(hours=8))
+_BEIJING = _BJ
 
 
 def _fake_proc(pid: int = 4001, masked_account: str = "1234****78") -> WH6ProcessInfo:
@@ -1052,6 +1053,445 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
         )
         self.assertTrue(stopped_alert.visible)
         self.assertIn("无自动止损/止盈保护", stopped_alert.text)
+
+
+class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
+    """Directed regressions RR05, RR06, RR09 (R06-d persist failure, R06-e CTP stderr)."""
+
+    def test_rr05_cancel_pre_save_failure_blocks_click_and_uncertain_cancel_survives_restart_without_recancel(self) -> None:
+        from strategy_core.execution.types import BrokerOrderState, CancelStatus, SendState
+
+        session = resolve_session_window("SHFE.rb2701", datetime(2026, 12, 18, 10, 0, 0, tzinfo=_BEIJING))
+        spec = {
+            "contract_id": "SHFE.rb2701",
+            "tick_size": "1",
+            "multiplier": "10",
+            "open_offset": "20",
+            "stop_offset": "10",
+            "profit_offset": "30",
+            "order_volume": 3,
+        }
+
+        class _CancelTrackedBridge(MockBridge):
+            def __init__(self, responses: list[ExecutionResult]) -> None:
+                super().__init__(auto_fill=False)
+                self.responses = list(responses)
+                self.cancel_calls: list[str] = []
+
+            def cancel_order(self, order_id: str, *, before_cancel_boundary=None, check_execution_allowed=None) -> ExecutionResult:
+                if check_execution_allowed is not None:
+                    allowed, reason = check_execution_allowed()
+                    if not allowed:
+                        return ExecutionResult(False, OrderStatus.REJECTED, f"INTENT_EXPIRED:{reason}", order_id=order_id, raw_details={"definitely_not_sent": True})
+                if before_cancel_boundary is not None:
+                    before_cancel_boundary()
+                self.cancel_calls.append(order_id)
+                return self.responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            st = default_symbol_state()
+            st["pending_order"] = {
+                "child_order_id": "cid-c1",
+                "client_order_id": "cid-c1",
+                "order_id": "ORD-C1",
+                "native_id": "ORD-C1",
+                "local_order_id": "ORD-C1",
+                "contract_id": "SHFE.rb2701",
+                "effect": "OPEN",
+                "direction": "LONG",
+                "original_qty": 3,
+                "filled_qty": 1,
+                "reported_fill_qty": 1,
+                "send_state": SendState.NATIVE_SEEN.value,
+                "broker_state": BrokerOrderState.ALIVE.value,
+                "terminal_confirmed": False,
+                "submitted_at": time.time() - 120.0,
+                "cancel_attempts": 0,
+                "cancel_attempt": 0,
+                "last_cancel_at": 0.0,
+                "status": OrderStatus.PARTIAL.value,
+                "trading_day": session.trading_day,
+                "target": {"direction": "LONG", "theory": "3500", "stop": "10", "profit": "30"},
+            }
+            all_states = {"SHFE.rb2701": st}
+            acct_partial = AccountSnapshot(
+                captured_at="2026-12-18T10:00:00+08:00",
+                equity=Decimal("1000000"),
+                available=Decimal("850000"),
+                risk_ratio=Decimal("0.15"),
+                positions=[Position(contract="SHFE.rb2701", direction="LONG", today_qty=1, yesterday_qty=0, total_qty=1)],
+                orders=[
+                    Order(
+                        order_id="ORD-C1",
+                        contract="SHFE.rb2701",
+                        side="BUY",
+                        offset="OPEN",
+                        quantity=3,
+                        filled_quantity=1,
+                        status=OrderStatus.PARTIAL,
+                    )
+                ],
+            )
+            bridge = _CancelTrackedBridge(
+                [
+                    ExecutionResult(
+                        ok=False,
+                        status=OrderStatus.UNKNOWN,
+                        reason="UNKNOWN_CANCEL_UNVERIFIED",
+                        order_id="ORD-C1",
+                        raw_details={"cancel_state": "UNKNOWN", "filled_quantity": 1, "definitely_not_sent": False},
+                    )
+                ]
+            )
+
+            # (a) Pre-cancel store.save failure -> 0 cancel clicks, cancel_attempts stays 0
+            with patch.object(store, "save", side_effect=OSError("disk full")):
+                _out_fail, res_fail = run_once(
+                    state=st,
+                    snapshot=_make_quote("SHFE.rb2701", 3500.0),
+                    account=acct_partial,
+                    frame={"wall_time": "2026-12-18T10:00:00+08:00"},
+                    spec=spec,
+                    settings={"pending_cancel_seconds": 60, "block_trading_breaks": False},
+                    bridge=bridge,
+                    session_window=session,
+                    contract_id="SHFE.rb2701",
+                    store=store,
+                    all_states=all_states,
+                )
+            self.assertEqual(bridge.cancel_calls, [])
+            self.assertEqual(st["pending_order"]["cancel_attempts"], 0)
+            self.assertIsNone(st["pending_order"].get("cancel_status"))
+            self.assertIsNotNone(res_fail)
+
+            # (b) Cancel crosses boundary & returns UNKNOWN -> persisted with cancel_status=UNKNOWN; restart does NOT blindly re-cancel
+            _out_unk, _res_unk = run_once(
+                state=st,
+                snapshot=_make_quote("SHFE.rb2701", 3500.0),
+                account=acct_partial,
+                frame={"wall_time": "2026-12-18T10:00:01+08:00"},
+                spec=spec,
+                settings={"pending_cancel_seconds": 60, "block_trading_breaks": False},
+                bridge=bridge,
+                session_window=session,
+                contract_id="SHFE.rb2701",
+                store=store,
+                all_states=all_states,
+            )
+            self.assertEqual(bridge.cancel_calls, ["ORD-C1"])
+            reloaded = store.load()["SHFE.rb2701"]
+            self.assertEqual(reloaded["pending_order"]["cancel_status"], CancelStatus.UNKNOWN.value)
+            reloaded["pending_order"]["last_cancel_at"] = 0.0
+
+            # Next run after restart with order still PARTIAL -> MUST NOT re-click cancel
+            out_hold, res_hold = run_once(
+                state=reloaded,
+                snapshot=_make_quote("SHFE.rb2701", 3500.0),
+                account=acct_partial,
+                frame={"wall_time": "2026-12-18T10:00:20+08:00"},
+                spec=spec,
+                settings={"pending_cancel_seconds": 60, "block_trading_breaks": False},
+                bridge=bridge,
+                session_window=session,
+                contract_id="SHFE.rb2701",
+                store=store,
+                all_states={"SHFE.rb2701": reloaded},
+            )
+            self.assertEqual(bridge.cancel_calls, ["ORD-C1"])
+            self.assertIsNone(res_hold)
+            self.assertTrue(out_hold["decision"]["cancel_uncertain"])
+
+            # (c) Late terminal CANCELED with cumulative filled_quantity=2 -> reconciles cleanly without duplicating fills
+            acct_late = AccountSnapshot(
+                captured_at="2026-12-18T10:00:30+08:00",
+                equity=Decimal("1000000"),
+                available=Decimal("850000"),
+                risk_ratio=Decimal("0.15"),
+                positions=[Position(contract="SHFE.rb2701", direction="LONG", today_qty=2, yesterday_qty=0, total_qty=2)],
+                orders=[
+                    Order(
+                        order_id="ORD-C1",
+                        contract="SHFE.rb2701",
+                        side="BUY",
+                        offset="OPEN",
+                        quantity=3,
+                        filled_quantity=2,
+                        status=OrderStatus.CANCELED,
+                    )
+                ],
+            )
+            run_once(
+                state=reloaded,
+                snapshot=_make_quote("SHFE.rb2701", 3500.0),
+                account=acct_late,
+                frame={"wall_time": "2026-12-18T10:00:30+08:00"},
+                spec=spec,
+                settings={"pending_cancel_seconds": 60, "block_trading_breaks": False},
+                bridge=bridge,
+                session_window=session,
+                contract_id="SHFE.rb2701",
+                store=store,
+                all_states={"SHFE.rb2701": reloaded},
+            )
+            self.assertIsNone(reloaded["pending_order"])
+            self.assertEqual(reloaded["position"]["owned"], 2)
+            self.assertEqual(sum(f["quantity"] for f in reloaded["fills"]), 2)
+
+    def test_rr06_stop_strategy_blocks_all_automatic_open_close_scheduled_cancel_and_split_legs(self) -> None:
+        from strategy_core.execution.types import BrokerOrderState, SendState
+
+        session = resolve_session_window("SHFE.rb2701", datetime(2026, 12, 18, 10, 0, 0, tzinfo=_BEIJING))
+        spec = {
+            "contract_id": "SHFE.rb2701",
+            "tick_size": "1",
+            "multiplier": "10",
+            "open_offset": "20",
+            "stop_offset": "10",
+            "profit_offset": "30",
+            "order_volume": 2,
+        }
+        stopped = lambda: (False, "STRATEGY_STOPPED")
+
+        # (a) Tick STOP_LOSS close blocked when stopped
+        bridge_sl = MockBridge(auto_fill=True)
+        bridge_sl.connect()
+        bridge_sl.seed_position("SHFE.rb2701", "LONG", today_qty=2, avg_price="3500")
+        st_sl = default_symbol_state()
+        st_sl["position"] = {
+            "direction": "LONG", "owned": 2, "theory": "3500", "stop": "10", "profit": "30",
+            "peak": "0", "protected": False, "half_stage": 0, "exit_target": None, "entry_kind": "NORMAL_ENTRY",
+        }
+        out_sl, res_sl = run_once(
+            state=st_sl,
+            snapshot=_make_quote("SHFE.rb2701", 3480.0, day_high=3510.0, day_low=3480.0),
+            account=bridge_sl.get_account(),
+            frame={"wall_time": "2026-12-18T10:00:00+08:00"},
+            spec=spec,
+            settings={"block_trading_breaks": False},
+            bridge=bridge_sl,
+            session_window=session,
+            contract_id="SHFE.rb2701",
+            check_execution_allowed=stopped,
+        )
+        self.assertIsNone(res_sl)
+        self.assertEqual(bridge_sl.submitted_intents, [])
+        self.assertTrue(out_sl["decision"]["reason"].startswith("EXECUTION_STOPPED:"))
+        self.assertIsNone(st_sl["position"]["exit_target"])
+
+        # (b) No-tick due_contracts SCHEDULED_CLOSE blocked in MultiSymbolRunner.step()
+        bridge_sc = MockBridge(auto_fill=True)
+        bridge_sc.connect()
+        bridge_sc.seed_position("SHFE.rb2701", "LONG", today_qty=2, avg_price="3500")
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = MultiSymbolRunner(
+                symbols=[spec],
+                settings={"block_trading_breaks": False, "close_before_seconds": 20},
+                bridge=bridge_sc,
+                market_feed=_ScriptedFeed([]),
+                state_path=str(Path(tmp) / "state.json"),
+                check_execution_allowed=stopped,
+            )
+            runner.state_by_symbol["SHFE.rb2701"]["position"] = dict(st_sl["position"])
+            # 14:59:50 is inside scheduled close window (15:00:00 close, 20s before)
+            runner.step(now=datetime(2026, 12, 18, 14, 59, 50, tzinfo=_BEIJING))
+        self.assertEqual(bridge_sc.submitted_intents, [])
+
+        # (c) Auto-cancel blocked when stopped while keeping pending_order for reconciliation
+        bridge_c = MockBridge(auto_fill=False)
+        bridge_c.connect()
+        cancel_calls: list[str] = []
+        bridge_c.cancel_order = lambda oid, **kw: cancel_calls.append(oid)  # type: ignore[method-assign]
+        st_c = default_symbol_state()
+        st_c["pending_order"] = {
+            "child_order_id": "cid-stop-c",
+            "client_order_id": "cid-stop-c",
+            "order_id": "ORD-STOP-C",
+            "native_id": "ORD-STOP-C",
+            "local_order_id": "ORD-STOP-C",
+            "contract_id": "SHFE.rb2701",
+            "effect": "OPEN",
+            "direction": "LONG",
+            "original_qty": 1,
+            "filled_qty": 0,
+            "reported_fill_qty": 0,
+            "send_state": SendState.NATIVE_SEEN.value,
+            "broker_state": BrokerOrderState.ALIVE.value,
+            "terminal_confirmed": False,
+            "submitted_at": time.time() - 120.0,
+            "cancel_attempts": 0,
+            "cancel_attempt": 0,
+            "last_cancel_at": 0.0,
+            "status": OrderStatus.SUBMITTED.value,
+            "trading_day": session.trading_day,
+        }
+        acct_c = AccountSnapshot(
+            captured_at="2026-12-18T10:00:00+08:00",
+            equity=Decimal("1000000"),
+            available=Decimal("850000"),
+            risk_ratio=Decimal("0.15"),
+            positions=[],
+            orders=[Order(order_id="ORD-STOP-C", contract="SHFE.rb2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=0, status=OrderStatus.SUBMITTED)],
+        )
+        out_c, res_c = run_once(
+            state=st_c,
+            snapshot=_make_quote("SHFE.rb2701", 3500.0),
+            account=acct_c,
+            frame={"wall_time": "2026-12-18T10:00:00+08:00"},
+            spec=spec,
+            settings={"pending_cancel_seconds": 60, "block_trading_breaks": False},
+            bridge=bridge_c,
+            session_window=session,
+            contract_id="SHFE.rb2701",
+            check_execution_allowed=stopped,
+        )
+        self.assertIsNone(res_c)
+        self.assertEqual(cancel_calls, [])
+        self.assertEqual(out_c["decision"]["cancel_blocked"], "STRATEGY_STOPPED")
+        self.assertIsNotNone(st_c["pending_order"])
+
+        # (d) Split-leg close stops cleanly after leg 1 when user clicks Stop during leg 1
+        allow_flag = {"ok": True}
+
+        class _SplitStopBridge(MockBridge):
+            supports_explicit_close_offset = True
+
+            def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+                res = super().submit_order(intent)
+                allow_flag["ok"] = False  # stop right after leg 1 completes
+                return res
+
+        bridge_split = _SplitStopBridge(auto_fill=True)
+        bridge_split.connect()
+        bridge_split.seed_position("SHFE.rb2701", "LONG", today_qty=1, yesterday_qty=1, avg_price="3500")
+        st_split = default_symbol_state()
+        st_split["position"] = dict(st_sl["position"])
+        out_sp, _res_sp = run_once(
+            state=st_split,
+            snapshot=_make_quote("SHFE.rb2701", 3480.0, day_high=3510.0, day_low=3480.0),
+            account=bridge_split.get_account(),
+            frame={"wall_time": "2026-12-18T10:00:00+08:00"},
+            spec=spec,
+            settings={"block_trading_breaks": False},
+            bridge=bridge_split,
+            session_window=session,
+            contract_id="SHFE.rb2701",
+            check_execution_allowed=lambda: (allow_flag["ok"], "STRATEGY_STOPPED"),
+        )
+        # Only leg 1 (CLOSE_TODAY 1) ran; leg 2 (CLOSE 1) was stopped cleanly!
+        self.assertEqual(len(bridge_split.submitted_intents), 1)
+        self.assertEqual(bridge_split.submitted_intents[0].offset, "CLOSE_TODAY")
+        self.assertEqual(out_sp["decision"]["reason"], "STOP_LOSS")
+
+    def test_rr09_post_send_save_failure_warns_blocks_unsafe_send_and_ctp_stderr_is_captured_redacted(self) -> None:
+        from strategy_core.market.ctp_market import SubprocessCtpMarketClient
+        from strategy_core.market.market_data import CtpFeedConfig
+
+        # (a) R06-d: Post-send store.save failure does NOT remap order to not-sent, preserves pending, blocks future sends until save recovers
+        session = resolve_session_window("SHFE.rb2701", datetime(2026, 12, 18, 10, 0, 0, tzinfo=_BEIJING))
+        spec = {
+            "contract_id": "SHFE.rb2701",
+            "tick_size": "1",
+            "multiplier": "10",
+            "open_offset": "20",
+            "stop_offset": "10",
+            "profit_offset": "30",
+            "order_volume": 1,
+        }
+        bridge = MockBridge(auto_fill=False)
+        bridge.connect()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            st = default_symbol_state()
+            all_states = {"SHFE.rb2701": st}
+            save_attempts = {"n": 0, "fail_after_first": True}
+            orig_save = store.save
+
+            def _flaky_save(data):
+                save_attempts["n"] += 1
+                if save_attempts["fail_after_first"] and save_attempts["n"] >= 2:
+                    raise OSError("simulated post-send disk error")
+                return orig_save(data)
+
+            with patch.object(store, "save", side_effect=_flaky_save):
+                out1, res1 = run_once(
+                    state=st,
+                    snapshot=_make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0),
+                    account=bridge.get_account(),
+                    frame={"wall_time": "2026-12-18T10:00:00+08:00"},
+                    spec=spec,
+                    settings={"block_trading_breaks": False, "first_minute_hysteresis_enabled": False},
+                    bridge=bridge,
+                    session_window=session,
+                    contract_id="SHFE.rb2701",
+                    store=store,
+                    all_states=all_states,
+                )
+            self.assertIsNotNone(res1)
+            self.assertTrue(res1.ok)
+            self.assertIsNotNone(st["pending_order"])
+            self.assertIn("persist_error", st)
+            self.assertTrue(any(w.startswith("STATE_PERSIST_FAILED:") for w in out1["warnings"]))
+
+            # While disk save still fails, a subsequent send attempt is blocked with visible warning
+            st_flat = default_symbol_state()
+            st_flat["persist_error"] = "simulated disk error"
+            with patch.object(store, "save", side_effect=OSError("still failing")):
+                out2, res2 = run_once(
+                    state=st_flat,
+                    snapshot=_make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0),
+                    account=bridge.get_account(),
+                    frame={"wall_time": "2026-12-18T10:01:00+08:00"},
+                    spec=spec,
+                    settings={"block_trading_breaks": False, "first_minute_hysteresis_enabled": False},
+                    bridge=bridge,
+                    session_window=session,
+                    contract_id="SHFE.rb2701",
+                    store=store,
+                    all_states={"SHFE.rb2701": st_flat},
+                )
+            self.assertIsNone(res2)
+            self.assertTrue(out2["decision"]["reason"].startswith("EXECUTION_STOPPED:STATE_PERSIST_DIRTY"))
+            self.assertTrue(any(w.startswith("STATE_PERSIST_FAILED:") for w in out2["decision"]["warnings"]))
+
+            # Once store.save recovers, persist_error clears cleanly
+            run_once(
+                state=st_flat,
+                snapshot=_make_quote("SHFE.rb2701", 3505.0, day_high=3510.0, day_low=3500.0),
+                account=bridge.get_account(),
+                frame={"wall_time": "2026-12-18T10:02:00+08:00"},
+                spec=spec,
+                settings={"block_trading_breaks": False, "first_minute_hysteresis_enabled": False},
+                bridge=bridge,
+                session_window=session,
+                contract_id="SHFE.rb2701",
+                store=store,
+                all_states={"SHFE.rb2701": st_flat},
+            )
+            self.assertNotIn("persist_error", st_flat)
+
+        # (b) R06-e: CTP worker subprocess stderr is captured non-blockingly and redacted
+        script = "import sys; sys.stderr.write('worker crash password=supersecret99 detail=ok\\n'); sys.stderr.flush(); sys.exit(7)"
+        client = SubprocessCtpMarketClient(
+            CtpFeedConfig(enabled=True, front_url="tcp://127.0.0.1:1"),
+            boot_id="test-rr09",
+            worker_command_override=[sys.executable, "-c", script],
+        )
+        try:
+            client.start(["SHFE.rb2701"])
+            deadline = time.monotonic() + 3.0
+            st_feed = client.status()
+            while time.monotonic() < deadline and not st_feed.get("last_stderr_tail"):
+                time.sleep(0.05)
+                st_feed = client.status()
+            tail = st_feed.get("last_stderr_tail") or []
+            self.assertTrue(tail, f"Expected non-empty stderr tail, got status={st_feed}")
+            joined = "\n".join(tail)
+            self.assertIn("worker crash", joined)
+            self.assertNotIn("supersecret99", joined)
+            self.assertIn("password=<REDACTED>", joined)
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":

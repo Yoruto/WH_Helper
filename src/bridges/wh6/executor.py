@@ -26,7 +26,7 @@ except (AttributeError, OSError):
 
 from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
 from bridges.wh6.reader import AccountSnapshot, read_account_snapshot
-from bridges.wh6.status import parse_row_filled_qty, parse_wh6_order_status
+from bridges.wh6.status import parse_row_filled_qty, parse_wh6_nonneg_int, parse_wh6_order_status
 from contracts import OrderStatus
 from bridges.wh6.ui_tree import (
     PopupCategory,
@@ -1028,7 +1028,7 @@ def _select_list_row(pid: int, account_hwnd: int, table_aid: int, predicate) -> 
 
 
 def _read_selected_list_row(pid: int, account_hwnd: int, table_aid: int) -> dict[str, str] | None:
-    """Read the currently selected row dict from a WH6 SysListView32 table via UIA SelectionItemPattern."""
+    """Read the currently selected row dict from a WH6 SysListView32 table via UIA or Win32 LVM fallback."""
     try:
         uia, client = _get_uia()
         root = client.ElementFromHandle(account_hwnd)
@@ -1047,6 +1047,17 @@ def _read_selected_list_row(pid: int, account_hwnd: int, table_aid: int) -> dict
             client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_HeaderItemControlTypeId),
         )
         headers = [(headers_el.GetElement(i).CurrentName or '').strip() for i in range(headers_el.Length)] if headers_el else []
+
+        def _item_to_row(item_obj: Any) -> dict[str, str] | None:
+            children = item_obj.FindAll(
+                uia.TreeScope_Children,
+                client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
+            )
+            cells = [(children.GetElement(j).CurrentName or '').strip() for j in range(children.Length)] if children else []
+            if not cells or any(c == '合计' for c in cells[:2]):
+                return None
+            return dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
+
         for i in range(items.Length):
             item = items.GetElement(i)
             try:
@@ -1058,14 +1069,16 @@ def _read_selected_list_row(pid: int, account_hwnd: int, table_aid: int) -> dict
                     continue
             except Exception:
                 continue
-            children = item.FindAll(
-                uia.TreeScope_Children,
-                client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
-            )
-            cells = [(children.GetElement(j).CurrentName or '').strip() for j in range(children.Length)] if children else []
-            if not cells or any(c == '合计' for c in cells[:2]):
-                continue
-            return dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
+            row = _item_to_row(item)
+            if row is not None:
+                return row
+
+        # Targeted Win32 SysListView32 fallback: LVM_GETNEXTITEM (0x100C) + LVNI_SELECTED (0x0002)
+        table_hwnd = _find_child_by_aid(account_hwnd, table_aid)
+        if table_hwnd is not None:
+            sel_idx = _send_message_timeout(table_hwnd, 0x100C, -1, 0x0002)
+            if 0 <= sel_idx < items.Length:
+                return _item_to_row(items.GetElement(sel_idx))
     except Exception:
         return None
     return None
@@ -1373,6 +1386,8 @@ class WH6Executor:
                     if btn:
                         dismiss_dialog(dlg, btn)
                     return f'REJECTED:{dec.reason}'
+                if dec.category == PopupCategory.UNKNOWN:
+                    return f'UNKNOWN_POPUP:{dec.reason}'
             snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
             if snap.orders is not None:
                 assigned_rows, excess_unassigned = _find_new_matching_rows(
@@ -1384,7 +1399,13 @@ class WH6Executor:
                 # 1) Unique newly assigned 合同号 matching contract/side/offset/lots
                 if len(assigned_rows) == 1:
                     row = assigned_rows[0]
-                    return f"ORDER:{row.get('状态', 'UNKNOWN')}:{(row.get('合同号') or '').strip()}"
+                    cno = (row.get('合同号') or '').strip()
+                    st_txt = str(row.get('状态') or '').strip()
+                    if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
+                        return f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
+                    if cno:
+                        return f"ORDER:{st_txt or 'UNKNOWN'}:{cno}"
+                    return 'UNKNOWN_NO_ORDER_ID'
                 if len(assigned_rows) > 1:
                     return 'UNKNOWN_AMBIGUOUS'
                 # 2) Excess newly added rows without 合同号 (e.g. transient '已发' or immediate '废单')
@@ -1399,8 +1420,129 @@ class WH6Executor:
                     return 'UNKNOWN_AMBIGUOUS'
             time.sleep(0.25)
         if last_transient_status:
-            return f"ORDER:{last_transient_status}:"
+            return f"UNKNOWN_NO_ORDER_ID:{last_transient_status}"
         return 'UNKNOWN_TIMEOUT'
+
+    @staticmethod
+    def _classify_submit_reconcile_result(
+        ctx: OperationContext,
+        reconciled: str,
+        *,
+        texts: list[str],
+        contract_rb: str | None,
+        baseline_ids: tuple[str, ...],
+        success_reason: str,
+        timeout_reason: str | None = None,
+    ) -> ExecutionResult:
+        """Unified S07/S08/S09 post-send result classification (FIX-R01)."""
+        raw_reconciled = (reconciled or '').strip()
+        if raw_reconciled.startswith('REJECTED:'):
+            ctx.record_event(
+                OperationStep.S09_RECONCILE,
+                RecoveryAction.PAUSE_OR_RECONCILE,
+                result=raw_reconciled,
+                code="REJECTED",
+            )
+            return ExecutionResult(
+                False,
+                False,
+                raw_reconciled,
+                texts,
+                contract_rb,
+                raw_reconciled,
+                definitely_not_sent=False,
+                send_possible=True,
+                baseline_order_ids=baseline_ids,
+                diagnostic_events=tuple(ctx.events),
+            )
+        if raw_reconciled.startswith('ORDER:'):
+            parts = raw_reconciled.split(':', 2)
+            raw_status = parts[1].strip() if len(parts) >= 2 else ''
+            order_id = parts[2].strip() if len(parts) >= 3 else ''
+            parsed = parse_wh6_order_status(raw_status)
+            if parsed == OrderStatus.REJECTED:
+                rej_reason = f'REJECTED:{raw_status}'
+                ctx.record_event(
+                    OperationStep.S09_RECONCILE,
+                    RecoveryAction.PAUSE_OR_RECONCILE,
+                    result=raw_reconciled,
+                    code="REJECTED",
+                )
+                return ExecutionResult(
+                    False,
+                    False,
+                    rej_reason,
+                    texts,
+                    contract_rb,
+                    raw_reconciled,
+                    definitely_not_sent=False,
+                    send_possible=True,
+                    baseline_order_ids=baseline_ids,
+                    diagnostic_events=tuple(ctx.events),
+                )
+            if order_id and parsed != OrderStatus.UNKNOWN:
+                ctx.record_event(
+                    OperationStep.S09_RECONCILE,
+                    RecoveryAction.CONTINUE,
+                    result=raw_reconciled,
+                    code=success_reason,
+                )
+                return ExecutionResult(
+                    True,
+                    False,
+                    success_reason,
+                    texts,
+                    contract_rb,
+                    raw_reconciled,
+                    definitely_not_sent=False,
+                    send_possible=True,
+                    baseline_order_ids=baseline_ids,
+                    diagnostic_events=tuple(ctx.events),
+                )
+            unk_reason = 'UNKNOWN_NO_ORDER_ID' if not order_id else f'UNKNOWN_STATUS:{raw_status}'
+            ctx.record_event(
+                OperationStep.S09_RECONCILE,
+                RecoveryAction.PAUSE_OR_RECONCILE,
+                result=raw_reconciled,
+                code=unk_reason,
+            )
+            return ExecutionResult(
+                False,
+                False,
+                unk_reason,
+                texts,
+                contract_rb,
+                'UNKNOWN',
+                definitely_not_sent=False,
+                send_possible=True,
+                baseline_order_ids=baseline_ids,
+                diagnostic_events=tuple(ctx.events),
+            )
+
+        if raw_reconciled == 'UNKNOWN_TIMEOUT' and timeout_reason:
+            unk_reason = timeout_reason
+        elif raw_reconciled.startswith('UNKNOWN'):
+            unk_reason = raw_reconciled
+        else:
+            unk_reason = f'UNKNOWN:{raw_reconciled}' if raw_reconciled else 'UNKNOWN'
+        ctx.record_event(
+            OperationStep.S09_RECONCILE,
+            RecoveryAction.PAUSE_OR_RECONCILE,
+            result=unk_reason,
+            code="UNKNOWN",
+        )
+        return ExecutionResult(
+            False,
+            False,
+            unk_reason,
+            texts,
+            contract_rb,
+            'UNKNOWN',
+            definitely_not_sent=False,
+            send_possible=True,
+            baseline_order_ids=baseline_ids,
+            diagnostic_events=tuple(ctx.events),
+        )
 
     def _check_no_new_order_after_cancel(
         self,
@@ -1427,9 +1569,21 @@ class WH6Executor:
         )
         if not assigned_rows and not excess_unassigned:
             return True, None
-        if len(assigned_rows) == 1:
+        if len(assigned_rows) == 1 and not excess_unassigned:
             row = assigned_rows[0]
-            return False, f"ORDER:{row.get('状态', 'UNKNOWN')}:{(row.get('合同号') or '').strip()}"
+            cno = (row.get('合同号') or '').strip()
+            st_txt = str(row.get('状态') or '').strip()
+            if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
+                return False, f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
+            if cno:
+                return False, f"ORDER:{st_txt or 'UNKNOWN'}:{cno}"
+            return False, 'UNKNOWN_NO_ORDER_ID'
+        if not assigned_rows and len(excess_unassigned) == 1:
+            row = excess_unassigned[0]
+            st_txt = str(row.get('状态') or '').strip()
+            if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
+                return False, f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
+            return False, (f"UNKNOWN_NO_ORDER_ID:{st_txt}" if st_txt else 'UNKNOWN_NO_ORDER_ID')
         return False, 'UNKNOWN_AMBIGUOUS'
 
     def _target_button_aid(self, action: str) -> int:
@@ -1507,15 +1661,46 @@ class WH6Executor:
                     f"PRICE_MODE_DRIFT:expected={exp_label!r},actual={price_txt!r}",
                 )
 
-        # 4) Action button + position check for close
+        # 4) Action button + position & selected-row verification for close (FIX-R05 / AUD-08)
         if intent.action in {'SELL_CLOSE', 'BUY_CLOSE'}:
             target_dir = '多' if intent.action == 'SELL_CLOSE' else '空'
-            has_pos = any(
-                (r.get('合约') or '').upper() == intent.contract.upper() and r.get('方向') == target_dir
-                for r in pre_submit_snap.positions
+            pos_row = next(
+                (
+                    r
+                    for r in pre_submit_snap.positions
+                    if (r.get('合约') or '').upper() == intent.contract.upper() and r.get('方向') == target_dir
+                ),
+                None,
             )
-            if not has_pos:
+            if pos_row is None:
                 raise WH6SafetyError(f'未找到 {intent.contract} {target_dir} 仓，拒绝平仓', send_possible=False)
+            avail_raw = pos_row.get('可用')
+            if avail_raw is None or not str(avail_raw).strip():
+                avail_raw = pos_row.get('总仓')
+            avail_qty = parse_wh6_nonneg_int(avail_raw)
+            if avail_qty is not None and avail_qty < intent.lots:
+                raise WH6SafetyError(
+                    f'{intent.contract} {target_dir} 可平数量不足 (可用={avail_qty}, 需要={intent.lots})，拒绝平仓',
+                    send_possible=False,
+                )
+            pos_table_aid = self._aid("positions_table", 2410)
+            sel_pos = _read_selected_list_row(ctx.pid, ctx.account_hwnd, pos_table_aid)
+            if sel_pos is None:
+                return (
+                    OperationStep.S05_ACTION,
+                    pre_submit_snap,
+                    None,
+                    "CLOSE_SELECTED_ROW_UNREADABLE",
+                )
+            sel_contract = str(sel_pos.get('合约') or '').strip()
+            sel_dir = str(sel_pos.get('方向') or '').strip()
+            if sel_contract.upper() != intent.contract.upper() or sel_dir != target_dir:
+                return (
+                    OperationStep.S05_ACTION,
+                    pre_submit_snap,
+                    None,
+                    f"CLOSE_SELECTED_ROW_DRIFT:actual={sel_contract!r}/{sel_dir!r}",
+                )
 
         btn_aid = self._target_button_aid(intent.action)
         btn_hwnd = _find_child_by_aid(ctx.account_hwnd, btn_aid)
@@ -1919,6 +2104,25 @@ class WH6Executor:
                             diagnostic_events=tuple(ctx.events),
                         )
 
+                # FIX-R04: dry_run terminates strictly BEFORE before_send_boundary and any trade button click
+                if intent.dry_run:
+                    ctx.record_event(
+                        OperationStep.S06_VERIFY,
+                        RecoveryAction.CONTINUE,
+                        result="DRY_RUN_VERIFIED",
+                        code="DRY_RUN_VERIFIED",
+                    )
+                    return ExecutionResult(
+                        True,
+                        True,
+                        'DRY_RUN_VERIFIED',
+                        [],
+                        contract_rb,
+                        definitely_not_sent=True,
+                        send_possible=False,
+                        diagnostic_events=tuple(ctx.events),
+                    )
+
                 # Capture tight S06 baseline and atomically persist SEND_POSSIBLE via Core callback
                 baseline = build_order_baseline(pre_submit_snap.orders)
                 ctx.baseline = baseline
@@ -1960,7 +2164,7 @@ class WH6Executor:
                                     ctx.record_event(OperationStep.S07_CONFIRM, RecoveryAction.PAUSE_OR_RECONCILE, result=dec.reason, code="PRE_SEND_REJECTED")
                                     return ExecutionResult(
                                         False,
-                                        intent.dry_run,
+                                        False,
                                         f'PRE_SEND_REJECTED:{dec.reason}',
                                         list(dlg.body_texts),
                                         contract_rb,
@@ -1969,24 +2173,35 @@ class WH6Executor:
                                         baseline_order_ids=baseline_ids,
                                         diagnostic_events=tuple(ctx.events),
                                     )
-                                return ExecutionResult(
-                                    bool(found_status and found_status.startswith('ORDER:')),
-                                    intent.dry_run,
-                                    found_status or dec.reason,
-                                    list(dlg.body_texts),
-                                    contract_rb,
+                                return self._classify_submit_reconcile_result(
+                                    ctx,
                                     found_status or 'UNKNOWN',
-                                    definitely_not_sent=False,
-                                    send_possible=True,
-                                    baseline_order_ids=baseline_ids,
-                                    diagnostic_events=tuple(ctx.events),
+                                    texts=list(dlg.body_texts),
+                                    contract_rb=contract_rb,
+                                    baseline_ids=baseline_ids,
+                                    success_reason='CONFIRMED_NO_DIALOG',
+                                )
+                            if dec.category == PopupCategory.UNKNOWN:
+                                ctx.record_event(
+                                    OperationStep.S07_CONFIRM,
+                                    RecoveryAction.PAUSE_OR_RECONCILE,
+                                    result=dec.reason,
+                                    code="UNKNOWN_POPUP",
+                                )
+                                return self._classify_submit_reconcile_result(
+                                    ctx,
+                                    f'UNKNOWN_POPUP:{dec.reason}',
+                                    texts=list(dlg.body_texts),
+                                    contract_rb=contract_rb,
+                                    baseline_ids=baseline_ids,
+                                    success_reason='CONFIRMED_NO_DIALOG',
                                 )
                         if dialog_hwnd is not None:
                             break
                     time.sleep(0.05)
 
                 if dialog_hwnd is None:
-                    # Missing confirm dialog is NOT proof of not-sent -> reconcile against S06 baseline (R10/R11)
+                    # Missing confirm dialog is NOT proof of not-sent -> reconcile against S06 baseline (R10/R11/FIX-R01)
                     ctx.step = OperationStep.S09_RECONCILE
                     reconcile_timeout = max(1.5, min(3.0, ctx.remaining_seconds()))
                     reconciled = self.reconcile_after_submit(
@@ -1998,52 +2213,19 @@ class WH6Executor:
                         intent=intent,
                         baseline=baseline,
                     )
-                    if reconciled.startswith('ORDER:'):
-                        parts = reconciled.split(':', 2)
-                        has_id = len(parts) == 3 and bool(parts[2].strip())
-                        ctx.record_event(OperationStep.S09_RECONCILE, RecoveryAction.PAUSE_OR_RECONCILE, result=reconciled, code="CONFIRMED_NO_DIALOG" if has_id else "UNKNOWN_NO_ORDER_ID")
-                        return ExecutionResult(
-                            has_id,
-                            False,
-                            'CONFIRMED_NO_DIALOG' if has_id else 'UNKNOWN_NO_ORDER_ID',
-                            [],
-                            contract_rb,
-                            reconciled if has_id else 'UNKNOWN',
-                            definitely_not_sent=False,
-                            send_possible=True,
-                            baseline_order_ids=baseline_ids,
-                            diagnostic_events=tuple(ctx.events),
-                        )
-                    if reconciled.startswith('REJECTED:'):
-                        return ExecutionResult(
-                            False,
-                            False,
-                            reconciled,
-                            [],
-                            contract_rb,
-                            reconciled,
-                            definitely_not_sent=False,
-                            send_possible=True,
-                            baseline_order_ids=baseline_ids,
-                            diagnostic_events=tuple(ctx.events),
-                        )
-                    ctx.record_event(OperationStep.S09_RECONCILE, RecoveryAction.PAUSE_OR_RECONCILE, result="UNKNOWN_NO_CONFIRM_DIALOG", code="UNKNOWN")
-                    return ExecutionResult(
-                        False,
-                        intent.dry_run,
-                        'UNKNOWN_NO_CONFIRM_DIALOG',
-                        [],
-                        contract_rb,
-                        'UNKNOWN',
-                        definitely_not_sent=False,
-                        send_possible=True,
-                        baseline_order_ids=baseline_ids,
-                        diagnostic_events=tuple(ctx.events),
+                    return self._classify_submit_reconcile_result(
+                        ctx,
+                        reconciled,
+                        texts=[],
+                        contract_rb=contract_rb,
+                        baseline_ids=baseline_ids,
+                        success_reason='CONFIRMED_NO_DIALOG',
+                        timeout_reason='UNKNOWN_NO_CONFIRM_DIALOG',
                     )
 
                 time.sleep(0.15)
                 texts, buttons = _read_dialog_texts(dialog_hwnd)
-                verified, mismatch_step, verify_detail, _parsed = verify_confirm_dialog(texts, intent)
+                verified, _mismatch_step, verify_detail, _parsed = verify_confirm_dialog(texts, intent)
 
                 # Re-check account identity immediately before confirming
                 if verified:
@@ -2051,7 +2233,7 @@ class WH6Executor:
 
                 cancel_hwnd = buttons.get('取消')
                 confirm_hwnd = buttons.get('确定')
-                if intent.dry_run or not verified or confirm_hwnd is None:
+                if not verified or confirm_hwnd is None:
                     if cancel_hwnd:
                         _click_hwnd(cancel_hwnd)
                     else:
@@ -2063,30 +2245,22 @@ class WH6Executor:
                             dialog_closed = True
                             break
                         time.sleep(0.05)
-                    reason = (
-                        'DRY_RUN_CANCELLED'
-                        if intent.dry_run
-                        else (f'DIALOG_MISMATCH:{verify_detail}' if not verified else 'NO_CONFIRM_BTN')
-                    )
+                    reason = f'DIALOG_MISMATCH:{verify_detail}' if not verified else 'NO_CONFIRM_BTN'
                     no_new, found_status = self._check_no_new_order_after_cancel(
                         ctx.pid, ctx.account_hwnd, intent, baseline
                     )
                     if dialog_closed and no_new:
-                        # Whitelist #1 satisfied: provably NOT sent!
-                        if not intent.dry_run and not verified:
-                            target_rollback = mismatch_step or OperationStep.S01_PREPARE
-                            ctx.send_possible = False
-                            ok_retry, _stop = self._schedule_pre_send_recovery(
-                                ctx,
-                                target_rollback,
-                                verify_detail,
-                                force_restart=(target_rollback == OperationStep.S01_PREPARE),
-                            )
-                            if ok_retry:
-                                continue
+                        # FIX-R01: Whitelist #1 satisfied -> return to Core without clearing send_possible
+                        # or retrying old intent inside Executor.
+                        ctx.record_event(
+                            OperationStep.S07_CONFIRM,
+                            RecoveryAction.PAUSE_OR_RECONCILE,
+                            result=reason,
+                            code="NOT_SENT_CONFIRMED",
+                        )
                         return ExecutionResult(
-                            intent.dry_run and verified,
-                            intent.dry_run,
+                            False,
+                            False,
                             reason,
                             texts,
                             contract_rb,
@@ -2095,14 +2269,25 @@ class WH6Executor:
                             baseline_order_ids=baseline_ids,
                             diagnostic_events=tuple(ctx.events),
                         )
+                    if dialog_closed and found_status and (
+                        found_status.startswith('ORDER:') or found_status.startswith('REJECTED:')
+                    ):
+                        return self._classify_submit_reconcile_result(
+                            ctx,
+                            found_status,
+                            texts=texts,
+                            contract_rb=contract_rb,
+                            baseline_ids=baseline_ids,
+                            success_reason='CONFIRMED_AFTER_CANCEL_CHECK',
+                        )
                     ctx.record_event(OperationStep.S07_CONFIRM, RecoveryAction.PAUSE_OR_RECONCILE, result=found_status or reason, code="CANCEL_UNVERIFIED")
                     return ExecutionResult(
                         False,
-                        intent.dry_run,
+                        False,
                         found_status or f'UNKNOWN_CANCEL_UNVERIFIED:{reason}',
                         texts,
                         contract_rb,
-                        found_status or 'UNKNOWN',
+                        'UNKNOWN',
                         definitely_not_sent=False,
                         send_possible=True,
                         baseline_order_ids=baseline_ids,
@@ -2126,52 +2311,34 @@ class WH6Executor:
                     intent=intent,
                     baseline=baseline,
                 )
-                if reconciled.startswith('REJECTED:'):
-                    return ExecutionResult(
-                        False,
-                        False,
-                        reconciled,
-                        texts,
-                        contract_rb,
-                        reconciled,
-                        definitely_not_sent=False,
-                        send_possible=True,
-                        baseline_order_ids=baseline_ids,
-                        diagnostic_events=tuple(ctx.events),
-                    )
-                if reconciled.startswith('UNKNOWN'):
-                    return ExecutionResult(
-                        False,
-                        False,
-                        reconciled,
-                        texts,
-                        contract_rb,
-                        reconciled,
-                        definitely_not_sent=False,
-                        send_possible=True,
-                        baseline_order_ids=baseline_ids,
-                        diagnostic_events=tuple(ctx.events),
-                    )
-                return ExecutionResult(
-                    True,
-                    False,
-                    'CONFIRMED',
-                    texts,
-                    contract_rb,
+                return self._classify_submit_reconcile_result(
+                    ctx,
                     reconciled,
-                    definitely_not_sent=False,
-                    send_possible=True,
-                    baseline_order_ids=baseline_ids,
-                    diagnostic_events=tuple(ctx.events),
+                    texts=texts,
+                    contract_rb=contract_rb,
+                    baseline_ids=baseline_ids,
+                    success_reason='CONFIRMED',
                 )
             except WH6SafetyError as exc:
                 raise WH6SafetyError(str(exc), send_possible=True) from exc
             except Exception as exc:
                 raise WH6SafetyError(f'越过发送边界后执行异常: {exc}', send_possible=True) from exc
 
-    def cancel_order(self, contract_no: str, *, dry_run: bool = False) -> ExecutionResult:
+    def cancel_order(
+        self,
+        contract_no: str,
+        *,
+        dry_run: bool = False,
+        before_cancel_boundary: Callable[[], None] | None = None,
+        check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    ) -> ExecutionResult:
         with self._lock:
-            return self._cancel_order_locked(contract_no, dry_run=dry_run)
+            return self._cancel_order_locked(
+                contract_no,
+                dry_run=dry_run,
+                before_cancel_boundary=before_cancel_boundary,
+                check_execution_allowed=check_execution_allowed,
+            )
 
     @staticmethod
     def _parse_row_filled_qty(row: dict[str, Any] | None) -> int | None:
@@ -2191,6 +2358,7 @@ class WH6Executor:
         deadline = time.monotonic() + timeout
         last_status = ''
         last_filled: int | None = None
+        saw_target_row = False
         target_no = contract_no.strip()
         while True:
             dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds={acct_hwnd})
@@ -2208,50 +2376,79 @@ class WH6Executor:
                             list(texts) + list(dlg.body_texts),
                             reconciled_status=last_status or None,
                             filled_quantity=last_filled,
+                            send_possible=True,
+                        )
+                    if dec.category == PopupCategory.UNKNOWN:
+                        return ExecutionResult(
+                            False,
+                            dry_run,
+                            f'UNKNOWN_POPUP:{dec.reason}',
+                            list(texts) + list(dlg.body_texts),
+                            reconciled_status=last_status or None,
+                            filled_quantity=last_filled,
+                            definitely_not_sent=False,
+                            send_possible=True,
                         )
 
             snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
-            row_after = next(
-                (r for r in (snap_after.orders or []) if (r.get('合同号') or '').strip() == target_no),
-                None,
-            )
-            status_after = str((row_after or {}).get('状态') or '').strip()
-            filled_qty = self._parse_row_filled_qty(row_after)
-            if status_after:
-                last_status = status_after
-            if filled_qty is not None:
-                last_filled = filled_qty
+            if snap_after.orders is not None:
+                row_after = next(
+                    (r for r in snap_after.orders if (r.get('合同号') or '').strip() == target_no),
+                    None,
+                )
+                if row_after is not None:
+                    saw_target_row = True
+                status_after = str((row_after or {}).get('状态') or '').strip()
+                filled_qty = self._parse_row_filled_qty(row_after)
+                if status_after:
+                    last_status = status_after
+                if filled_qty is not None:
+                    last_filled = filled_qty
 
-            parsed_status = parse_wh6_order_status(status_after)
-            if parsed_status == OrderStatus.CANCELED:
-                return ExecutionResult(
-                    True,
-                    dry_run,
-                    'CANCELED',
-                    texts,
-                    reconciled_status=status_after,
-                    filled_quantity=last_filled,
-                )
-            if parsed_status == OrderStatus.FILLED:
-                return ExecutionResult(
-                    False,
-                    dry_run,
-                    f'FILLED:{status_after}',
-                    texts,
-                    reconciled_status=status_after,
-                    filled_quantity=last_filled,
-                )
-            if parsed_status == OrderStatus.REJECTED:
-                return ExecutionResult(
-                    False,
-                    dry_run,
-                    f'CANCEL_REJECTED:{status_after}',
-                    texts,
-                    reconciled_status=status_after,
-                    filled_quantity=last_filled,
-                )
+                parsed_status = parse_wh6_order_status(status_after)
+                if parsed_status == OrderStatus.CANCELED:
+                    return ExecutionResult(
+                        True,
+                        dry_run,
+                        'CANCELED',
+                        texts,
+                        reconciled_status=status_after,
+                        filled_quantity=last_filled,
+                        send_possible=True,
+                    )
+                if parsed_status == OrderStatus.FILLED:
+                    return ExecutionResult(
+                        False,
+                        dry_run,
+                        f'FILLED:{status_after}',
+                        texts,
+                        reconciled_status=status_after,
+                        filled_quantity=last_filled,
+                        send_possible=True,
+                    )
+                if parsed_status == OrderStatus.REJECTED:
+                    return ExecutionResult(
+                        False,
+                        dry_run,
+                        f'CANCEL_REJECTED:{status_after}',
+                        texts,
+                        reconciled_status=status_after,
+                        filled_quantity=last_filled,
+                        send_possible=True,
+                    )
 
             if time.monotonic() >= deadline:
+                if not saw_target_row:
+                    return ExecutionResult(
+                        False,
+                        dry_run,
+                        'UNKNOWN_CANCEL_ROW_UNREADABLE',
+                        texts,
+                        reconciled_status=None,
+                        filled_quantity=last_filled,
+                        definitely_not_sent=False,
+                        send_possible=True,
+                    )
                 return ExecutionResult(
                     False,
                     dry_run,
@@ -2259,10 +2456,31 @@ class WH6Executor:
                     texts,
                     reconciled_status=last_status or None,
                     filled_quantity=last_filled,
+                    definitely_not_sent=False,
+                    send_possible=True,
                 )
             time.sleep(0.15)
 
-    def _cancel_order_locked(self, contract_no: str, *, dry_run: bool = False) -> ExecutionResult:
+    def _cancel_order_locked(
+        self,
+        contract_no: str,
+        *,
+        dry_run: bool = False,
+        before_cancel_boundary: Callable[[], None] | None = None,
+        check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    ) -> ExecutionResult:
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                return ExecutionResult(
+                    False,
+                    dry_run,
+                    f'INTENT_EXPIRED:{deny_reason}',
+                    [],
+                    definitely_not_sent=True,
+                    send_possible=False,
+                )
+
         pid, acct_hwnd, snap_pre = self._prepare()
         target_no = contract_no.strip()
 
@@ -2307,9 +2525,21 @@ class WH6Executor:
                 )
 
         ord_table_aid = self._aid("orders_table", 2411)
-        # Select target order row and re-verify selected 合同号 right before clicking cancel_btn (R14)
+        # Select target order row and strictly re-verify selected 合同号 right before clicking cancel_btn (R14/FIX-R02)
         selected_verified = False
+        last_sel_reason = "UNREADABLE"
         for _attempt in range(self.max_step_retries + 1):
+            if check_execution_allowed is not None:
+                allowed, deny_reason = check_execution_allowed()
+                if not allowed:
+                    return ExecutionResult(
+                        False,
+                        dry_run,
+                        f'INTENT_EXPIRED:{deny_reason}',
+                        [],
+                        definitely_not_sent=True,
+                        send_possible=False,
+                    )
             if not _select_list_row(
                 pid,
                 acct_hwnd,
@@ -2322,30 +2552,60 @@ class WH6Executor:
                     f'未在委托表中找到合同号 {contract_no}',
                     [],
                     definitely_not_sent=True,
+                    send_possible=False,
                 )
             sel_row = _read_selected_list_row(pid, acct_hwnd, ord_table_aid)
             if sel_row is None:
-                # Indeterminate UIA selection read (e.g. non-UIA/mocked HWND): proceed once selected
-                selected_verified = True
-                break
+                # FIX-R02: unreadable selection MUST NOT pass as verified -> retry then abort safely
+                last_sel_reason = "选中行不可读"
+                continue
             sel_no = str(sel_row.get('合同号') or '').strip()
             if sel_no == target_no:
                 selected_verified = True
                 break
-            # User changed row selection before click -> re-select target row cleanly!
+            last_sel_reason = f"选中行合同号={sel_no!r}"
         if not selected_verified:
             return ExecutionResult(
                 False,
                 dry_run,
-                f'撤单目标行复核失败（选中行与合同号 {target_no} 不一致），已中止撤单',
+                f'撤单目标行复核失败（期望 {target_no}，实际 {last_sel_reason}），已中止撤单',
                 [],
                 definitely_not_sent=True,
+                send_possible=False,
             )
 
         cancel_aid = self._aid("cancel_btn", 1994)
         btn_hwnd = _find_child_by_aid(acct_hwnd, cancel_aid)
         if btn_hwnd is None:
-            raise WH6SafetyError(f'未找到撤单按钮 ({cancel_aid})')
+            raise WH6SafetyError(f'未找到撤单按钮 ({cancel_aid})', send_possible=False)
+
+        # Re-verify execution permission immediately before crossing cancel send boundary (FIX-R03)
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                return ExecutionResult(
+                    False,
+                    dry_run,
+                    f'INTENT_EXPIRED:{deny_reason}',
+                    [],
+                    definitely_not_sent=True,
+                    send_possible=False,
+                )
+
+        # FIX-R04: dry_run terminates strictly BEFORE before_cancel_boundary and any cancel click
+        if dry_run:
+            return ExecutionResult(
+                True,
+                True,
+                'DRY_RUN_VERIFIED',
+                [],
+                definitely_not_sent=True,
+                send_possible=False,
+            )
+
+        # Synchronously persist cancel responsibility BEFORE crossing boundary (FIX-R02)
+        if before_cancel_boundary is not None:
+            before_cancel_boundary()
 
         # --- Crossing cancel send boundary ---
         try:
@@ -2365,15 +2625,55 @@ class WH6Executor:
                             btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
                             if btn:
                                 dismiss_dialog(dlg, btn)
-                            return ExecutionResult(False, dry_run, dec.reason, list(dlg.body_texts), send_possible=True)
+                            snap_alert = read_account_snapshot(pid, account_hwnd=acct_hwnd)
+                            row_alert = next(
+                                (r for r in (snap_alert.orders or []) if (r.get('合同号') or '').strip() == target_no),
+                                None,
+                            )
+                            st_alert = str((row_alert or {}).get('状态') or '').strip()
+                            fq_alert = self._parse_row_filled_qty(row_alert)
+                            p_alert = parse_wh6_order_status(st_alert)
+                            if p_alert == OrderStatus.CANCELED:
+                                return ExecutionResult(True, False, 'CANCELED', list(dlg.body_texts), reconciled_status=st_alert, filled_quantity=fq_alert, send_possible=True)
+                            if p_alert == OrderStatus.FILLED:
+                                return ExecutionResult(False, False, f'FILLED:{st_alert}', list(dlg.body_texts), reconciled_status=st_alert, filled_quantity=fq_alert, send_possible=True)
+                            return ExecutionResult(
+                                False,
+                                False,
+                                f'CANCEL_REJECTED:{dec.reason}',
+                                list(dlg.body_texts),
+                                reconciled_status=st_alert or None,
+                                filled_quantity=fq_alert,
+                                send_possible=True,
+                            )
+                        if dec.category == PopupCategory.UNKNOWN:
+                            return ExecutionResult(
+                                False,
+                                False,
+                                f'UNKNOWN_POPUP:{dec.reason}',
+                                list(dlg.body_texts),
+                                reconciled_status=None,
+                                definitely_not_sent=False,
+                                send_possible=True,
+                            )
                     if dialog_hwnd is not None:
                         break
                 time.sleep(0.05)
             if dialog_hwnd is None:
                 # Check whether WH6 canceled/filled without popping a confirmation dialog
                 snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
+                if snap_after.orders is None:
+                    return ExecutionResult(
+                        False,
+                        False,
+                        'UNKNOWN_ORDERS_UNREADABLE',
+                        [],
+                        reconciled_status=None,
+                        definitely_not_sent=False,
+                        send_possible=True,
+                    )
                 row_after = next(
-                    (r for r in (snap_after.orders or []) if (r.get('合同号') or '').strip() == target_no),
+                    (r for r in snap_after.orders if (r.get('合同号') or '').strip() == target_no),
                     None,
                 )
                 status_after = str((row_after or {}).get('状态') or '').strip()
@@ -2382,7 +2682,7 @@ class WH6Executor:
                 if parsed_status == OrderStatus.CANCELED:
                     return ExecutionResult(
                         True,
-                        dry_run,
+                        False,
                         'CANCELED',
                         [],
                         reconciled_status=status_after,
@@ -2392,7 +2692,7 @@ class WH6Executor:
                 if parsed_status == OrderStatus.FILLED:
                     return ExecutionResult(
                         False,
-                        dry_run,
+                        False,
                         f'FILLED:{status_after}',
                         [],
                         reconciled_status=status_after,
@@ -2402,7 +2702,7 @@ class WH6Executor:
                 if parsed_status == OrderStatus.REJECTED:
                     return ExecutionResult(
                         False,
-                        dry_run,
+                        False,
                         f'CANCEL_REJECTED:{status_after}',
                         [],
                         reconciled_status=status_after,
@@ -2411,11 +2711,12 @@ class WH6Executor:
                     )
                 return ExecutionResult(
                     False,
-                    dry_run,
+                    False,
                     'UNKNOWN',
                     [],
                     reconciled_status=status_after or None,
                     filled_quantity=filled_qty,
+                    definitely_not_sent=False,
                     send_possible=True,
                 )
 
@@ -2424,13 +2725,95 @@ class WH6Executor:
             cancel_ok, cancel_detail = verify_cancel_confirm_dialog(texts, target_no)
             cancel_hwnd = buttons.get('取消')
             confirm_hwnd = buttons.get('确定')
-            if dry_run or not cancel_ok or confirm_hwnd is None:
+            if not cancel_ok or confirm_hwnd is None:
                 if cancel_hwnd:
                     _click_hwnd(cancel_hwnd)
                 else:
                     _send_escape_if_focused(pid)
-                reason = 'DRY_RUN_CANCELLED' if dry_run else (f'CANCEL_DIALOG_MISMATCH:{cancel_detail}' if not cancel_ok else 'NO_CONFIRM_BTN')
-                return ExecutionResult(dry_run and cancel_ok, dry_run, reason, texts, definitely_not_sent=True, send_possible=True)
+                # FIX-R02: Verify dialog actually closed AND re-read target order status/filled_qty
+                close_deadline = time.monotonic() + 0.8
+                dialog_closed = False
+                while time.monotonic() < close_deadline:
+                    if not win32gui.IsWindow(dialog_hwnd) or not win32gui.IsWindowVisible(dialog_hwnd):
+                        dialog_closed = True
+                        break
+                    time.sleep(0.05)
+                reason = f'CANCEL_DIALOG_MISMATCH:{cancel_detail}' if not cancel_ok else 'NO_CONFIRM_BTN'
+                try:
+                    snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
+                except Exception:
+                    snap_after = None
+                row_after = (
+                    next(
+                        (r for r in (snap_after.orders or []) if (r.get('合同号') or '').strip() == target_no),
+                        None,
+                    )
+                    if snap_after is not None and snap_after.orders is not None
+                    else None
+                )
+                status_after = str((row_after or {}).get('状态') or '').strip()
+                filled_qty = self._parse_row_filled_qty(row_after)
+                parsed_after = parse_wh6_order_status(status_after)
+                if parsed_after == OrderStatus.CANCELED:
+                    return ExecutionResult(
+                        True,
+                        False,
+                        'CANCELED',
+                        texts,
+                        reconciled_status=status_after,
+                        filled_quantity=filled_qty,
+                        definitely_not_sent=False,
+                        send_possible=True,
+                    )
+                if parsed_after == OrderStatus.FILLED:
+                    return ExecutionResult(
+                        False,
+                        False,
+                        f'FILLED:{status_after}',
+                        texts,
+                        reconciled_status=status_after,
+                        filled_quantity=filled_qty,
+                        definitely_not_sent=False,
+                        send_possible=True,
+                    )
+                if parsed_after == OrderStatus.REJECTED:
+                    return ExecutionResult(
+                        False,
+                        False,
+                        f'CANCEL_REJECTED:{status_after}',
+                        texts,
+                        reconciled_status=status_after,
+                        filled_quantity=filled_qty,
+                        definitely_not_sent=False,
+                        send_possible=True,
+                    )
+                if (
+                    dialog_closed
+                    and snap_after is not None
+                    and snap_after.orders is not None
+                    and row_after is not None
+                    and parsed_after in {OrderStatus.SUBMITTED, OrderStatus.PARTIAL}
+                ):
+                    return ExecutionResult(
+                        False,
+                        False,
+                        reason,
+                        texts,
+                        reconciled_status=status_after,
+                        filled_quantity=filled_qty,
+                        definitely_not_sent=True,
+                        send_possible=True,
+                    )
+                return ExecutionResult(
+                    False,
+                    False,
+                    f'UNKNOWN_CANCEL_UNVERIFIED:{reason}',
+                    texts,
+                    reconciled_status=status_after or None,
+                    filled_quantity=filled_qty,
+                    definitely_not_sent=False,
+                    send_possible=True,
+                )
             # Click confirm button AT MOST ONCE (no repeated confirm clicks!)
             _click_hwnd(confirm_hwnd)
             return self._reconcile_cancel_status(

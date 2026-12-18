@@ -515,6 +515,110 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                     app.processEvents()
             self.assertEqual(len(bridge.submitted_intents), count_before_restart)
 
+    def test_rr10_and_rr11_mock_workbench_lifecycle_preserves_wh6_state_and_blocks_unmanaged_switch(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication
+            from workbench import StrategyWorkbench
+        except ImportError:
+            self.skipTest("PySide6 is not installed")
+            return
+
+        import tempfile
+        from contracts import DEFAULT_MOCK_STATE_FILE, DEFAULT_WH6_STATE_FILE
+        from strategy_core.state import StateStore, default_symbol_state
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            runtime_path = cfg_dir / "runtime.json"
+            runtime_path.write_text(
+                json.dumps(
+                    {
+                        "bridge": "wh6",
+                        "state_file": DEFAULT_WH6_STATE_FILE,
+                        "trade": {"block_trading_breaks": False},
+                        "symbols": [
+                            {
+                                "name": "螺纹钢",
+                                "contract_id": "SHFE.rb2701",
+                                "wh6_code": "rb2701",
+                                "tick_size": "1",
+                                "multiplier": "10",
+                                "open_offset": "20",
+                                "stop_offset": "10",
+                                "profit_offset": "30",
+                                "order_volume": 1,
+                                "enabled": True,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # Seed real WH6 state file
+            wh6_state_path = (root / DEFAULT_WH6_STATE_FILE).resolve()
+            wh6_seed = default_symbol_state()
+            wh6_seed["day_stop"] = True
+            wh6_seed["day_stop_reason"] = "WH6_REAL_STATE_MARKER"
+            StateStore(wh6_state_path).save({"SHFE.rb2701": wh6_seed})
+            wh6_bytes_before = wh6_state_path.read_bytes()
+
+            # Launch Workbench with --bridge mock (using default runtime.json pointing to WH6 path!)
+            win = StrategyWorkbench(
+                config_path=runtime_path,
+                bridge_name="mock",
+                auto_refresh_ms=0,
+            )
+            try:
+                self.assertEqual(win._config_service.state_file_path(), (root / DEFAULT_MOCK_STATE_FILE).resolve())
+                self.assertNotIn("SHFE.rb2701", win._saved_states)
+
+                # Seed out-of-list position on mock bridge -> RR11 blocks start_engine
+                win._bridge.connect()
+                win._bridge.seed_position("CFFEX.IF2701", "LONG", today_qty=1, avg_price="4000")  # type: ignore[attr-defined]
+                self.assertFalse(win.start_engine(interactive=False))
+
+                # Clear out-of-list position -> Mock runs lifecycle & persists ONLY to mock-bridge/state.json
+                win._bridge._positions.clear()  # type: ignore[attr-defined]
+                self.assertTrue(win.start_engine(interactive=False))
+                app.processEvents()
+                # Switching bridge while engine running is blocked
+                win._on_bridge_changed("wh6")
+                self.assertEqual(win._config_service.active_bridge_name, "mock")
+
+                win.stop_engine()
+                assert win._worker is not None
+                self.assertTrue(win._worker.wait(5000))
+                app.processEvents()
+            finally:
+                win.close()
+                app.processEvents()
+
+            # WH6 state file MUST be byte-for-byte identical!
+            self.assertEqual(wh6_state_path.read_bytes(), wh6_bytes_before)
+            self.assertTrue((root / DEFAULT_MOCK_STATE_FILE).exists())
+
+            # Reloading with wh6 bridge restores original WH6 state cleanly
+            win_wh6 = StrategyWorkbench(
+                config_path=runtime_path,
+                bridge_name="wh6",
+                auto_refresh_ms=0,
+            )
+            try:
+                self.assertEqual(win_wh6._config_service.state_file_path(), wh6_state_path)
+                self.assertEqual(
+                    win_wh6._saved_states["SHFE.rb2701"]["day_stop_reason"],
+                    "WH6_REAL_STATE_MARKER",
+                )
+            finally:
+                win_wh6.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,76 @@ class EngineControllerTests(unittest.TestCase):
             self.assertFalse(ctrl.closing_pending)
             self.assertEqual(bridge.disconnect_calls, 1)
 
+    def test_rr09_bridge_only_disconnect_timeout_retries_bounded_and_handles_recovery_or_exhaustion(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            self.skipTest("PySide6 is not installed")
+            return
+
+        import time
+
+        app = QApplication.instance() or QApplication([])
+
+        class _FlakyDisconnectBridge(MockBridge):
+            def __init__(self, fail_times: int) -> None:
+                super().__init__(auto_fill=True)
+                self.fail_times = fail_times
+                self.calls = 0
+
+            def disconnect(self) -> bool:
+                self.calls += 1
+                if self.calls <= self.fail_times:
+                    return False
+                super().disconnect()
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # (a) Workers already exited; bridge.disconnect fails twice then succeeds -> emits deferred_close_ready
+            ctrl = WorkbenchEngineController({}, Path(tmp) / "cfg.json")
+            ctrl.close_bridge_retry_interval_ms = 20
+            ctrl.close_bridge_max_retries = 5
+            bridge_ok = _FlakyDisconnectBridge(fail_times=2)
+            ready = []
+            ctrl.deferred_close_ready.connect(lambda: ready.append(True))
+
+            res1 = ctrl.request_shutdown(bridge_ok)
+            self.assertFalse(res1.completed)
+            self.assertTrue(ctrl.closing_pending)
+            self.assertIn("Bridge/Watchdog", res1.pending_parts)
+            # While closing_pending, start_engine MUST be refused
+            self.assertFalse(ctrl.start_engine({"symbols": [], "trade": {}}, bridge=bridge_ok))
+
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not ready:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertTrue(ready)
+            self.assertGreaterEqual(bridge_ok.calls, 3)
+
+            # (b) Persistent disconnect failure exhausts bounded retries -> emits deferred_close_failed, never pretends exited
+            ctrl2 = WorkbenchEngineController({}, Path(tmp) / "cfg2.json")
+            ctrl2.close_bridge_retry_interval_ms = 15
+            ctrl2.close_bridge_max_retries = 3
+            bridge_stuck = _FlakyDisconnectBridge(fail_times=99)
+            failed_msgs: list[str] = []
+            ready2: list[bool] = []
+            ctrl2.deferred_close_failed.connect(lambda m: failed_msgs.append(m))
+            ctrl2.deferred_close_ready.connect(lambda: ready2.append(True))
+
+            res_stuck = ctrl2.request_shutdown(bridge_stuck)
+            self.assertFalse(res_stuck.completed)
+            deadline2 = time.monotonic() + 1.5
+            while time.monotonic() < deadline2 and not failed_msgs:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertTrue(failed_msgs)
+            self.assertFalse(ready2)
+            self.assertTrue(ctrl2.closing_pending)
+            self.assertFalse(ctrl2.start_engine({"symbols": [], "trade": {}}, bridge=bridge_stuck))
+            self.assertEqual(bridge_stuck.calls, 1 + 3)
+
 
 if __name__ == "__main__":
     unittest.main()

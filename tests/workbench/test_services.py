@@ -177,6 +177,61 @@ class ServicesZeroQtTests(unittest.TestCase):
         self.assertEqual(fail_out.report.state, AccountConnectionState.DISCONNECTED)
         self.assertEqual(evaluate_account_connection(bridge, status=bridge.get_status()).state, AccountConnectionState.CONNECTED)
 
+    def test_rr10_and_rr11_state_path_isolation_by_bridge_and_unmanaged_symbol_switch_guard(self) -> None:
+        from contracts import DEFAULT_MOCK_STATE_FILE, DEFAULT_WH6_STATE_FILE, load_app_config, resolve_bridge_state_path
+        from strategy_core.state import StateStore, default_symbol_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            runtime_path = cfg_dir / "runtime.json"
+            runtime_path.write_text(
+                json.dumps(
+                    {
+                        "bridge": "wh6",
+                        "state_file": DEFAULT_WH6_STATE_FILE,
+                        "trade": {},
+                        "symbols": [{"contract_id": "SHFE.rb2701", "wh6_code": "rb2701", "enabled": True}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # RR10: Default WH6 state_file isolates automatically when active bridge is mock
+            svc_wh6 = WorkbenchConfigService(runtime_path, bridge_name="wh6")
+            svc_mock = WorkbenchConfigService(runtime_path, bridge_name="mock")
+            self.assertEqual(svc_wh6.state_file_path(), (root / DEFAULT_WH6_STATE_FILE).resolve())
+            self.assertEqual(svc_mock.state_file_path(), (root / DEFAULT_MOCK_STATE_FILE).resolve())
+            self.assertNotEqual(svc_wh6.state_file_path(), svc_mock.state_file_path())
+
+            # Explicit custom temp path is still honored for tests
+            custom_path = str(root / "custom_test_state.json")
+            self.assertEqual(
+                resolve_bridge_state_path({"state_file": custom_path}, "mock", base=root),
+                Path(custom_path),
+            )
+
+            # RR11: Switching symbol list detects out-of-list positions / pending orders in BOTH StateStore and AccountSnapshot
+            wh6_state = default_symbol_state()
+            wh6_state["pending_order"] = {"order_id": "ORD-NIGHT-1", "status": "SUBMITTED"}
+            StateStore(svc_wh6.state_file_path()).save({"CFFEX.IF2701": wh6_state})
+            issues_state = svc_wh6.find_unmanaged_active_symbols()
+            self.assertTrue(any("CFFEX.IF2701" in x for x in issues_state))
+
+            # Even when state file is empty, live account snapshot holding out-of-list position is detected!
+            mock_bridge = MockBridge(auto_fill=True)
+            mock_bridge.connect()
+            mock_bridge.seed_position("DCE.y2701", "LONG", today_qty=1, avg_price="8000")
+            issues_acct = svc_mock.find_unmanaged_active_symbols(mock_bridge.get_account())
+            self.assertTrue(any("DCE.y2701" in x for x in issues_acct))
+
+            # Flat account & clean state allow switching cleanly
+            clean_bridge = MockBridge(auto_fill=True)
+            clean_bridge.connect()
+            self.assertEqual(svc_mock.find_unmanaged_active_symbols(clean_bridge.get_account()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

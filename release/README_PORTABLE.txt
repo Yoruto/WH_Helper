@@ -30,8 +30,11 @@ WH_Helper 便携版 ({tag})
     WH_Helper.exe --symbols config\symbols_night.json
 - 离线 Mock 诊断模式（不连接文华6）：
     WH_Helper.exe --bridge mock
-- 运行环境与资源自检（输出 JSON）：
-    WH_Helper.exe --verify-runtime
+- 运行环境与资源自检（因 GUI 子系统无独立控制台，可配合 --output 写文件或在 PowerShell 管道查看）：
+    WH_Helper.exe --verify-runtime --output verify_runtime.json
+    .\WH_Helper.exe --verify-runtime | Out-String
+- 离线加载冒烟自检：
+    WH_Helper.exe --smoke-test --output smoke_test.json
 
 四、注意事项
 - 本程序只支持文华财经 6（WH6）模拟版，强制校验“模拟”身份与已绑定模拟账号。

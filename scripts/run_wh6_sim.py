@@ -11,10 +11,11 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from contracts import load_app_config
+from contracts import load_app_config, resolve_bridge_state_path
 from strategy_core.market.ctp_adapter import create_ctp_market_client
 from strategy_core.runtime import BarAggregator, MultiSymbolRunner
 from workbench.factory import create_bridge
+from workbench.services import WorkbenchConfigService
 
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -99,12 +100,22 @@ def main(argv: list[str] | None = None) -> int:
             bridge.disconnect()
         return 0
 
+    cfg_svc = WorkbenchConfigService(args.config, symbols_path=args.symbols, bridge_name=bridge_name)
+    unmanaged = cfg_svc.find_unmanaged_active_symbols(acct, bridge_name=bridge_name)
+    if unmanaged:
+        print(
+            f"[ERROR] 检测到当前合约清单之外存在活动持仓/挂单/未确认状态 ({', '.join(unmanaged)})，拒绝启动策略",
+            flush=True,
+        )
+        bridge.disconnect()
+        return 2
+
     runner = MultiSymbolRunner(
         ctp_front=ctp_front,
         symbols=cfg["symbols"],
         settings=cfg["trade"],
         bridge=bridge,
-        state_path=loaded.resolve_path(cfg.get("state_file", ".local/wh6-bridge/state.json")),
+        state_path=resolve_bridge_state_path(cfg, bridge_name, base=loaded.base_dir),
         broker_id=broker_id,
     )
     runner.start()

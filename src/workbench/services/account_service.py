@@ -211,7 +211,11 @@ class AccountService:
     ) -> TradingBridge:
         if self.custom_bridge:
             return self.bridge
-        self.bridge.disconnect()
+        if self.bridge.disconnect() is False:
+            raise BridgeError(
+                "旧 Bridge 尚未完成安全断开（后台线程/锁仍占用），已拒绝切换 Bridge",
+                code="E_BRIDGE_SWITCH_BLOCKED",
+            )
         self.bridge = create_bridge(bridge_name, dict(config), pid=pid, dry_run=False, base_dir=base_dir)
         return self.bridge
 

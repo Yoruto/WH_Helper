@@ -251,11 +251,16 @@ class MockBridge:
         if self.dry_run:
             return ExecutionResult(
                 ok=True,
-                status=OrderStatus.CANCELED,
+                status=OrderStatus.DRY_RUN,
                 reason="DRY_RUN_CANCELLED",
                 client_order_id=intent.client_order_id,
                 contract=intent.contract,
-                raw_details={"dry_run": True},
+                raw_details={
+                    "dry_run": True,
+                    "diagnostic_only": True,
+                    "definitely_not_sent": True,
+                    "send_possible": False,
+                },
             )
 
         self._order_seq += 1
@@ -443,12 +448,17 @@ class MockBridge:
         if self.dry_run:
             return ExecutionResult(
                 ok=True,
-                status=OrderStatus.CANCELED,
+                status=OrderStatus.DRY_RUN,
                 reason="DRY_RUN_CANCELLED",
                 order_id=order_id,
                 client_order_id=order.client_order_id,
                 contract=order.contract,
-                raw_details={"dry_run": True},
+                raw_details={
+                    "dry_run": True,
+                    "diagnostic_only": True,
+                    "definitely_not_sent": True,
+                    "send_possible": False,
+                },
             )
         canceled = Order(
             order_id=order.order_id,
