@@ -199,7 +199,6 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
             "effect": "OPEN",
             "direction": "LONG",
             "original_qty": 2,
-            "quantity": 2,
             "filled_qty": 1,
             "submitted_at": time.time() - 120.0,
             "send_state": "NATIVE_SEEN",

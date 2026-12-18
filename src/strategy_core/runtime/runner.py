@@ -425,6 +425,8 @@ def _record_order_outcome(
             if entry_kind:
                 meta["entry_kind"] = entry_kind
             pending_payload["target"] = meta
+            if intent.offset == "OPEN":
+                state["last_open_target"] = dict(meta)
         state["pending_order"] = pending_payload
         return
 
@@ -749,13 +751,20 @@ def run_once(
                     )
                 if (res.ok and res.status == OrderStatus.CANCELED) or res.status == OrderStatus.FILLED:
                     acct_order = next((o for o in (account.orders or []) if o.order_id == order_id), None)
+                    raw_filled = (res.raw_details or {}).get("filled_quantity")
+                    pre_cancel_acct_filled = int(acct_order.filled_quantity) if acct_order is not None else 0
                     partial_qty = max(
                         int(pending.get("filled_qty") or 0),
-                        int((res.raw_details or {}).get("filled_quantity") or 0),
-                        int(acct_order.filled_quantity) if acct_order is not None else 0,
+                        int(raw_filled) if raw_filled is not None else 0,
+                        pre_cancel_acct_filled,
                     )
                     if res.status == OrderStatus.FILLED and partial_qty <= 0:
-                        partial_qty = int(pending.get("quantity") or pending.get("qty") or 0)
+                        partial_qty = int(
+                            pending.get("original_qty")
+                            or pending.get("quantity")
+                            or pending.get("qty")
+                            or 0
+                        )
                     if partial_qty > 0:
                         p_eff = str(pending.get("effect") or "OPEN").upper()
                         p_dir = str(pending.get("direction") or "LONG").upper()
@@ -769,6 +778,11 @@ def run_once(
                             if p_eff == "OPEN"
                             else ("CLOSE_TODAY" if pending.get("native_offset") == "CLOSETODAY" else "CLOSE")
                         )
+                        trade_key = f"ord-{order_id or pending.get('client_order_id')}"
+                        already_recorded = any(
+                            f.get("trade_key") == trade_key for f in state.get("fills", [])
+                        )
+                        open_needs_pos = p_eff == "OPEN" and state.get("position") is None
                         apply_order_fill_to_state(
                             state,
                             contract_id=target_contract,
@@ -776,12 +790,29 @@ def run_once(
                             offset=p_offset,
                             filled_qty=partial_qty,
                             trading_day=session.trading_day,
-                            trade_key=f"ord-{order_id or pending.get('client_order_id')}",
+                            trade_key=trade_key,
                             target_meta=pending.get("target"),
                             is_night=is_night,
-                            update_position=False,
+                            update_position=open_needs_pos,
                         )
+                        if not already_recorded and not open_needs_pos:
+                            cur_pos = state.get("position")
+                            if p_eff == "OPEN" and cur_pos is not None and cur_pos.get("direction") == p_dir:
+                                cur_pos["owned"] = max(int(cur_pos.get("owned", 0)), partial_qty)
+                            elif p_eff == "REDUCE" and cur_pos is not None:
+                                unapplied_reduce = max(0, partial_qty - pre_cancel_acct_filled)
+                                if unapplied_reduce > 0:
+                                    remaining = int(cur_pos.get("owned", 0)) - unapplied_reduce
+                                    if remaining <= 0:
+                                        state["position"] = None
+                                        state["position_cycle_id"] = None
+                                    else:
+                                        cur_pos["owned"] = remaining
                     state["pending_order"] = None
+                elif res.status == OrderStatus.PARTIAL:
+                    raw_filled = (res.raw_details or {}).get("filled_quantity")
+                    if raw_filled is not None:
+                        pending["filled_qty"] = max(int(pending.get("filled_qty") or 0), int(raw_filled))
                 return {
                     "decision": {
                         "reason": "PENDING_TIMEOUT_CANCEL",

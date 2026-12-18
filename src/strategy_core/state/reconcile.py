@@ -13,6 +13,10 @@ def _normalize_contract(value: str) -> str:
     return value.strip().upper()
 
 
+def _pending_original_qty(pending: dict[str, Any]) -> int:
+    return int(pending.get("original_qty") or pending.get("quantity") or pending.get("qty") or 0)
+
+
 def _map_order_status_to_broker_state(status: OrderStatus) -> str:
     if status == OrderStatus.FILLED:
         return BrokerOrderState.FILLED.value
@@ -114,6 +118,11 @@ def apply_order_fill_to_state(
         symbol_state["reject_cooldown_until"] = 0.0
         if not symbol_state.get("position_cycle_id"):
             symbol_state["position_cycle_id"] = f"cyc-{trade_key}"
+        if target_meta is not None:
+            meta = dict(target_meta)
+            if entry_kind:
+                meta["entry_kind"] = entry_kind
+            symbol_state["last_open_target"] = meta
     already_recorded = any(
         f.get("trade_key") == trade_key for f in symbol_state.get("fills", [])
     )
@@ -128,10 +137,12 @@ def apply_order_fill_to_state(
         trade_key=trade_key,
         position_cycle_id=symbol_state.get("position_cycle_id"),
     )
-    if already_recorded or not update_position:
+    if already_recorded:
         return
     if effect == "OPEN" and is_night:
         symbol_state["night_had_open_fill"] = True
+    if not update_position:
+        return
     if effect == "OPEN" and target_meta is not None:
         pos = symbol_state.get("position")
         if pos is None:
@@ -207,6 +218,7 @@ def reconcile_symbol_state(
                 "protected": False,
                 "half_stage": 0,
                 "exit_target": None,
+                "entry_kind": target_meta.get("entry_kind") or "NORMAL_ENTRY",
             }
             if not symbol_state.get("position_cycle_id"):
                 symbol_state["position_cycle_id"] = f"cyc-{contract_id}"
@@ -243,19 +255,23 @@ def reconcile_symbol_state(
             pending["order_id"] = order.order_id
             pending["native_id"] = order.order_id
             pending["status"] = order.status.value
-            pending["filled_qty"] = int(order.filled_quantity)
-            pending["reported_fill_qty"] = int(order.filled_quantity)
+            observed_filled = max(int(pending.get("filled_qty") or 0), int(order.filled_quantity or 0))
+            pending["filled_qty"] = observed_filled
+            pending["reported_fill_qty"] = observed_filled
             pending["broker_state"] = _map_order_status_to_broker_state(order.status)
             pending["send_state"] = SendState.NATIVE_SEEN.value
             if is_terminal_order_status(order.status):
                 pending["terminal_confirmed"] = True
-                if order.filled_quantity > 0 and trading_day:
+                effective_filled = observed_filled
+                if order.status == OrderStatus.FILLED and effective_filled <= 0:
+                    effective_filled = _pending_original_qty(pending)
+                if effective_filled > 0 and trading_day:
                     cur_pos = symbol_state.get("position")
                     cur_owned = int(cur_pos.get("owned", 0)) if cur_pos is not None else 0
                     reduce_needs_sync = (
                         order.offset != "OPEN"
                         and cur_pos is not None
-                        and cur_owned >= int(order.filled_quantity)
+                        and cur_owned >= effective_filled
                         and cur_owned == prev_pos_owned
                     )
                     apply_order_fill_to_state(
@@ -263,14 +279,14 @@ def reconcile_symbol_state(
                         contract_id=contract_id,
                         side=order.side,
                         offset=order.offset,
-                        filled_qty=int(order.filled_quantity),
+                        filled_qty=effective_filled,
                         trading_day=trading_day,
                         trade_key=f"ord-{order.order_id or cid}",
                         target_meta=pending.get("target"),
-                        update_position=(order.offset == "OPEN" and not matching_pos) or reduce_needs_sync,
+                        update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos) or reduce_needs_sync,
                     )
                 elif (
-                    order.filled_quantity == 0
+                    effective_filled == 0
                     and str(pending.get("effect") or "").upper() == "OPEN"
                     and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
                 ):
