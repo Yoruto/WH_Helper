@@ -10,6 +10,32 @@ python -X utf8 -m compileall -q src scripts tools tests
 python -X utf8 -c "import contracts, strategy_core, bridges.mock, bridges.wh6, workbench; print('OK')"
 ```
 
+### 代码规范与格式化（本地可选工具链）
+
+项目在 [pyproject.toml](../pyproject.toml)、[.editorconfig](../.editorconfig) 与 [.pre-commit-config.yaml](../.pre-commit-config.yaml) 中配置了 Ruff、Mypy 与 pre-commit（当前未接入 CI，按需本地运行）。首次使用可安装开发依赖并启用提交钩子：
+
+```powershell
+python -X utf8 -m pip install -e ".[dev]"
+pre-commit install
+```
+
+日常检查与格式化命令（仅对本任务涉及文件或全仓只读核查使用，避免无意义全仓重排）：
+
+```powershell
+# 缺陷基线检查（与 OnlineTrader 对齐）
+python -X utf8 -m ruff check src scripts tools tests
+
+# 格式检查 / 针对指定文件格式化（line-length = 120，双引号，line-ending = auto）
+python -X utf8 -m ruff format --check src scripts tools tests
+python -X utf8 -m ruff format <path>
+
+# 可选：渐进式规则检查（如 import 排序 / 未使用导入）
+python -X utf8 -m ruff check --select I,F401,F541,F841 <path>
+
+# 类型检查（宽松基线配置）
+python -X utf8 -m mypy src
+```
+
 ---
 
 ## 2. 离线自动化测试套件

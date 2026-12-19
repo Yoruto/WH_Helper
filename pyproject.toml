@@ -28,6 +28,12 @@ workbench = [
 build = [
     "pyinstaller>=6.10.0",
 ]
+dev = [
+    "ruff>=0.17.0",
+    "mypy>=2.5.0",
+    "pytest>=8.0.0",
+    "pre-commit>=4.0.0",
+]
 all = [
     "wh-helper[market,wh6,workbench]",
 ]
@@ -45,6 +51,7 @@ line-length = 120
 indent-width = 4
 src = ["src"]
 extend-exclude = [
+    ".local",
     "build",
     "dist",
     "release",
@@ -52,6 +59,7 @@ extend-exclude = [
 
 [tool.ruff.lint]
 # High-value bug-oriented baseline aligned with OnlineTrader (excludes CI; run locally).
+# Incremental expansion candidates (run ad-hoc before adding here): F401, F541, F841, I, UP, C4.
 select = [
     "E711",  # comparison to None
     "E712",  # comparison to True/False
@@ -66,9 +74,27 @@ select = [
     "B006",  # mutable argument default
     "B023",  # function definition does not bind loop variable
 ]
+# Line length wrapping is delegated to `ruff format`; avoid enabling formatter-conflicting rules
+# (e.g. W191, E111, E114, E117, D203, D206, D300, Q000-Q004, COM812, COM819).
+ignore = [
+    "E501",
+]
+dummy-variable-rgx = "^(_+|(_+[\\p{XID_Continue}]*[\\p{XID_Continue}--_]+?))$"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["B023"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["bridges", "contracts", "strategy_core", "workbench"]
+combine-as-imports = true
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+# Preserve per-file LF/CRLF to avoid noisy diffs with Windows core.autocrlf=true.
+line-ending = "auto"
+docstring-code-format = false
 
 [tool.mypy]
 python_version = "3.11"

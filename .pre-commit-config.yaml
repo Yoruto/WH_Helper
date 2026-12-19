@@ -1,0 +1,36 @@
+# Local pre-commit hooks for WH_Helper.
+# Install once with:
+#   python -X utf8 -m pip install -e ".[dev]"
+#   pre-commit install
+#
+# Uses official astral-sh/ruff-pre-commit (modern `ruff-check` + `ruff-format` hooks)
+# and standard pre-commit-hooks hygiene checks. Matches pyproject.toml configuration.
+default_language_version:
+  python: python3
+
+exclude: ^(\.local/|build/|dist/|release/)
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-ast
+      - id: check-json
+      - id: check-toml
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: detect-private-key
+      - id: end-of-file-fixer
+        exclude: \.(txt|md)$
+      - id: trailing-whitespace
+        exclude: \.(txt|md)$
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+        types_or: [python, pyi]
