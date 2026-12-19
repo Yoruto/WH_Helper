@@ -1,11 +1,7 @@
-﻿"""Safety-guarded WH6 desktop order/close/cancel executor."""
+"""Safety-guarded WH6 desktop order/close/cancel executor."""
 
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
-from enum import Enum
 import ctypes
 import re
 import threading
@@ -13,21 +9,85 @@ import time
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
-import comtypes.client
 import win32api
 import win32con
 import win32gui
-import win32process
 
 try:
     ctypes.WinDLL('user32', use_last_error=True).SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except (AttributeError, OSError):
     pass
 
+from bridges.wh6.confirm_parser import (
+    _COMBINED_ACTION_RE,
+    _CONTRACT_LABEL_RE,
+    _CONTRACT_TOKEN_RE,
+    _DIR_LABEL_RE,
+    _LIMIT_PRICE_RE,
+    _LOTS_LABEL_RE,
+    _LOTS_UNIT_RE,
+    _OFFSET_LABEL_RE,
+    _ORDER_ID_LABEL_RE,
+    _PRICE_LABEL_RE,
+    _WH6_CSV_CONFIRM_RE,
+    _find_new_matching_rows,
+    _order_row_offset_token,
+    _order_row_qty,
+    _order_row_side_token,
+    _row_matches_intent,
+    _unassigned_row_signature,
+    build_order_baseline,
+    parse_confirm_dialog_fields,
+    verify_cancel_confirm_dialog,
+    verify_confirm_dialog,
+)
+from bridges.wh6.executor_models import (
+    _ACTION_EXPECTATIONS,
+    _PRICE_MODE_LABELS,
+    ConfirmDialogFields,
+    ExecutionResult,
+    OperationContext,
+    OperationStep,
+    OrderIntent,
+    RecoveryAction,
+    _parse_decimal_exact,
+    _prices_equal,
+)
 from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
 from bridges.wh6.reader import AccountSnapshot, read_account_snapshot
 from bridges.wh6.status import parse_row_filled_qty, parse_wh6_nonneg_int, parse_wh6_order_status
-from contracts import OrderStatus
+from bridges.wh6.ui_input import (
+    _EN_US_HKL,
+    _INPUT,
+    _INPUT_KEYBOARD,
+    _INPUT_UNION,
+    _KEYBDINPUT,
+    _KEYEVENTF_KEYUP,
+    _KEYEVENTF_UNICODE,
+    _MOUSEINPUT,
+    _WM_INPUTLANGCHANGEREQUEST,
+    _click_hwnd,
+    _ensure_input_focus,
+    _find_child_by_aid,
+    _find_modal_dialog,
+    _focus_child_by_click,
+    _foreground_belongs_to_pid,
+    _get_clipboard_sequence_number,
+    _get_uia,
+    _is_window_usable,
+    _point_belongs_to_pid,
+    _read_control_text,
+    _read_dialog_texts,
+    _read_selected_list_row,
+    _select_list_row,
+    _send_escape_if_focused,
+    _send_message_timeout,
+    _send_unicode_char,
+    _set_via_uia_value,
+    _snapshot_clipboard,
+    _visible_price_edit,
+    ensure_english_ime,
+)
 from bridges.wh6.ui_tree import (
     PopupCategory,
     PopupDecision,
@@ -42,722 +102,7 @@ from bridges.wh6.ui_tree import (
     load_ui_map,
 )
 from bridges.wh6.window import ensure_account_window, restore_and_focus
-from contracts import BridgeError
-
-_WM_INPUTLANGCHANGEREQUEST = 0x0050
-_EN_US_HKL = 0x04090409
-_INPUT_KEYBOARD = 1
-_KEYEVENTF_KEYUP = 0x0002
-_KEYEVENTF_UNICODE = 0x0004
-
-
-class _MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
-        ('dx', ctypes.c_long),
-        ('dy', ctypes.c_long),
-        ('mouseData', ctypes.c_ulong),
-        ('dwFlags', ctypes.c_ulong),
-        ('time', ctypes.c_ulong),
-        ('dwExtraInfo', ctypes.POINTER(ctypes.c_ulong)),
-    ]
-
-
-class _KEYBDINPUT(ctypes.Structure):
-    _fields_ = [
-        ('wVk', ctypes.c_ushort),
-        ('wScan', ctypes.c_ushort),
-        ('dwFlags', ctypes.c_ulong),
-        ('time', ctypes.c_ulong),
-        ('dwExtraInfo', ctypes.POINTER(ctypes.c_ulong)),
-    ]
-
-
-class _INPUT_UNION(ctypes.Union):
-    _fields_ = [('mi', _MOUSEINPUT), ('ki', _KEYBDINPUT)]
-
-
-class _INPUT(ctypes.Structure):
-    _fields_ = [
-        ('type', ctypes.c_ulong),
-        ('union', _INPUT_UNION),
-    ]
-
-
-def _send_unicode_char(hwnd: int, ch: str) -> None:
-    code = ord(ch)
-    down = _INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, _KEYEVENTF_UNICODE, 0, None)))
-    up = _INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, 0, None)))
-    arr = (_INPUT * 2)(down, up)
-    ctypes.WinDLL('user32').SendInput(2, arr, ctypes.sizeof(_INPUT))
-
-_ACTION_EXPECTATIONS = {
-    'BUY_OPEN': ('买', '开'),
-    'SELL_OPEN': ('卖', '开'),
-    'SELL_CLOSE': ('卖', '平'),
-    'BUY_CLOSE': ('买', '平'),
-}
-
-
-_PRICE_MODE_LABELS = {
-    'QUEUE': '排队价',
-    'OPPONENT': '对手价',
-    'LIMIT_BOARD': '停板价',
-    'LAST': '最新价',
-    'OVER': '超价',
-}
-
-
-@dataclass(frozen=True)
-class OrderIntent:
-    contract: str
-    action: str  # BUY_OPEN | SELL_OPEN | SELL_CLOSE | BUY_CLOSE
-    lots: int
-    price_mode: str = 'LIMIT'  # LIMIT | OPPONENT | QUEUE | LAST | OVER | LIMIT_BOARD
-    price: str | None = None
-    dry_run: bool = False
-
-
-class OperationStep(str, Enum):
-    """Ordered UI operation steps for WH6 Executor self-recovery (S01-S09)."""
-
-    S01_PREPARE = "S01_PREPARE"
-    S02_CONTRACT = "S02_CONTRACT"
-    S03_QUANTITY = "S03_QUANTITY"
-    S04_PRICE = "S04_PRICE"
-    S05_ACTION = "S05_ACTION"
-    S06_VERIFY = "S06_VERIFY"
-    S07_CONFIRM = "S07_CONFIRM"
-    S08_SUBMIT = "S08_SUBMIT"
-    S09_RECONCILE = "S09_RECONCILE"
-
-
-class RecoveryAction(str, Enum):
-    """Four bounded recovery actions defined by v0.1 bridge-recovery spec."""
-
-    CONTINUE = "CONTINUE"
-    RETRY_STEP = "RETRY_STEP"
-    RESTART = "RESTART"
-    PAUSE_OR_RECONCILE = "PAUSE_OR_RECONCILE"
-
-
-@dataclass(frozen=True)
-class ConfirmDialogFields:
-    """Structured fields parsed strictly by label/token from a WH6 confirmation dialog."""
-
-    title: str = ""
-    contract: str | None = None
-    direction: str | None = None
-    offset: str | None = None
-    lots: int | None = None
-    price_mode: str | None = None
-    price_value: Decimal | None = None
-    order_id: str | None = None
-
-
-@dataclass
-class OperationContext:
-    """Ephemeral per-operation UI recovery context (never persisted directly to StateStore)."""
-
-    operation_id: str
-    intent: OrderIntent
-    started_at: float
-    deadline: float
-    reconcile_reserve_seconds: float = 3.0
-    step: OperationStep = OperationStep.S01_PREPARE
-    pid: int | None = None
-    account_hwnd: int | None = None
-    account_id: str | None = None
-    verified_fields: set[str] = field(default_factory=set)
-    baseline: dict[str, Any] | None = None
-    send_possible: bool = False
-    step_retries: dict[str, int] = field(default_factory=dict)
-    full_restarts: int = 0
-    events: list[dict[str, Any]] = field(default_factory=list)
-
-    @property
-    def prepare_deadline(self) -> float:
-        return max(self.started_at, self.deadline - self.reconcile_reserve_seconds)
-
-    def remaining_seconds(self) -> float:
-        return max(0.0, self.deadline - time.monotonic())
-
-    def record_event(
-        self,
-        step: OperationStep,
-        action: RecoveryAction,
-        *,
-        expected: Any = None,
-        actual: Any = None,
-        result: str = "",
-        code: str = "",
-    ) -> None:
-        self.events.append(
-            {
-                "operation_id": self.operation_id,
-                "step": step.value,
-                "action": action.value,
-                "expected": expected,
-                "actual": actual,
-                "step_retries": self.step_retries.get(step.value, 0),
-                "full_restarts": self.full_restarts,
-                "elapsed_ms": int((time.monotonic() - self.started_at) * 1000),
-                "result": result,
-                "code": code,
-            }
-        )
-
-
-@dataclass(frozen=True)
-class ExecutionResult:
-    ok: bool
-    dry_run: bool
-    reason: str
-    dialog_texts: list[str]
-    contract_readback: str | None = None
-    reconciled_status: str | None = None
-    filled_quantity: int | None = None
-    definitely_not_sent: bool = False
-    send_possible: bool = False
-    baseline_order_ids: tuple[str, ...] = ()
-    diagnostic_events: tuple[dict[str, Any], ...] = ()
-
-
-def _parse_decimal_exact(raw: str | None) -> Decimal | None:
-    if raw is None:
-        return None
-    cleaned = str(raw).replace(',', '').strip()
-    if not cleaned:
-        return None
-    try:
-        val = Decimal(cleaned)
-    except InvalidOperation:
-        return None
-    return val if val.is_finite() else None
-
-
-def _prices_equal(actual: str | None, expected: str | None) -> bool:
-    a = _parse_decimal_exact(actual)
-    e = _parse_decimal_exact(expected)
-    if a is None or e is None:
-        return False
-    return a == e
-
-
-_CONTRACT_LABEL_RE = re.compile(r'(?:合约(?:代码)?)\s*[:：]?\s*([A-Za-z]{1,4}\d{3,4})(?![A-Za-z0-9])')
-_CONTRACT_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9])([A-Za-z]{1,3}\d{3,4})(?![A-Za-z0-9])')
-_LOTS_LABEL_RE = re.compile(r'(?:手数|数量|委托量|委托数量)\s*[:：]?\s*(\d+)\s*手?(?!\d)')
-_LOTS_UNIT_RE = re.compile(r'(?<!\d)(\d+)\s*手')
-_PRICE_LABEL_RE = re.compile(r'(?:价格|委托价|委托价格|出价)\s*[:：]?\s*([^\s,，;；]+)')
-_LIMIT_PRICE_RE = re.compile(r'限价\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])')
-_DIR_LABEL_RE = re.compile(r'(?:买卖|方向)\s*[:：]?\s*(买(?:多|入)?|卖(?:空|出)?)')
-_OFFSET_LABEL_RE = re.compile(r'开平\s*[:：]?\s*(开仓?|平(?:今|昨|仓)?)')
-_COMBINED_ACTION_RE = re.compile(r'(买|卖)(?:入|出)?(开|平)(?:仓|今|昨)?')
-_ORDER_ID_LABEL_RE = re.compile(r'(?:合同号|委托号)\s*[:：]?\s*([A-Za-z0-9_-]+)')
-# Real WH6 Ver6.8.964 confirm dialog line: "sc2701, 588.8, 买, 开, 1手" or "IF2701, 对手价, 卖, 平今, 2手"
-_WH6_CSV_CONFIRM_RE = re.compile(
-    r'^\s*([A-Za-z]{1,4}\d{3,4})\s*[,，]\s*([^,，]+?)\s*[,，]\s*(买|卖)(?:入|出|多|空)?\s*[,，]\s*(开仓?|平(?:今|昨|仓)?)\s*[,，]\s*(\d+)\s*手?\s*$'
-)
-
-
-def parse_confirm_dialog_fields(texts: Sequence[str]) -> ConfirmDialogFields:
-    """Parse WH6 confirmation dialog fields strictly by label/token (never naive substring)."""
-    cleaned = [str(t).strip() for t in texts if str(t).strip()]
-    title = cleaned[0] if cleaned else ""
-    body = cleaned[1:] if len(cleaned) > 1 else list(cleaned)
-    body_lines: list[str] = []
-    for item in body:
-        for sub in item.splitlines():
-            s = sub.strip()
-            if s:
-                body_lines.append(s)
-
-    mode_labels = set(_PRICE_MODE_LABELS.values())
-    found_modes: set[str] = set()
-    found_prices: set[Decimal] = set()
-
-    def _consume_price_token(raw_val: str) -> None:
-        val = raw_val.strip()
-        for lbl in mode_labels:
-            if lbl in val:
-                found_modes.add(lbl)
-        # Support pure decimal or wrapped e.g. '对手价(3520.0)' or '限价3520.0'
-        num_m = re.search(r'(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(?![A-Za-z0-9.])', val)
-        if num_m:
-            dec = _parse_decimal_exact(num_m.group(1))
-            if dec is not None:
-                found_prices.add(dec)
-
-    # 0) Exact positional match for real WH6 Ver6.8.964 confirm line:
-    #    "<contract>, <price_or_mode>, <买|卖>, <开|平|平今|平昨>, <lots>手"
-    csv_contracts: set[str] = set()
-    csv_dirs: set[str] = set()
-    csv_offsets: set[str] = set()
-    csv_lots: set[int] = set()
-    for line in body_lines:
-        m = _WH6_CSV_CONFIRM_RE.match(line)
-        if m:
-            csv_contracts.add(m.group(1))
-            _consume_price_token(m.group(2))
-            csv_dirs.add(m.group(3))
-            csv_offsets.add("开" if m.group(4).startswith("开") else "平")
-            csv_lots.add(int(m.group(5)))
-
-    # 1) Label-value pairs across adjacent Static controls
-    pair_map: dict[str, str] = {}
-    for idx in range(len(body) - 1):
-        key = body[idx].rstrip(':：').strip()
-        val = body[idx + 1].strip()
-        if key in {"合约", "合约代码", "买卖", "方向", "开平", "手数", "数量", "委托量", "委托数量", "价格", "委托价", "委托价格", "出价", "合同号", "委托号"}:
-            pair_map.setdefault(key, val)
-
-    # 2) Contract
-    contract: str | None = next(iter(csv_contracts)) if len({c.upper() for c in csv_contracts}) == 1 else None
-    if contract is None:
-        for k in ("合约", "合约代码"):
-            if k in pair_map:
-                m = _CONTRACT_TOKEN_RE.fullmatch(pair_map[k])
-                if m:
-                    contract = m.group(1)
-                    break
-    if contract is None:
-        found_contracts: set[str] = set()
-        for line in body_lines:
-            for m in _CONTRACT_LABEL_RE.finditer(line):
-                found_contracts.add(m.group(1).upper())
-        if len(found_contracts) == 1:
-            contract = next(iter(found_contracts))
-    if contract is None:
-        token_matches: set[str] = set()
-        for line in body_lines:
-            if line in {"确定", "取消", "不再提示"}:
-                continue
-            for m in _CONTRACT_TOKEN_RE.finditer(line):
-                token_matches.add(m.group(1))
-        if len({t.upper() for t in token_matches}) == 1:
-            contract = next(iter(token_matches))
-
-    # 3) Direction & Offset
-    dirs: set[str] = set(csv_dirs)
-    offsets: set[str] = set(csv_offsets)
-    for k in ("买卖", "方向"):
-        if k in pair_map:
-            v = pair_map[k]
-            if v.startswith("买"):
-                dirs.add("买")
-            elif v.startswith("卖"):
-                dirs.add("卖")
-    if "开平" in pair_map:
-        v = pair_map["开平"]
-        if v.startswith("开"):
-            offsets.add("开")
-        elif v.startswith("平"):
-            offsets.add("平")
-    for line in body_lines:
-        for m in _DIR_LABEL_RE.finditer(line):
-            dirs.add("买" if m.group(1).startswith("买") else "卖")
-        for m in _OFFSET_LABEL_RE.finditer(line):
-            offsets.add("开" if m.group(1).startswith("开") else "平")
-        for m in _COMBINED_ACTION_RE.finditer(line):
-            dirs.add(m.group(1))
-            offsets.add(m.group(2))
-    direction = next(iter(dirs)) if len(dirs) == 1 else None
-    offset = next(iter(offsets)) if len(offsets) == 1 else None
-
-    # 4) Lots (strict integer, never matches '1' inside '10' or contract/price)
-    lots_candidates: set[int] = set(csv_lots)
-    for k in ("手数", "数量", "委托量", "委托数量"):
-        if k in pair_map:
-            m = re.fullmatch(r'(\d+)\s*手?', pair_map[k])
-            if m:
-                lots_candidates.add(int(m.group(1)))
-    for line in body_lines:
-        for m in _LOTS_LABEL_RE.finditer(line):
-            lots_candidates.add(int(m.group(1)))
-        for m in _LOTS_UNIT_RE.finditer(line):
-            lots_candidates.add(int(m.group(1)))
-    lots = next(iter(lots_candidates)) if len(lots_candidates) == 1 else None
-
-    # 5) Price mode and numeric price
-    price_mode: str | None = None
-    price_value: Decimal | None = None
-
-    for k in ("价格", "委托价", "委托价格", "出价"):
-        if k in pair_map:
-            _consume_price_token(pair_map[k])
-    for line in body_lines:
-        for m in _PRICE_LABEL_RE.finditer(line):
-            _consume_price_token(m.group(1))
-        for m in _LIMIT_PRICE_RE.finditer(line):
-            dec = _parse_decimal_exact(m.group(1))
-            if dec is not None:
-                found_prices.add(dec)
-        for lbl in mode_labels:
-            if lbl in line:
-                found_modes.add(lbl)
-
-    if len(found_modes) == 1:
-        price_mode = next(iter(found_modes))
-    if len(found_prices) == 1:
-        price_value = next(iter(found_prices))
-
-    # 6) Optional order_id (for cancel confirm dialogs)
-    order_id: str | None = None
-    for k in ("合同号", "委托号"):
-        if k in pair_map and pair_map[k]:
-            order_id = pair_map[k]
-            break
-    if order_id is None:
-        for line in body:
-            m = _ORDER_ID_LABEL_RE.search(line)
-            if m:
-                order_id = m.group(1)
-                break
-
-    return ConfirmDialogFields(
-        title=title,
-        contract=contract,
-        direction=direction,
-        offset=offset,
-        lots=lots,
-        price_mode=price_mode,
-        price_value=price_value,
-        order_id=order_id,
-    )
-
-
-def verify_confirm_dialog(
-    texts: Sequence[str],
-    intent: OrderIntent,
-) -> tuple[bool, OperationStep | None, str, ConfirmDialogFields]:
-    """Strictly validate all critical fields of an order confirmation dialog.
-
-    Returns ``(ok, earliest_mismatch_step, reason, parsed_fields)``.
-    """
-    fields = parse_confirm_dialog_fields(texts)
-    if "撤单" in fields.title:
-        return False, OperationStep.S01_PREPARE, "CONFIRM_DIALOG_IS_CANCEL", fields
-
-    if not fields.contract or fields.contract.upper() != intent.contract.upper():
-        return (
-            False,
-            OperationStep.S02_CONTRACT,
-            f"CONFIRM_CONTRACT_MISMATCH:expected={intent.contract},actual={fields.contract}",
-            fields,
-        )
-
-    if fields.lots is None or fields.lots != intent.lots:
-        return (
-            False,
-            OperationStep.S03_QUANTITY,
-            f"CONFIRM_LOTS_MISMATCH:expected={intent.lots},actual={fields.lots}",
-            fields,
-        )
-
-    if intent.price_mode == "LIMIT":
-        exp_price = _parse_decimal_exact(intent.price)
-        if exp_price is None or fields.price_value is None or fields.price_value != exp_price:
-            return (
-                False,
-                OperationStep.S04_PRICE,
-                f"CONFIRM_PRICE_MISMATCH:expected={intent.price},actual={fields.price_value}",
-                fields,
-            )
-    else:
-        exp_label = _PRICE_MODE_LABELS.get(intent.price_mode)
-        if fields.price_mode is not None:
-            if fields.price_mode != exp_label:
-                return (
-                    False,
-                    OperationStep.S04_PRICE,
-                    f"CONFIRM_PRICE_MODE_MISMATCH:expected={exp_label},actual={fields.price_mode}",
-                    fields,
-                )
-        elif fields.price_value is None or fields.price_value <= 0:
-            return (
-                False,
-                OperationStep.S04_PRICE,
-                f"CONFIRM_PRICE_UNPARSEABLE:expected_mode={exp_label}",
-                fields,
-            )
-
-    exp_dir, exp_offset = _ACTION_EXPECTATIONS[intent.action]
-    if fields.direction != exp_dir or fields.offset != exp_offset:
-        return (
-            False,
-            OperationStep.S05_ACTION,
-            f"CONFIRM_ACTION_MISMATCH:expected={exp_dir}{exp_offset},actual={fields.direction}{fields.offset}",
-            fields,
-        )
-
-    return True, None, "VERIFIED", fields
-
-
-def verify_cancel_confirm_dialog(texts: Sequence[str], contract_no: str) -> tuple[bool, str]:
-    """Validate a cancel confirmation dialog does not belong to a different order or open/close action."""
-    fields = parse_confirm_dialog_fields(texts)
-    if fields.offset == "开":
-        return False, "CANCEL_DIALOG_IS_OPEN_ORDER"
-    if fields.order_id and fields.order_id.strip() != contract_no.strip():
-        return False, f"CANCEL_DIALOG_ORDER_MISMATCH:expected={contract_no},actual={fields.order_id}"
-    return True, "VERIFIED"
-
-
-def _order_row_side_token(row: dict[str, str]) -> str:
-    raw = str(row.get('买卖') or row.get('方向') or '').strip()
-    if '买' in raw or raw.upper() == 'BUY':
-        return '买'
-    if '卖' in raw or raw.upper() == 'SELL':
-        return '卖'
-    return ''
-
-
-def _order_row_offset_token(row: dict[str, str]) -> str:
-    raw = str(row.get('开平') or '').strip()
-    if '开' in raw or raw.upper() == 'OPEN':
-        return '开'
-    if '平' in raw or 'CLOSE' in raw.upper():
-        return '平'
-    return ''
-
-
-def _order_row_qty(row: dict[str, str]) -> int | None:
-    for key in ('委托量', '委托数量', '手数', '数量'):
-        raw = row.get(key)
-        if raw is None:
-            continue
-        cleaned = str(raw).replace(',', '').strip()
-        if not cleaned:
-            continue
-        try:
-            return int(float(cleaned))
-        except ValueError:
-            return None
-    return None
-
-
-def _unassigned_row_signature(row: dict[str, str]) -> str:
-    contract = str(row.get('合约') or '').strip().upper()
-    side = _order_row_side_token(row)
-    offset = _order_row_offset_token(row)
-    qty = _order_row_qty(row)
-    return f"{contract}|{side}|{offset}|{qty if qty is not None else ''}"
-
-
-def build_order_baseline(orders: list[dict[str, str]] | None) -> dict[str, Any]:
-    """Capture tight S06 pre-submit baseline of known 合同号 IDs and unassigned row counts."""
-    known_ids: set[str] = set()
-    unassigned_counts: Counter[str] = Counter()
-    for row in orders or []:
-        cno = str(row.get('合同号') or '').strip()
-        if cno:
-            known_ids.add(cno)
-        else:
-            unassigned_counts[_unassigned_row_signature(row)] += 1
-    return {
-        "known_ids": sorted(known_ids),
-        "unassigned_counts": dict(unassigned_counts),
-        "captured_at": time.time(),
-    }
-
-
-def _row_matches_intent(row: dict[str, str], contract: str, intent: OrderIntent | None) -> bool:
-    if (row.get('合约') or '').strip().upper() != contract.strip().upper():
-        return False
-    if intent is None:
-        return True
-    exp_dir, exp_offset = _ACTION_EXPECTATIONS.get(intent.action, ('', ''))
-    row_side = _order_row_side_token(row)
-    if exp_dir and row_side and row_side != exp_dir:
-        return False
-    row_offset = _order_row_offset_token(row)
-    if exp_offset and row_offset and row_offset != exp_offset:
-        return False
-    row_qty = _order_row_qty(row)
-    if intent.lots > 0 and row_qty is not None and row_qty != intent.lots:
-        return False
-    return True
-
-
-def _find_new_matching_rows(
-    orders: list[dict[str, str]],
-    *,
-    contract: str,
-    baseline: dict[str, Any],
-    intent: OrderIntent | None = None,
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Return (new_assigned_rows, excess_unassigned_rows) relative to an S06 baseline."""
-    before_ids = set(baseline.get("known_ids") or ())
-    before_unassigned: Counter[str] = Counter(baseline.get("unassigned_counts") or {})
-    assigned_rows: list[dict[str, str]] = []
-    seen_unassigned: Counter[str] = Counter()
-    excess_unassigned: list[dict[str, str]] = []
-
-    for row in orders:
-        cno = str(row.get('合同号') or '').strip()
-        if cno:
-            if cno not in before_ids and _row_matches_intent(row, contract, intent):
-                assigned_rows.append(row)
-        else:
-            sig = _unassigned_row_signature(row)
-            seen_unassigned[sig] += 1
-            if seen_unassigned[sig] > before_unassigned.get(sig, 0):
-                if _row_matches_intent(row, contract, intent):
-                    excess_unassigned.append(row)
-    return assigned_rows, excess_unassigned
-
-
-def _get_uia():
-    uia = comtypes.client.GetModule('UIAutomationCore.dll')
-    client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
-    return uia, client
-
-
-def _find_child_by_aid(account_hwnd: int, aid: int) -> int | None:
-    found: list[int] = []
-
-    def _cb(hwnd: int, _: Any) -> bool:
-        try:
-            if win32gui.GetDlgCtrlID(hwnd) == aid:
-                found.append(hwnd)
-                return False
-        except win32gui.error:
-            pass
-        return True
-
-    win32gui.EnumChildWindows(account_hwnd, _cb, None)
-    return found[0] if found else None
-
-
-def ensure_english_ime(hwnd: int) -> None:
-    """Request US-English keyboard layout on target window to prevent Chinese IME interception (B01)."""
-    win32api.PostMessage(hwnd, _WM_INPUTLANGCHANGEREQUEST, 0, _EN_US_HKL)
-
-
-def _send_message_timeout(hwnd: int, msg: int, wparam: int = 0, lparam: Any = 0, *, timeout_ms: int = 2000) -> int:
-    """Send a Win32 message with SMTO_ABORTIFHUNG so a hung UI thread cannot deadlock the caller."""
-    try:
-        _, result = win32gui.SendMessageTimeout(
-            hwnd,
-            msg,
-            wparam,
-            lparam,
-            win32con.SMTO_ABORTIFHUNG,
-            timeout_ms,
-        )
-        return int(result)
-    except Exception as exc:
-        raise WH6SafetyError(f'WH6 窗口消息超时或失败 (hwnd={hwnd}, msg={msg}): {exc}') from exc
-
-
-def _read_control_text(hwnd: int) -> str:
-    length = _send_message_timeout(hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
-    if length <= 0:
-        return ''
-    import ctypes
-    buf = ctypes.create_unicode_buffer(length + 2)
-    _send_message_timeout(hwnd, win32con.WM_GETTEXT, len(buf), buf)
-    return buf.value.strip()
-
-
-def _is_window_usable(hwnd: int | None) -> bool:
-    if not hwnd:
-        return False
-    try:
-        return bool(
-            win32gui.IsWindow(hwnd)
-            and win32gui.IsWindowVisible(hwnd)
-            and not win32gui.IsIconic(hwnd)
-        )
-    except win32gui.error:
-        return False
-
-
-def _foreground_belongs_to_pid(pid: int) -> bool:
-    try:
-        fg = win32gui.GetForegroundWindow()
-        if not fg:
-            return False
-        return win32process.GetWindowThreadProcessId(fg)[1] == pid
-    except Exception:
-        return False
-
-
-def _ensure_input_focus(pid: int, account_hwnd: int, target_hwnd: int) -> bool:
-    """Verify foreground/focus belongs to WH6 before emitting any global keyboard or paste input."""
-    if not _is_window_usable(account_hwnd):
-        return False
-    try:
-        if not win32gui.IsWindow(target_hwnd):
-            return False
-    except win32gui.error:
-        return False
-    if not _foreground_belongs_to_pid(pid):
-        try:
-            restore_and_focus(account_hwnd)
-        except Exception:
-            return False
-        if not _foreground_belongs_to_pid(pid):
-            return False
-    _focus_child_by_click(target_hwnd)
-    return _foreground_belongs_to_pid(pid)
-
-
-def _send_escape_if_focused(pid: int | None) -> None:
-    if pid is not None and not _foreground_belongs_to_pid(pid):
-        return
-    win32api.keybd_event(win32con.VK_ESCAPE, 0, 0, 0)
-    win32api.keybd_event(win32con.VK_ESCAPE, 0, win32con.KEYEVENTF_KEYUP, 0)
-
-
-def _get_clipboard_sequence_number() -> int | None:
-    try:
-        return int(ctypes.WinDLL('user32').GetClipboardSequenceNumber())
-    except Exception:
-        return None
-
-
-def _point_belongs_to_pid(x: int, y: int, pid: int) -> bool:
-    try:
-        hit = win32gui.WindowFromPoint((x, y))
-        if not hit:
-            return False
-        return win32process.GetWindowThreadProcessId(hit)[1] == pid
-    except Exception:
-        return False
-
-
-def _focus_child_by_click(hwnd: int) -> None:
-    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-    cx = (left + right) // 2
-    cy = (top + bottom) // 2
-    try:
-        target_pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-    except Exception:
-        target_pid = 0
-    if target_pid and not _point_belongs_to_pid(cx, cy, target_pid):
-        try:
-            root_hwnd = win32gui.GetAncestor(hwnd, win32con.GA_ROOT) or hwnd
-            restore_and_focus(root_hwnd)
-            time.sleep(0.06)
-            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-            cx = (left + right) // 2
-            cy = (top + bottom) // 2
-        except Exception:
-            pass
-    if target_pid and not _point_belongs_to_pid(cx, cy, target_pid):
-        try:
-            if win32gui.GetClassName(hwnd) == "Button":
-                _click_hwnd(hwnd)
-                time.sleep(0.05)
-                return
-        except Exception:
-            pass
-    win32api.SetCursorPos((cx, cy))
-    time.sleep(0.03)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    time.sleep(0.05)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-    time.sleep(0.05)
+from contracts import BridgeError, OrderStatus
 
 
 def _send_text(
@@ -793,75 +138,6 @@ def _send_text(
         time.sleep(0.05)
         win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
         win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
-
-
-def _set_via_uia_value(
-    hwnd: int,
-    text: str,
-    *,
-    press_enter: bool = False,
-    pid: int | None = None,
-    account_hwnd: int | None = None,
-) -> bool:
-    """Set control value via UIA ValuePattern.SetValue (verified on WH6 1001/1974/1976)."""
-    try:
-        uia, client = _get_uia()
-        el = client.ElementFromHandle(hwnd)
-        pat = el.GetCurrentPattern(uia.UIA_ValuePatternId)
-        if not pat:
-            return False
-        val_pat = pat.QueryInterface(uia.IUIAutomationValuePattern)
-        if pid is not None and account_hwnd is not None:
-            if not _ensure_input_focus(pid, account_hwnd, hwnd):
-                return False
-        else:
-            _focus_child_by_click(hwnd)
-        val_pat.SetValue(text)
-        if press_enter:
-            if pid is not None and not _foreground_belongs_to_pid(pid):
-                return False
-            time.sleep(0.04)
-            win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
-            win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
-        return True
-    except Exception:
-        return False
-
-
-def _snapshot_clipboard(win32clipboard) -> list[tuple[int, Any]] | None:
-    """Capture all copyable clipboard formats; return None if an un-copyable handle format would be lost."""
-    # GDI / metafile / owner-display handles cannot be safely round-tripped via Get/SetClipboardData.
-    unsafe_handle_formats = {
-        win32con.CF_BITMAP,
-        win32con.CF_METAFILEPICT,
-        win32con.CF_ENHMETAFILE,
-        win32con.CF_PALETTE,
-        win32con.CF_OWNERDISPLAY,
-        win32con.CF_DSPBTM if hasattr(win32con, "CF_DSPBTM") else -1,
-    }
-    saved: list[tuple[int, Any]] = []
-    fmt = 0
-    while True:
-        fmt = win32clipboard.EnumClipboardFormats(fmt)
-        if fmt == 0:
-            break
-        if fmt in unsafe_handle_formats:
-            # Allow CF_BITMAP only if a DIB/DIBV5 representation is also available.
-            if fmt == win32con.CF_BITMAP and (
-                win32clipboard.IsClipboardFormatAvailable(win32con.CF_DIB)
-                or win32clipboard.IsClipboardFormatAvailable(getattr(win32con, "CF_DIBV5", 17))
-            ):
-                continue
-            return None
-        try:
-            data = win32clipboard.GetClipboardData(fmt)
-        except Exception:
-            return None
-        if isinstance(data, (str, bytes, bytearray, tuple, list)):
-            saved.append((fmt, data))
-        else:
-            return None
-    return saved
 
 
 def _set_via_clipboard(
@@ -969,153 +245,6 @@ def _set_text_fast(
 
     _send_text(hwnd, text, press_enter=press_enter, pid=pid, account_hwnd=account_hwnd)
     return "SEND_TEXT"
-
-
-def _click_hwnd(hwnd: int) -> None:
-    """Post BM_CLICK asynchronously so buttons that spawn modal dialogs cannot deadlock."""
-    win32gui.PostMessage(hwnd, win32con.BM_CLICK, 0, 0)
-
-
-def _find_modal_dialog(pid: int, exclude_hwnds: set[int], *, allow_empty_title: bool = False) -> int | None:
-    found: list[int] = []
-
-    def _cb(hwnd: int, _: Any) -> None:
-        if hwnd in exclude_hwnds:
-            return
-        if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
-            return
-        if not win32gui.IsWindowVisible(hwnd):
-            return
-        if win32gui.GetClassName(hwnd) == '#32770' and (allow_empty_title or read_window_text(hwnd).strip()):
-            found.append(hwnd)
-
-    win32gui.EnumWindows(_cb, None)
-    return found[0] if found else None
-
-
-def _visible_price_edit(acct_hwnd: int, primary_aid: int = 3524, alt_aid: int = 3431) -> int | None:
-    for aid in (alt_aid, primary_aid):
-        hwnd = _find_child_by_aid(acct_hwnd, aid)
-        if hwnd is not None and win32gui.IsWindowVisible(hwnd):
-            return hwnd
-    return _find_child_by_aid(acct_hwnd, primary_aid) or _find_child_by_aid(acct_hwnd, alt_aid)
-
-
-def _read_dialog_texts(dialog_hwnd: int) -> tuple[list[str], dict[str, int]]:
-    texts: list[str] = []
-    buttons: dict[str, int] = {}
-    title = read_window_text(dialog_hwnd).strip()
-    if title:
-        texts.append(title)
-
-    def _cb(hwnd: int, _: Any) -> bool:
-        cls = win32gui.GetClassName(hwnd)
-        txt = read_window_text(hwnd).strip()
-        if txt:
-            texts.append(txt)
-        if cls == 'Button' and txt:
-            buttons[txt] = hwnd
-        return True
-
-    win32gui.EnumChildWindows(dialog_hwnd, _cb, None)
-    return texts, buttons
-
-
-def _select_list_row(pid: int, account_hwnd: int, table_aid: int, predicate) -> bool:
-    uia, client = _get_uia()
-    root = client.ElementFromHandle(account_hwnd)
-    cond = client.CreatePropertyCondition(uia.UIA_AutomationIdPropertyId, str(table_aid))
-    table = root.FindFirst(uia.TreeScope_Descendants, cond)
-    if not table:
-        return False
-    items = table.FindAll(
-        uia.TreeScope_Children,
-        client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_ListItemControlTypeId),
-    )
-    if not items:
-        return False
-    headers_el = table.FindAll(
-        uia.TreeScope_Descendants,
-        client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_HeaderItemControlTypeId),
-    )
-    headers = [(headers_el.GetElement(i).CurrentName or '').strip() for i in range(headers_el.Length)] if headers_el else []
-    for i in range(items.Length):
-        item = items.GetElement(i)
-        children = item.FindAll(
-            uia.TreeScope_Children,
-            client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
-        )
-        cells = [(children.GetElement(j).CurrentName or '').strip() for j in range(children.Length)] if children else []
-        if not cells or any(c == '合计' for c in cells[:2]):
-            continue
-        row = dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
-        if predicate(row):
-            rect = item.CurrentBoundingRectangle
-            cx = (rect.left + rect.right) // 2
-            cy = (rect.top + rect.bottom) // 2
-            win32api.SetCursorPos((cx, cy))
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, cx, cy, 0, 0)
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, cx, cy, 0, 0)
-            time.sleep(0.1)
-            return True
-    return False
-
-
-def _read_selected_list_row(pid: int, account_hwnd: int, table_aid: int) -> dict[str, str] | None:
-    """Read the currently selected row dict from a WH6 SysListView32 table via UIA or Win32 LVM fallback."""
-    try:
-        uia, client = _get_uia()
-        root = client.ElementFromHandle(account_hwnd)
-        cond = client.CreatePropertyCondition(uia.UIA_AutomationIdPropertyId, str(table_aid))
-        table = root.FindFirst(uia.TreeScope_Descendants, cond)
-        if not table:
-            return None
-        items = table.FindAll(
-            uia.TreeScope_Children,
-            client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_ListItemControlTypeId),
-        )
-        if not items:
-            return None
-        headers_el = table.FindAll(
-            uia.TreeScope_Descendants,
-            client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_HeaderItemControlTypeId),
-        )
-        headers = [(headers_el.GetElement(i).CurrentName or '').strip() for i in range(headers_el.Length)] if headers_el else []
-
-        def _item_to_row(item_obj: Any) -> dict[str, str] | None:
-            children = item_obj.FindAll(
-                uia.TreeScope_Children,
-                client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
-            )
-            cells = [(children.GetElement(j).CurrentName or '').strip() for j in range(children.Length)] if children else []
-            if not cells or any(c == '合计' for c in cells[:2]):
-                return None
-            return dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
-
-        for i in range(items.Length):
-            item = items.GetElement(i)
-            try:
-                pat = item.GetCurrentPattern(uia.UIA_SelectionItemPatternId)
-                if not pat:
-                    continue
-                sel = pat.QueryInterface(uia.IUIAutomationSelectionItemPattern)
-                if not sel.CurrentIsSelected:
-                    continue
-            except Exception:
-                continue
-            row = _item_to_row(item)
-            if row is not None:
-                return row
-
-        # Targeted Win32 SysListView32 fallback: LVM_GETNEXTITEM (0x100C) + LVNI_SELECTED (0x0002)
-        table_hwnd = _find_child_by_aid(account_hwnd, table_aid)
-        if table_hwnd is not None:
-            sel_idx = _send_message_timeout(table_hwnd, 0x100C, -1, 0x0002)
-            if 0 <= sel_idx < items.Length:
-                return _item_to_row(items.GetElement(sel_idx))
-    except Exception:
-        return None
-    return None
 
 
 WH6_UI_LOCK = threading.RLock()

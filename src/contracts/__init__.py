@@ -1,6 +1,18 @@
 """Shared contracts and data models for WH_Helper."""
 
 from contracts.bridge import BridgeError, LaunchableBridge, TradingBridge, WatchlistBridge
+from contracts.instance_lock import (
+    InstanceAlreadyRunningError,
+    InstanceLock,
+    LockIdentity,
+    build_lock_identity,
+)
+from contracts.logging_setup import (
+    close_runtime_logging,
+    configure_runtime_logging,
+    infer_log_level_from_message,
+    redact_sensitive_text,
+)
 from contracts.market import MarketFeed, MarketQuote
 from contracts.paths import (
     APP_VERSION,
@@ -49,8 +61,11 @@ __all__ = [
     "BridgeError",
     "BridgeStatus",
     "ExecutionResult",
+    "InstanceAlreadyRunningError",
+    "InstanceLock",
     "LaunchableBridge",
     "LoadedConfig",
+    "LockIdentity",
     "MarketFeed",
     "MarketQuote",
     "Offset",
@@ -68,11 +83,16 @@ __all__ = [
     "WatchlistSyncResult",
     "app_root",
     "bundle_root",
+    "build_lock_identity",
+    "close_runtime_logging",
+    "configure_runtime_logging",
     "default_config_path",
+    "infer_log_level_from_message",
     "is_frozen",
     "is_terminal_order_status",
     "load_app_config",
     "load_build_info",
+    "redact_sensitive_text",
     "resolve_app_path",
     "resolve_bridge_state_path",
     "save_runtime_config",

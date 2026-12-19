@@ -37,13 +37,18 @@
 | `.local/wh6_credentials_release.json` | 安装器构建可选引用的模拟凭证（见 [WH_Helper.iss](../release/WH_Helper.iss)） | 仅通过获准私有渠道使用 |
 | `.local/wh6-bridge/state.json` | WH6 模式 `StateStore` 持久化状态 | 严禁提交 Git、严禁与 Mock 混用 |
 | `.local/mock-bridge/state.json` | Mock 模式隔离状态（`resolve_bridge_state_path()` 自动隔离） | 严禁提交 Git |
-| `.local/workbench_runtime.log` | 运行日志 | 严禁随包分发 |
+| `.local/workbench_runtime.log` | 工作台滚动运行日志（默认 10 MB × 5 备份，自动脱敏） | 严禁随包分发 |
+| `.local/ctp_worker.log` / `.local/crash.log` | CTP 行情子进程日志与 `faulthandler` 崩溃日志 | 严禁随包分发 |
+| `.local/dingtalk.json` | 钉钉机器人通知回退配置（优先存 Windows 凭据管理器 `WH_Helper/notifications/dingtalk`） | 严禁提交 Git、严禁随包分发 |
+| `.local/locks/` | 单实例互斥锁持有者元信息（PID/启动时间） | 运行期自动维护 |
 
 ---
 
-## 4. `StateStore` 单写者原子持久化
+## 4. `StateStore` 单写者原子持久化与单实例锁
 
-- `strategy_core` 是策略状态的唯一写入者，通过原子写入（临时文件 + `replace`）更新 `state.json`。
+- `strategy_core` 是策略状态的唯一写入者，通过带 `fsync` 的临时文件 + 滚动 `.bak`（最多 3 份）+ 原子 `replace` 更新 `state.json`，并内置进程内路径级写入串行锁。
+- 状态文件采用带 `schema_version`（当前版本 `1`）与 `updated_at` 的信封格式，自动兼容并幂等迁移旧版 v0 裸 dict 格式；遇 JSON 损坏或高于当前支持版本时抛出 `StateStoreError`（fail-closed，附带可用 `.bak` 提示），**严禁静默返回空 dict 或自动覆写主文件**。
+- `InstanceLock`（Windows 命名互斥体 `CreateMutexW`，锚定 `app_root + state_file`）防止双开争抢同一 WH6 终端或状态文件，同时允许隔离的 `mock` 与 `wh6` 并行诊断；`--ctp-worker`、`--verify-runtime`、`--smoke-test` 与 `--init-config` 不受该锁阻塞。
 - `resolve_bridge_state_path()` 强制将 `mock` 模式的默认 WH6 路径隔离到 `.local/mock-bridge/state.json`，防止离线测试或诊断污染真实模拟盘状态。
 - 正常使用与故障恢复**禁止要求用户手动编辑 `state.json`**；历史 `pending_order` 由启动和运行期的自动协调逻辑处理。
 - 写入使用 `utf-8` 编码，读取兼容 `utf-8-sig`（带 BOM）。

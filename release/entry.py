@@ -213,6 +213,12 @@ def main(argv: list[str] | None = None) -> int:
         )
     except Exception as exc:
         err_msg = f"[WH_Helper ERROR] {type(exc).__name__}: {exc}"
+        try:
+            import logging
+
+            logging.getLogger("wh_helper.workbench").critical("Fatal startup error", exc_info=True)
+        except Exception:
+            pass
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or parsed.smoke_test:
             if parsed.smoke_test:
                 _emit_cli_json(

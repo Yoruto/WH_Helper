@@ -31,8 +31,11 @@ ALLOWED_CONFIG_FILES = (
 FORBIDDEN_PACKAGED_NAMES = (
     ".local",
     "wh6_credentials.json",
+    "dingtalk.json",
     "state.json",
     "workbench_runtime.log",
+    "ctp_worker.log",
+    "crash.log",
 )
 FORBIDDEN_CONFIG_SUBSTRINGS = (
     "D:\\wh6模拟版",

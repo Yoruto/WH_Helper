@@ -472,6 +472,18 @@ def main() -> int:
     worker_epoch = 0
     driver: OpenCtpMdDriver | None = None
     try:
+        from contracts.logging_setup import configure_runtime_logging
+        from contracts.paths import resolve_app_path
+
+        worker_logger = configure_runtime_logging(
+            resolve_app_path('.local/ctp_worker.log'),
+            crash_file=resolve_app_path('.local/ctp_worker_crash.log'),
+            logger_name='wh_helper.ctp_worker',
+        )
+        worker_logger.info('CTP read-only MdApi worker started')
+    except Exception:
+        worker_logger = None
+    try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:
@@ -522,6 +534,8 @@ def main() -> int:
                     )
                     driver.start(msg.get('contracts') or ())
                 except Exception as exc:
+                    if worker_logger is not None:
+                        worker_logger.exception('CTP SPI init failed')
                     _emit({
                         'protocol': _IPC_PROTOCOL_VERSION,
                         'kind': 'STATE',

@@ -34,3 +34,50 @@ all = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+indent-width = 4
+src = ["src"]
+extend-exclude = [
+    "build",
+    "dist",
+    "release",
+]
+
+[tool.ruff.lint]
+# High-value bug-oriented baseline aligned with OnlineTrader (excludes CI; run locally).
+select = [
+    "E711",  # comparison to None
+    "E712",  # comparison to True/False
+    "E722",  # bare except
+    "E9",    # syntax / IO errors
+    "F601",  # multi-value repeated dict key literal
+    "F602",  # multi-value repeated dict key variable
+    "F811",  # redefined while unused
+    "F821",  # undefined name
+    "F822",  # undefined export in __all__
+    "F823",  # local variable referenced before assignment
+    "B006",  # mutable argument default
+    "B023",  # function definition does not bind loop variable
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["B023"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false
+exclude = [
+    "^build/",
+    "^dist/",
+    "^release/",
+]

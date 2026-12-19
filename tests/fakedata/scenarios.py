@@ -502,6 +502,7 @@ def _run_fd07_local_unknown_isolation(tmp_dir: Path) -> ScenarioResult:
         "close": "9612",
         "last": "9612",
         "time": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "wall_time": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         "day_open": "9600",
         "day_high": "9614",
         "day_low": "9600",

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 from pathlib import Path
 import sys
 from typing import Any
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -26,10 +27,14 @@ from contracts import (
     AccountConnectionState,
     AccountSnapshot,
     BridgeStatus,
+    InstanceAlreadyRunningError,
+    InstanceLock,
     LaunchableBridge,
     MarketFeed,
     TradingBridge,
     WatchlistSyncResult,
+    configure_runtime_logging,
+    infer_log_level_from_message,
     load_build_info,
     resolve_app_path,
 )
@@ -47,6 +52,8 @@ from workbench.services import (
     evaluate_account_connection,
     evaluate_start_gate,
 )
+from workbench.services.diagnostics_bundle import export_diagnostics_bundle
+from workbench.services.dingtalk import DingTalkNotifier, DingTalkSettings, DingTalkSettingsError
 from workbench.services.engine_controller import WorkbenchEngineController
 from workbench.services.symbol_io import SymbolIoError, load_symbols_file, save_symbols_file
 from workbench.styles import STYLE
@@ -87,6 +94,8 @@ __all__ = ["StrategyWorkbench", "evaluate_account_connection", "launch_workbench
 
 class StrategyWorkbench(QMainWindow):
     """Thin shell window wiring Workbench Views to Services, EngineController, and ViewState."""
+
+    _dingtalk_result_signal = Signal(bool, str, bool)
 
     def __init__(
         self,
@@ -134,6 +143,11 @@ class StrategyWorkbench(QMainWindow):
         self._engine_ctrl.account_refresh_failed.connect(self._on_account_refresh_failed)
         self._engine_ctrl.deferred_close_ready.connect(self.close)
         self._engine_ctrl.deferred_close_failed.connect(self._on_deferred_close_failed)
+        self._dingtalk_result_signal.connect(self._on_dingtalk_result)
+        self._dingtalk = DingTalkNotifier(
+            fallback_path=resolve_app_path(".local/dingtalk.json", base=self._config_service.base_dir),
+            on_result=lambda ok, info, test: self._dingtalk_result_signal.emit(ok, info, test),
+        )
 
         self._latest_snapshot: AccountSnapshot | None = None
         self._latest_account_report: AccountConnectionReport | None = None
@@ -155,6 +169,22 @@ class StrategyWorkbench(QMainWindow):
                 else resolve_app_path(".local/workbench_runtime.log", base=self._config_service.base_dir)
             )
         )
+        self._runtime_logger: logging.Logger | None = None
+        if self._log_file is not None:
+            crash_path = (
+                self._log_file.parent / "crash.log"
+                if os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+                else None
+            )
+            self._runtime_logger = configure_runtime_logging(
+                self._log_file,
+                level=str(self.config.get("log_level") or "INFO"),
+                max_bytes=int(self.config.get("log_max_bytes") or (10 * 1024 * 1024)),
+                backup_count=int(self.config.get("log_backup_count") or 5),
+                crash_file=crash_path,
+                logger_name="wh_helper.workbench",
+                install_hooks=(os.environ.get("QT_QPA_PLATFORM") != "offscreen"),
+            )
 
         build_info = load_build_info()
         ver_tag = f"v{build_info['version']}"
@@ -369,6 +399,14 @@ class StrategyWorkbench(QMainWindow):
         )
         self._diagnostics_view.refresh_diagnostics_requested.connect(self._refresh_diagnostics)
         self._diagnostics_view.resume_pause_requested.connect(lambda: self.reconcile_and_resume_pause())
+        self._diagnostics_view.export_bundle_requested.connect(self.export_diagnostics_bundle_dialog)
+        self._diagnostics_view.dingtalk_save_requested.connect(self._on_dingtalk_save)
+        self._diagnostics_view.dingtalk_test_requested.connect(self._on_dingtalk_test)
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            dt_cur = self._dingtalk.current()
+            self._diagnostics_view.set_dingtalk_form_values(dt_cur.to_view_dict())
+            if dt_cur.enabled and dt_cur.webhook:
+                self._diagnostics_view.set_dingtalk_status("已启用钉钉推送")
 
         self._section_tabs: list[QTabWidget] = []
         for title, section_widget in (
@@ -461,16 +499,105 @@ class StrategyWorkbench(QMainWindow):
     def append_log(self, msg: str) -> None:
         now_bj = datetime.now(_BEIJING)
         self._diagnostics_view.append_log_line(f"[{now_bj:%H:%M:%S}] {msg}")
-        if self._log_file is not None:
+        if self._runtime_logger is not None:
             try:
-                self._log_file.parent.mkdir(parents=True, exist_ok=True)
-                with self._log_file.open("a", encoding="utf-8") as fh:
-                    fh.write(f"[{now_bj:%Y-%m-%d %H:%M:%S}] {msg}\n")
+                self._runtime_logger.log(infer_log_level_from_message(msg), "%s", msg)
             except Exception:
                 pass
 
     def _record_important_event(self, contract_id: str, text: str) -> None:
         self._workspace_view.append_event(datetime.now(_BEIJING).strftime("%H:%M:%S"), contract_id, text)
+        event_key = text.split(":", 1)[0].strip()[:32] or "event"
+        try:
+            self._dingtalk.notify(event_key, contract_id, f"[{contract_id}] {text}")
+        except Exception:
+            pass
+
+    def _on_dingtalk_result(self, ok: bool, info: str, test: bool) -> None:
+        message = f"{'测试推送' if test else '钉钉推送'}：{info}"
+        self._diagnostics_view.set_dingtalk_status(message)
+        if test or not ok:
+            self.append_log(f"[{'INFO' if ok else 'WARN'}] {message}")
+
+    def _parse_dingtalk_values(self, values: dict[str, Any]) -> DingTalkSettings | None:
+        try:
+            return DingTalkSettings.parse(
+                bool(values.get("enabled", False)),
+                str(values.get("webhook", "")),
+                str(values.get("secret", "")),
+                str(values.get("mobiles", "")),
+                int(values.get("throttle_seconds", 10)),
+            )
+        except (DingTalkSettingsError, ValueError, TypeError) as exc:
+            self._diagnostics_view.set_dingtalk_status(str(exc))
+            return None
+
+    def _on_dingtalk_save(self, values: dict[str, Any]) -> None:
+        cfg = self._parse_dingtalk_values(values)
+        if cfg is None:
+            return
+        ok, msg = self._dingtalk.save(cfg)
+        self._diagnostics_view.set_dingtalk_status(msg)
+        if ok:
+            self.append_log(msg)
+
+    def _on_dingtalk_test(self, values: dict[str, Any]) -> None:
+        cfg = self._parse_dingtalk_values(values)
+        if cfg is None:
+            return
+        _ok, msg = self._dingtalk.send_test(cfg)
+        self._diagnostics_view.set_dingtalk_status(msg)
+
+    def export_diagnostics_bundle_dialog(self, output_path: str | Path | None = None) -> Path | None:
+        if output_path is None:
+            default_name = f"WH_Helper_diag_{datetime.now(_BEIJING):%Y%m%d_%H%M%S}.zip"
+            selected, _ = QFileDialog.getSaveFileName(
+                self,
+                "导出脱敏诊断包",
+                str(self._config_service.base_dir / default_name),
+                "ZIP 归档 (*.zip)",
+            )
+            if not selected:
+                return None
+            target = Path(selected)
+        else:
+            target = Path(output_path)
+
+        status = self._bridge.get_status()
+        rows = derive_diagnostics_rows(
+            self.config,
+            status,
+            self._last_feed_status,
+            calendar_diagnostic=self._calendar_diagnostic,
+            bridge_name=self._config_service.active_bridge_name,
+            state_file=self._config_service.state_file_path(),
+        )
+        try:
+            report = export_diagnostics_bundle(
+                target,
+                base_dir=self._config_service.base_dir,
+                config=self.config,
+                state_file=self._config_service.state_file_path(),
+                diagnostics_rows=rows,
+                feed_status=self._last_feed_status,
+                log_file=self._log_file,
+                extra_meta={"bridge_name": self._config_service.active_bridge_name},
+            )
+        except Exception as exc:
+            self.append_log(f"[ERROR] 导出诊断包失败: {type(exc).__name__}: {exc}")
+            if self._is_interactive_ui(None):
+                QMessageBox.critical(self, "导出失败", f"无法导出诊断包：{exc}")
+            return None
+        self.append_log(
+            f"已导出脱敏诊断包: {report.output_path} ({len(report.included_files)} 个文件, {report.total_bytes} 字节)"
+        )
+        if self._is_interactive_ui(None):
+            QMessageBox.information(
+                self,
+                "导出成功",
+                f"已导出脱敏诊断包：\n{report.output_path}\n包含 {len(report.included_files)} 个文件（已自动排除凭证与密钥）。",
+            )
+        return report.output_path
 
     # --- Rendering helpers (ViewState -> Views) ---
     def _populate_symbols_table(self) -> None:
@@ -1341,23 +1468,51 @@ def launch_workbench(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
     app = QApplication.instance() or QApplication(sys.argv)
-    win = StrategyWorkbench(
-        config_path=config_path,
+
+    cfg_svc = WorkbenchConfigService(
+        config_path,
         symbols_path=symbols_path,
         bridge_name=bridge_name,
-        pid=pid,
     )
-    win.show()
-    if auto_start:
-        def _auto_prepare_and_start() -> None:
-            report = win.check_account_connection(attempt_connect=True, blocking=True)
-            if not report.account_connected and isinstance(win._bridge, LaunchableBridge):
-                win.append_log("自动启动模式：检测到未连接用户账户，正在一键启动并登录终端...")
-                win.launch_terminal(refresh=False)
-            ensure_res = win._account_service.ensure_wh6_account_window_if_applicable(timeout=6.0)
-            if ensure_res is not None and ensure_res.log_line:
-                win.append_log(ensure_res.log_line)
-            win.start_engine(interactive=False)
+    target_state_file = cfg_svc.state_file_path(bridge_name=bridge_name or cfg_svc.active_bridge_name)
+    instance_lock = InstanceLock(
+        target_state_file,
+        app_root_dir=cfg_svc.base_dir,
+    )
+    try:
+        instance_lock.acquire()
+    except InstanceAlreadyRunningError as exc:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            if sys.stderr is not None:
+                print(f"[WH_Helper] {exc}", file=sys.stderr, flush=True)
+        else:
+            QMessageBox.warning(
+                None,
+                "WH_Helper 已在运行",
+                f"{exc}\n\n为防止双开争抢同一 WH6 终端或状态文件，本次启动已取消。",
+            )
+        return 3
 
-        QTimer.singleShot(800, _auto_prepare_and_start)
-    return app.exec()
+    try:
+        win = StrategyWorkbench(
+            config_path=config_path,
+            symbols_path=symbols_path,
+            bridge_name=bridge_name,
+            pid=pid,
+        )
+        win.show()
+        if auto_start:
+            def _auto_prepare_and_start() -> None:
+                report = win.check_account_connection(attempt_connect=True, blocking=True)
+                if not report.account_connected and isinstance(win._bridge, LaunchableBridge):
+                    win.append_log("自动启动模式：检测到未连接用户账户，正在一键启动并登录终端...")
+                    win.launch_terminal(refresh=False)
+                ensure_res = win._account_service.ensure_wh6_account_window_if_applicable(timeout=6.0)
+                if ensure_res is not None and ensure_res.log_line:
+                    win.append_log(ensure_res.log_line)
+                win.start_engine(interactive=False)
+
+            QTimer.singleShot(800, _auto_prepare_and_start)
+        return app.exec()
+    finally:
+        instance_lock.release()

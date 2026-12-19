@@ -1,0 +1,603 @@
+"""Send-boundary order dispatch, pending payload, close routing, and protect event helpers."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import inspect
+import time
+from typing import Any, Callable
+from uuid import uuid4
+
+from contracts import (
+    AccountSnapshot,
+    BridgeError,
+    ExecutionResult,
+    MarketQuote,
+    Offset,
+    OrderIntent,
+    OrderStatus,
+    PriceType,
+    TradingBridge,
+    is_terminal_order_status,
+)
+from strategy_core.domain.values import decimal_text
+from strategy_core.errors import TraderError
+from strategy_core.execution.close_routes import close_routes
+from strategy_core.execution.order_risk import order_risk
+from strategy_core.execution.policy import select_price
+from strategy_core.execution.types import BrokerOrderState, SendState
+from strategy_core.runtime.context_helpers import (
+    _apply_reduce_stops,
+    _canonical_policy_market,
+    _increment_daily_order_count,
+)
+from strategy_core.scheduling import TradingCalendar
+from strategy_core.state import StateStore, apply_order_fill_to_state
+from strategy_core.state.reconcile import record_open_reject
+
+_BEIJING = timezone(timedelta(hours=8))
+
+
+_DEFINITELY_NOT_SENT_ERROR_CODES = frozenset({
+    "E_WH6_PRE_SEND",
+    "E_WH6_SAFETY",
+    "E_WH6_PAUSED",
+    "E_WH6_LOCK_TIMEOUT",
+    "E_WH6_ACCOUNT_MISMATCH",
+    "E_STATE_PERSIST_FAILED",
+    "E_UNSUPPORTED_INTENT",
+    "E_NOT_CONNECTED",
+})
+
+_SKIP_OPEN_REJECT_ERROR_CODES = frozenset({
+    "E_WH6_PAUSED",
+    "E_STATE_PERSIST_FAILED",
+    "E_WH6_LOCK_TIMEOUT",
+})
+
+
+def _is_definitely_not_sent_error(exc: BridgeError) -> bool:
+    if getattr(exc, "send_possible", False):
+        return False
+    return exc.code in _DEFINITELY_NOT_SENT_ERROR_CODES
+
+
+def _build_pending_payload(
+    intent: OrderIntent,
+    *,
+    trading_day: str,
+    send_state: str,
+    broker_state: str,
+    status_val: str,
+    order_id: str | None = None,
+    target_meta: dict[str, Any] | None = None,
+    entry_kind: str | None = None,
+    baseline_order_ids: list[str] | None = None,
+    baseline_unassigned_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "child_order_id": intent.client_order_id,
+        "client_order_id": intent.client_order_id,
+        "order_id": order_id,
+        "native_id": order_id,
+        "local_order_id": order_id,
+        "contract_id": intent.contract,
+        "effect": "OPEN" if intent.offset == "OPEN" else "REDUCE",
+        "direction": (
+            ("LONG" if intent.side == "BUY" else "SHORT")
+            if intent.offset == "OPEN"
+            else ("LONG" if intent.side == "SELL" else "SHORT")
+        ),
+        "native_offset": "CLOSETODAY" if intent.offset == "CLOSE_TODAY" else "CLOSE",
+        "original_qty": intent.quantity,
+        "filled_qty": 0,
+        "reported_fill_qty": 0,
+        "price_type": intent.price_type,
+        "limit_price": intent.price,
+        "send_state": send_state,
+        "broker_state": broker_state,
+        "terminal_confirmed": False,
+        "submitted_at": time.time(),
+        "cancel_attempts": 0,
+        "cancel_attempt": 0,
+        "last_cancel_at": 0.0,
+        "status": status_val,
+        "trading_day": trading_day,
+    }
+    if baseline_order_ids is not None:
+        payload["baseline_order_ids"] = list(baseline_order_ids)
+    if baseline_unassigned_counts is not None:
+        payload["baseline_unassigned_counts"] = dict(baseline_unassigned_counts)
+    if target_meta is not None:
+        meta = dict(target_meta)
+        if entry_kind:
+            meta["entry_kind"] = entry_kind
+        payload["target"] = meta
+    return payload
+
+
+def _is_dry_run_diagnostic(res: ExecutionResult) -> bool:
+    raw = res.raw_details or {}
+    return res.status == OrderStatus.DRY_RUN or (
+        bool(raw.get("dry_run")) and bool(raw.get("definitely_not_sent") or raw.get("diagnostic_only"))
+    )
+
+
+def _record_order_outcome(
+    state: dict[str, Any],
+    intent: OrderIntent,
+    res: ExecutionResult,
+    *,
+    trading_day: str,
+    target_meta: dict[str, Any] | None = None,
+    entry_kind: str | None = None,
+    is_night: bool = False,
+) -> None:
+    raw = res.raw_details or {}
+    err_code = str(raw.get("error_code") or "")
+    existing_pending = state.get("pending_order")
+    same_staged_pending = (
+        isinstance(existing_pending, dict)
+        and existing_pending.get("client_order_id") == intent.client_order_id
+    )
+    if _is_dry_run_diagnostic(res):
+        if same_staged_pending:
+            state["pending_order"] = None
+        return
+
+    baseline_ids: list[str] | None = None
+    if isinstance(raw.get("baseline_order_ids"), (list, tuple)):
+        baseline_ids = [str(x) for x in raw["baseline_order_ids"]]
+    elif same_staged_pending and isinstance(existing_pending.get("baseline_order_ids"), list):
+        baseline_ids = list(existing_pending["baseline_order_ids"])
+    baseline_unassigned: dict[str, int] | None = (
+        dict(existing_pending["baseline_unassigned_counts"])
+        if same_staged_pending and isinstance(existing_pending.get("baseline_unassigned_counts"), dict)
+        else None
+    )
+
+    if err_code != "E_STATE_PERSIST_FAILED" and not bool(raw.get("definitely_not_sent")):
+        _increment_daily_order_count(state, trading_day)
+
+    if res.ok and res.status == OrderStatus.FILLED:
+        if same_staged_pending:
+            state["pending_order"] = None
+        if intent.offset == "OPEN" and target_meta is not None:
+            meta = dict(target_meta)
+            if entry_kind:
+                meta["entry_kind"] = entry_kind
+            state["last_open_target"] = meta
+        apply_order_fill_to_state(
+            state,
+            contract_id=intent.contract,
+            side=intent.side,
+            offset=intent.offset,
+            filled_qty=intent.quantity,
+            trading_day=trading_day,
+            trade_key=f"ord-{res.order_id or intent.client_order_id}",
+            target_meta=target_meta,
+            entry_kind=entry_kind,
+            is_night=is_night,
+        )
+        return
+
+    # Always preserve pending_order for UNKNOWN (even when res.ok is False) and non-terminal active orders.
+    # Defensive FIX-R01 guard: a non-terminal active order without an assigned order_id MUST stay UNKNOWN.
+    if res.status == OrderStatus.UNKNOWN or (res.ok and not is_terminal_order_status(res.status)):
+        resolved_oid = str(res.order_id or "").strip() or None
+        is_unknown_outcome = res.status == OrderStatus.UNKNOWN or resolved_oid is None
+        send_state = (
+            SendState.UNKNOWN.value
+            if is_unknown_outcome
+            else SendState.CALL_RETURNED.value
+        )
+        broker_state = (
+            BrokerOrderState.NOT_SEEN.value
+            if is_unknown_outcome
+            else BrokerOrderState.ALIVE.value
+        )
+        status_val = OrderStatus.UNKNOWN.value if is_unknown_outcome else res.status.value
+        pending_payload = _build_pending_payload(
+            intent,
+            trading_day=trading_day,
+            send_state=send_state,
+            broker_state=broker_state,
+            status_val=status_val,
+            order_id=None if is_unknown_outcome else resolved_oid,
+            target_meta=target_meta,
+            entry_kind=entry_kind,
+            baseline_order_ids=baseline_ids,
+            baseline_unassigned_counts=baseline_unassigned,
+        )
+        if target_meta is not None and intent.offset == "OPEN":
+            meta = dict(target_meta)
+            if entry_kind:
+                meta["entry_kind"] = entry_kind
+            state["last_open_target"] = meta
+        state["pending_order"] = pending_payload
+        return
+
+    # Confirmed terminal rejection/cancellation (or definitely-not-sent local failure)
+    if same_staged_pending:
+        state["pending_order"] = None
+    if (
+        intent.offset == "OPEN"
+        and (not res.ok or res.status in {OrderStatus.REJECTED, OrderStatus.CANCELED})
+        and err_code not in _SKIP_OPEN_REJECT_ERROR_CODES
+    ):
+        record_open_reject(state)
+
+
+def _save_state_with_short_retry(
+    store: StateStore,
+    all_states: dict[str, dict[str, Any]],
+    *,
+    max_attempts: int = 3,
+    retry_delay: float = 0.015,
+) -> None:
+    """Persist state JSON with brief bounded backoff for transient Windows file locks (R06-d)."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, int(max_attempts))):
+        try:
+            store.save(all_states)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts and isinstance(exc, OSError):
+                time.sleep(retry_delay)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+
+
+def _submit_order_with_boundary(
+    *,
+    state: dict[str, Any],
+    intent: OrderIntent,
+    account: AccountSnapshot,
+    bridge: TradingBridge,
+    trading_day: str,
+    target_meta: dict[str, Any] | None = None,
+    entry_kind: str | None = None,
+    is_night: bool = False,
+    store: StateStore | None = None,
+    all_states: dict[str, dict[str, Any]] | None = None,
+    check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+) -> ExecutionResult:
+    """Persist SEND_POSSIBLE before crossing S07 boundary, dispatch order, and classify failures safely."""
+    account_baseline_ids = sorted(
+        {o.order_id.strip() for o in (account.orders or []) if (o.order_id or "").strip()}
+    )
+    boundary_crossed = False
+
+    def _persist_before_send(baseline: dict[str, Any] | None = None) -> None:
+        nonlocal boundary_crossed
+        known_ids = (
+            [str(x) for x in baseline.get("known_ids", [])]
+            if isinstance(baseline, dict) and isinstance(baseline.get("known_ids"), (list, tuple))
+            else list(account_baseline_ids)
+        )
+        unassigned = (
+            dict(baseline.get("unassigned_counts") or {})
+            if isinstance(baseline, dict) and isinstance(baseline.get("unassigned_counts"), dict)
+            else None
+        )
+        staged = _build_pending_payload(
+            intent,
+            trading_day=trading_day,
+            send_state=SendState.SEND_POSSIBLE.value,
+            broker_state=BrokerOrderState.NOT_SEEN.value,
+            status_val=OrderStatus.UNKNOWN.value,
+            order_id=None,
+            target_meta=target_meta,
+            entry_kind=entry_kind,
+            baseline_order_ids=known_ids,
+            baseline_unassigned_counts=unassigned,
+        )
+        prev_pending = state.get("pending_order")
+        state["pending_order"] = staged
+        if store is not None and all_states is not None:
+            try:
+                _save_state_with_short_retry(store, all_states)
+            except Exception as exc:
+                state["pending_order"] = prev_pending
+                raise BridgeError(
+                    f"发送前状态落盘失败，已中止发单: {exc}",
+                    code="E_STATE_PERSIST_FAILED",
+                    send_possible=False,
+                ) from exc
+        boundary_crossed = True
+
+    try:
+        sig = inspect.signature(bridge.submit_order)
+        supports_boundary_cb = "before_send_boundary" in sig.parameters
+        supports_allow_cb = "check_execution_allowed" in sig.parameters
+    except (TypeError, ValueError):
+        supports_boundary_cb = False
+        supports_allow_cb = False
+
+    try:
+        submit_kwargs: dict[str, Any] = {}
+        if supports_allow_cb and check_execution_allowed is not None:
+            submit_kwargs["check_execution_allowed"] = check_execution_allowed
+        if supports_boundary_cb:
+            submit_kwargs["before_send_boundary"] = _persist_before_send
+            res = bridge.submit_order(intent, **submit_kwargs)  # type: ignore[call-arg]
+        else:
+            if check_execution_allowed is not None:
+                allowed, deny_reason = check_execution_allowed()
+                if not allowed:
+                    raise BridgeError(
+                        f"执行许可已失效: {deny_reason}",
+                        code="E_WH6_PRE_SEND",
+                        send_possible=False,
+                    )
+            if not getattr(bridge, "dry_run", False):
+                _persist_before_send({"known_ids": account_baseline_ids, "unassigned_counts": {}})
+            res = bridge.submit_order(intent, **submit_kwargs)  # type: ignore[call-arg]
+    except BridgeError as exc:
+        if _is_definitely_not_sent_error(exc):
+            res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.REJECTED,
+                reason=str(exc),
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={"error_code": exc.code, "definitely_not_sent": True},
+            )
+        else:
+            # Post-boundary or unclassified BridgeError -> NEVER map to REJECTED
+            res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.UNKNOWN,
+                reason=str(exc),
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={
+                    "error_code": exc.code,
+                    "send_possible": True,
+                    "boundary_crossed": boundary_crossed,
+                },
+            )
+
+    _record_order_outcome(
+        state,
+        intent,
+        res,
+        trading_day=trading_day,
+        target_meta=target_meta,
+        entry_kind=entry_kind,
+        is_night=is_night,
+    )
+    if store is not None and all_states is not None and not _is_dry_run_diagnostic(res):
+        try:
+            _save_state_with_short_retry(store, all_states)
+            state.pop("persist_error", None)
+        except Exception as exc:
+            # R06-d (AUD-12): NEVER swallow post-send save failure or remap outcome to not-sent.
+            # Keep pending_order intact and block unsafe future sends until persisted cleanly.
+            err_msg = f"发单后状态写盘失败: {exc}"
+            state["persist_error"] = err_msg
+            raw_copy = dict(res.raw_details or {})
+            raw_copy["persist_save_error"] = err_msg
+            res = ExecutionResult(
+                ok=res.ok,
+                status=res.status,
+                reason=res.reason,
+                order_id=res.order_id,
+                client_order_id=res.client_order_id,
+                contract=res.contract,
+                raw_details=raw_copy,
+            )
+    return res
+
+
+def _plan_close_offsets(
+    *,
+    state: dict[str, Any],
+    contract_id: str,
+    direction: str,
+    trading_day: str,
+    account: AccountSnapshot,
+    close_lots: int,
+) -> list[tuple[Offset, int]]:
+    """Compute exact close offsets via close_routes when fills/native positions allow, else fallback."""
+    pos_rec = next(
+        (
+            p
+            for p in (account.positions or [])
+            if p.contract.upper() == contract_id.upper() and p.direction == direction
+        ),
+        None,
+    )
+    if pos_rec is None:
+        return [("CLOSE", close_lots)]
+
+    native = {
+        "today": pos_rec.today_qty,
+        "historical": pos_rec.yesterday_qty,
+        "total": pos_rec.total_qty,
+    }
+    fills = [f for f in state.get("fills", []) if f.get("contract_id") == contract_id and f.get("direction") == direction]
+    if not fills:
+        if contract_id.split(".")[0].upper() in {"SHFE", "INE"} and pos_rec.today_qty > 0:
+            take_today = min(close_lots, pos_rec.today_qty)
+            routes: list[tuple[Offset, int]] = [("CLOSE_TODAY", take_today)]
+            if close_lots > take_today:
+                routes.append(("CLOSE", close_lots - take_today))
+            return routes
+        return [("CLOSE", close_lots)]
+
+    try:
+        plan = close_routes(
+            contract_id=contract_id,
+            direction=direction,
+            current_day=trading_day,
+            fills=fills,
+            native=native,
+            orders=[],
+            target_quantity=close_lots,
+            position_cycle_id=state.get("position_cycle_id"),
+            allow_external=True,
+        )
+        mapped: list[tuple[Offset, int]] = []
+        for r in plan.get("routes", []):
+            off: Offset = "CLOSE_TODAY" if r["native_offset"] == "CLOSETODAY" else "CLOSE"
+            mapped.append((off, int(r["quantity"])))
+        return mapped or [("CLOSE", close_lots)]
+    except TraderError:
+        return [("CLOSE", close_lots)]
+
+
+_URGENT_CLOSE_REASONS = frozenset({
+    "STOP_LOSS",
+    "PROTECT_STOP",
+    "TRAILING_STOP",
+    "SCHEDULED_CLOSE",
+    "EXIT_RETRY",
+})
+
+
+def _dispatch_close(
+    *,
+    state: dict[str, Any],
+    contract_id: str,
+    direction: str,
+    close_lots: int,
+    trading_day: str,
+    account: AccountSnapshot,
+    tick: dict[str, Any],
+    bridge: TradingBridge,
+    urgent: bool = False,
+    store: StateStore | None = None,
+    all_states: dict[str, dict[str, Any]] | None = None,
+    check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+) -> tuple[list[OrderIntent], ExecutionResult | None]:
+    side = "SELL" if direction == "LONG" else "BUY"
+    routes = _plan_close_offsets(
+        state=state,
+        contract_id=contract_id,
+        direction=direction,
+        trading_day=trading_day,
+        account=account,
+        close_lots=close_lots,
+    )
+    # Bridges without explicit CLOSE_TODAY/CLOSE_YESTERDAY UI controls (e.g. WH6 single 3520 button)
+    # should not click the same terminal-default close button twice for split today/yesterday legs.
+    if not getattr(bridge, "supports_explicit_close_offset", True) and len(routes) > 1:
+        total_close = sum(q for _, q in routes if q > 0)
+        routes = [("CLOSE", total_close)] if total_close > 0 else []
+
+    if urgent:
+        price_type: PriceType = "OPPONENT"
+        price = None
+    else:
+        policy_market = _canonical_policy_market(tick)
+        price_prop = select_price(side, policy_market)
+        price_type = "LIMIT" if price_prop.get("allowed") else "OPPONENT"
+        price = price_prop.get("price") if price_type == "LIMIT" else None
+
+    intents: list[OrderIntent] = []
+    last_res: ExecutionResult | None = None
+    for offset, qty in routes:
+        if qty <= 0:
+            continue
+        # FIX-R03: Re-check execution permission before every close leg (including split legs)
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                if intents:
+                    # Prior leg already crossed boundary; stop opening new legs cleanly
+                    break
+                return [], None
+        intent = OrderIntent(
+            contract=contract_id,
+            side=side,
+            offset=offset,
+            quantity=qty,
+            price_type=price_type,
+            price=price,
+            client_order_id=uuid4().hex[:16],
+        )
+        intents.append(intent)
+        last_res = _submit_order_with_boundary(
+            state=state,
+            intent=intent,
+            account=account,
+            bridge=bridge,
+            trading_day=trading_day,
+            store=store,
+            all_states=all_states,
+            check_execution_allowed=check_execution_allowed,
+        )
+        if not last_res.ok or not is_terminal_order_status(last_res.status):
+            break
+    return intents, last_res
+
+
+def _apply_protect_event_side_effects(
+    *,
+    state: dict[str, Any],
+    updated_pos: dict[str, Any],
+    events: list[dict[str, Any]],
+    tick: dict[str, Any],
+    wall_dt: datetime,
+    contract_id: str,
+    trading_day: str,
+    eff_spec: dict[str, Any],
+    eff_settings: dict[str, Any],
+    calendar: TradingCalendar | None,
+) -> dict[str, Any] | None:
+    """Apply OnlineTrader-aligned state updates for protect() events and return primary exit event."""
+    selected_exit: dict[str, Any] | None = None
+    for ev in events:
+        reason = ev.get("reason")
+        if reason == "PROTECTION_ACTIVATED" and eff_settings.get("protect_stop_day"):
+            state["day_stop"] = True
+        elif reason == "TRAILING_STOP" and eff_settings.get("stop_day_on_trailing"):
+            state["day_stop"] = True
+        elif reason == "STOP_LOSS":
+            state["stop_streak"] = int(state.get("stop_streak") or 0) + 1
+            cooldown_min = float(eff_settings.get("stop_cooldown_minutes", 5) or 0)
+            until = None
+            if eff_settings.get("stop_cooldown_enabled") and cooldown_min > 0:
+                until = str(wall_dt.timestamp() + cooldown_min * 60.0)
+            state["last_stop"] = {
+                "direction": updated_pos["direction"],
+                "theory": updated_pos["theory"],
+                "until": until,
+            }
+            if updated_pos.get("entry_kind") == "CONTINUATION_ENTRY" and eff_settings.get("cont_stop_day_stop"):
+                state["continuation_stopped"] = True
+                state["day_stop"] = True
+
+        if ev.get("remaining") == 0:
+            nominal_move = ev.get("move", "0")
+            if reason == "PROTECTED_FLOOR":
+                theory = float(updated_pos["theory"])
+                distance = float(updated_pos["profit"]) * (float(eff_settings.get("protect_keep_ratio") or 0.5))
+                level = theory + distance if updated_pos["direction"] == "LONG" else theory - distance
+                nominal_move = str(level - theory if updated_pos["direction"] == "LONG" else theory - level)
+            loss = (
+                Decimal(str(updated_pos["stop"]))
+                if reason == "STOP_LOSS"
+                else (-Decimal(str(updated_pos["profit"])) if reason == "TAKE_PROFIT" else -Decimal(str(nominal_move)))
+            )
+            if reason in {"TAKE_PROFIT", "TRAILING_STOP", "PROTECTED_FLOOR"}:
+                if loss > 0:
+                    state["stop_streak"] = int(state.get("stop_streak") or 0) + 1
+                else:
+                    state["stop_streak"] = 0
+            state["net_loss"] = decimal_text(Decimal(str(state.get("net_loss") or "0")) + loss)
+            if reason == "TAKE_PROFIT" and eff_settings.get("stop_day_on_profit", True) and not state.get("day_stop"):
+                state["day_stop"] = True
+                state["day_stop_reason"] = "止盈触发"
+            _apply_reduce_stops(state, contract_id, trading_day, eff_spec, eff_settings, calendar)
+
+        if ev.get("remaining") is not None:
+            if selected_exit is None or int(ev["remaining"]) <= int(selected_exit["remaining"]):
+                selected_exit = ev
+    return selected_exit
+

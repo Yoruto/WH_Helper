@@ -30,6 +30,9 @@ class WorkbenchArchitectureBoundaryTests(unittest.TestCase):
             _WORKBENCH_ROOT / "services" / "config_service.py",
             _WORKBENCH_ROOT / "services" / "params_schema.py",
             _WORKBENCH_ROOT / "services" / "account_service.py",
+            _WORKBENCH_ROOT / "services" / "symbol_io.py",
+            _WORKBENCH_ROOT / "services" / "dingtalk.py",
+            _WORKBENCH_ROOT / "services" / "diagnostics_bundle.py",
         ]
         for path in pure_files:
             mods = _imported_modules(path)

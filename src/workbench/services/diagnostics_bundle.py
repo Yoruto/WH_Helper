@@ -1,0 +1,244 @@
+"""One-click sanitized diagnostics bundle exporter (zero Qt dependencies)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import sys
+from typing import Any, Mapping, Sequence
+import zipfile
+
+from contracts import load_build_info, redact_sensitive_text, resolve_app_path
+from strategy_core.state import StateStore
+
+_BEIJING = timezone(timedelta(hours=8))
+_MAX_LOG_TAIL_BYTES = 5 * 1024 * 1024
+_FORBIDDEN_FILE_PATTERNS = (
+    re.compile(r"wh6_credentials.*\.json$", re.IGNORECASE),
+    re.compile(r"dingtalk\.json$", re.IGNORECASE),
+    re.compile(r"alerts\.json$", re.IGNORECASE),
+    re.compile(r"\.(?:key|pem|pfx|p12)$", re.IGNORECASE),
+)
+_SENSITIVE_CONFIG_KEYS = frozenset({
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "webhook",
+    "expected_account",
+    "account_id",
+    "investor_id",
+    "user_id",
+})
+
+
+@dataclass(frozen=True)
+class BundleReport:
+    """Summary returned after writing a diagnostics ZIP archive."""
+
+    output_path: Path
+    included_files: tuple[str, ...]
+    redacted_fields: tuple[str, ...]
+    total_bytes: int
+
+
+def _is_forbidden_name(name: str) -> bool:
+    return any(p.search(name) for p in _FORBIDDEN_FILE_PATTERNS)
+
+
+def _mask_account_like(value: str) -> str:
+    s = value.strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "***"
+    return f"{s[:2]}***{s[-2:]}"
+
+
+def _sanitize_value(key: str, value: Any, redacted: set[str]) -> Any:
+    k_lower = key.lower()
+    if k_lower in _SENSITIVE_CONFIG_KEYS and isinstance(value, str) and value.strip():
+        redacted.add(key)
+        return _mask_account_like(value) if "account" in k_lower or "id" in k_lower else "***"
+    if isinstance(value, dict):
+        return {str(k): _sanitize_value(str(k), v, redacted) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_value(key, item, redacted) for item in value]
+    if isinstance(value, str):
+        if "users\\" in value.lower() or "users/" in value.lower():
+            redacted.add("local_user_path")
+            return re.sub(r"([A-Za-z]:[\\/])?Users[\\/][^\\/]+", r"<USER_HOME>", value, flags=re.IGNORECASE)
+        masked = redact_sensitive_text(value)
+        if masked != value:
+            redacted.add(key)
+        return masked
+    return value
+
+
+def _read_sanitized_log_tail(path: Path, max_bytes: int = _MAX_LOG_TAIL_BYTES) -> str:
+    size = path.stat().st_size
+    truncated = False
+    with path.open("rb") as fh:
+        if size > max_bytes:
+            fh.seek(size - max_bytes)
+            truncated = True
+        raw = fh.read()
+    text = raw.decode("utf-8", errors="replace")
+    if truncated:
+        first_nl = text.find("\n")
+        if first_nl != -1:
+            text = text[first_nl + 1 :]
+        text = f"[... truncated to last {max_bytes} bytes of {size} bytes ...]\n{text}"
+    return redact_sensitive_text(text)
+
+
+def _summarize_state(state_path: Path) -> dict[str, Any]:
+    store = StateStore(state_path)
+    meta = store.read_metadata()
+    summary: dict[str, Any] = {
+        "file_name": state_path.name,
+        **meta,
+        "symbols_with_position": 0,
+        "symbols_with_pending_order": 0,
+        "symbols_with_day_stop": 0,
+        "total_fills": 0,
+        "pending_statuses": [],
+    }
+    if meta["exists"] and not meta["corrupted"]:
+        try:
+            symbols = store.load()
+            summary["symbol_count"] = len(symbols)
+            pending_statuses: list[dict[str, str]] = []
+            for cid, st in symbols.items():
+                if st.get("position") is not None:
+                    summary["symbols_with_position"] += 1
+                pending = st.get("pending_order")
+                if isinstance(pending, dict):
+                    summary["symbols_with_pending_order"] += 1
+                    pending_statuses.append({
+                        "contract": cid,
+                        "status": str(pending.get("status") or "UNKNOWN"),
+                    })
+                if st.get("day_stop"):
+                    summary["symbols_with_day_stop"] += 1
+                fills = st.get("fills")
+                if isinstance(fills, list):
+                    summary["total_fills"] += len(fills)
+            summary["pending_statuses"] = pending_statuses
+        except Exception as exc:
+            summary["load_error"] = f"{type(exc).__name__}: {exc}"
+    return summary
+
+
+def _ui_map_meta(base_dir: Path) -> dict[str, Any]:
+    candidates = [
+        resolve_app_path("src/bridges/wh6/ui_tree/wh6_ui_map.json", base=base_dir),
+        resolve_app_path("_internal/bridges/wh6/ui_tree/wh6_ui_map.json", base=base_dir),
+    ]
+    for p in candidates:
+        if p.is_file():
+            raw = p.read_bytes()
+            try:
+                parsed = json.loads(raw.decode("utf-8-sig"))
+                nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
+                node_count = len(nodes) if isinstance(nodes, (list, dict)) else None
+            except Exception:
+                node_count = None
+            return {
+                "found": True,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+                "node_count": node_count,
+            }
+    return {"found": False}
+
+
+def export_diagnostics_bundle(
+    output_path: str | Path,
+    *,
+    base_dir: Path,
+    config: Mapping[str, Any],
+    state_file: Path,
+    diagnostics_rows: Sequence[tuple[str, str]] = (),
+    feed_status: Mapping[str, Any] | None = None,
+    log_file: Path | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> BundleReport:
+    """Export a sanitized ZIP diagnostics bundle excluding credentials and secrets."""
+    dest = Path(output_path).expanduser().resolve(strict=False)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    redacted_fields: set[str] = set()
+    included: list[str] = []
+
+    sanitized_config = _sanitize_value("config", dict(config), redacted_fields)
+    sanitized_diag_rows = [
+        [str(k), redact_sensitive_text(str(v))] for k, v in diagnostics_rows
+    ]
+    state_summary = _summarize_state(state_file)
+    ui_map_info = _ui_map_meta(base_dir)
+    build_info = load_build_info()
+
+    with zipfile.ZipFile(dest, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        def _write_json(arcname: str, obj: Any) -> None:
+            zf.writestr(arcname, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+            included.append(arcname)
+
+        _write_json(
+            "diagnostics_snapshot.json",
+            {
+                "rows": sanitized_diag_rows,
+                "feed_status": dict(feed_status or {}),
+                "extra_meta": _sanitize_value("extra_meta", dict(extra_meta or {}), redacted_fields),
+            },
+        )
+        _write_json("config_sanitized.json", sanitized_config)
+        _write_json("state_summary.json", state_summary)
+        _write_json("wh6_ui_map_meta.json", ui_map_info)
+
+        # Collect log files safely from .local/ and explicit log_file directory
+        candidate_logs: dict[str, Path] = {}
+        log_dirs = [base_dir / ".local"]
+        if log_file is not None:
+            log_dirs.append(log_file.parent)
+        for d in log_dirs:
+            if not d.is_dir():
+                continue
+            for p in sorted(d.glob("*.log*")):
+                if not p.is_file() or _is_forbidden_name(p.name):
+                    continue
+                if any(
+                    p.name.startswith(prefix)
+                    for prefix in ("workbench_runtime.log", "ctp_worker.log", "crash.log", "ctp_worker_crash.log")
+                ) or (log_file is not None and p.name.startswith(log_file.name)):
+                    candidate_logs[p.name] = p
+
+        for name, p in sorted(candidate_logs.items()):
+            arcname = f"logs/{name}"
+            zf.writestr(arcname, _read_sanitized_log_tail(p))
+            included.append(arcname)
+
+        manifest = {
+            "exported_at": datetime.now(_BEIJING).isoformat(timespec="seconds"),
+            "build": build_info,
+            "python": sys.version,
+            "platform": platform.platform(),
+            "frozen": bool(getattr(sys, "frozen", False)),
+            "redacted_fields": sorted(redacted_fields),
+            "excluded_patterns": [p.pattern for p in _FORBIDDEN_FILE_PATTERNS],
+            "included_files": [*included, "manifest.json"],
+        }
+        _write_json("manifest.json", manifest)
+
+    return BundleReport(
+        output_path=dest,
+        included_files=tuple(included),
+        redacted_fields=tuple(sorted(redacted_fields)),
+        total_bytes=dest.stat().st_size,
+    )

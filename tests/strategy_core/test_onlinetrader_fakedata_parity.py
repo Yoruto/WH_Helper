@@ -2447,7 +2447,9 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                     self.assertIsNone(wh_i.price)
                     self.assertEqual(Decimal(str(ot_o["limit_price"])), Decimal("4005"))
 
-            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            from strategy_core.state import StateStore
+
+            persisted = StateStore(state_path).load()
             self.assertTrue(persisted["SHFE.rb2701"]["day_stop"])
             for cid in ("SHFE.rb2701", "CFFEX.IF2701", "DCE.i2701"):
                 self.assertEqual(
