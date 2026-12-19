@@ -1,4 +1,4 @@
-﻿"""Trading calendar and session windows."""
+"""Trading calendar and session windows."""
 
 from strategy_core.scheduling.calendar import TradingCalendar, is_night_session
 from strategy_core.scheduling.sessions import (

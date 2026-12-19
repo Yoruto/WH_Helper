@@ -51,6 +51,7 @@ def collect_visible_windows(pid: int) -> list[VisibleWindowSnapshot]:
         title = read_window_text(hwnd).strip()
         ctrl_ids: set[str] = set()
         if cls == "#32770":
+
             def _child_cb(ch: int, __: Any) -> bool:
                 try:
                     if win32gui.IsWindowVisible(ch):
@@ -237,9 +238,7 @@ def execute_ui_transition(
         if target_hwnd is None:
             main_node = ui_map.nodes.get("MAIN_WINDOW")
             for w in windows:
-                if main_node and ScreenClassifier._matches_window(
-                    w, main_node.title_contains, main_node.class_name
-                ):
+                if main_node and ScreenClassifier._matches_window(w, main_node.title_contains, main_node.class_name):
                     target_hwnd = w.hwnd
                     break
         if target_hwnd is not None:
@@ -252,9 +251,7 @@ def execute_ui_transition(
     if tr.action_type == "close_window":
         src_node = ui_map.nodes.get(tr.source)
         for w in windows:
-            if src_node and ScreenClassifier._matches_window(
-                w, src_node.title_contains, src_node.class_name
-            ):
+            if src_node and ScreenClassifier._matches_window(w, src_node.title_contains, src_node.class_name):
                 win32gui.PostMessage(w.hwnd, win32con.WM_CLOSE, 0, 0)
                 time.sleep(0.25)
                 return
@@ -263,9 +260,7 @@ def execute_ui_transition(
     if tr.action_type == "click_tab":
         acct_node = ui_map.nodes.get("ACCOUNT_WINDOW")
         for w in windows:
-            if acct_node and ScreenClassifier._matches_window(
-                w, acct_node.title_contains, acct_node.class_name
-            ):
+            if acct_node and ScreenClassifier._matches_window(w, acct_node.title_contains, acct_node.class_name):
                 restore_and_focus(w.hwnd)
                 _click_tab_by_name(w.hwnd, tr.action)
                 return

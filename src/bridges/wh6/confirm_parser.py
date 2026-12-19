@@ -19,19 +19,19 @@ from bridges.wh6.executor_models import (
 )
 from bridges.wh6.status import parse_wh6_nonneg_int
 
-_CONTRACT_LABEL_RE = re.compile(r'(?:合约(?:代码)?)\s*[:：]?\s*([A-Za-z]{1,4}\d{3,4})(?![A-Za-z0-9])')
-_CONTRACT_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9])([A-Za-z]{1,3}\d{3,4})(?![A-Za-z0-9])')
-_LOTS_LABEL_RE = re.compile(r'(?:手数|数量|委托量|委托数量)\s*[:：]?\s*(\d+)\s*手?(?!\d)')
-_LOTS_UNIT_RE = re.compile(r'(?<!\d)(\d+)\s*手')
-_PRICE_LABEL_RE = re.compile(r'(?:价格|委托价|委托价格|出价)\s*[:：]?\s*([^\s,，;；]+)')
-_LIMIT_PRICE_RE = re.compile(r'限价\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])')
-_DIR_LABEL_RE = re.compile(r'(?:买卖|方向)\s*[:：]?\s*(买(?:多|入)?|卖(?:空|出)?)')
-_OFFSET_LABEL_RE = re.compile(r'开平\s*[:：]?\s*(开仓?|平(?:今|昨|仓)?)')
-_COMBINED_ACTION_RE = re.compile(r'(买|卖)(?:入|出)?(开|平)(?:仓|今|昨)?')
-_ORDER_ID_LABEL_RE = re.compile(r'(?:合同号|委托号)\s*[:：]?\s*([A-Za-z0-9_-]+)')
+_CONTRACT_LABEL_RE = re.compile(r"(?:合约(?:代码)?)\s*[:：]?\s*([A-Za-z]{1,4}\d{3,4})(?![A-Za-z0-9])")
+_CONTRACT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}\d{3,4})(?![A-Za-z0-9])")
+_LOTS_LABEL_RE = re.compile(r"(?:手数|数量|委托量|委托数量)\s*[:：]?\s*(\d+)\s*手?(?!\d)")
+_LOTS_UNIT_RE = re.compile(r"(?<!\d)(\d+)\s*手")
+_PRICE_LABEL_RE = re.compile(r"(?:价格|委托价|委托价格|出价)\s*[:：]?\s*([^\s,，;；]+)")
+_LIMIT_PRICE_RE = re.compile(r"限价\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])")
+_DIR_LABEL_RE = re.compile(r"(?:买卖|方向)\s*[:：]?\s*(买(?:多|入)?|卖(?:空|出)?)")
+_OFFSET_LABEL_RE = re.compile(r"开平\s*[:：]?\s*(开仓?|平(?:今|昨|仓)?)")
+_COMBINED_ACTION_RE = re.compile(r"(买|卖)(?:入|出)?(开|平)(?:仓|今|昨)?")
+_ORDER_ID_LABEL_RE = re.compile(r"(?:合同号|委托号)\s*[:：]?\s*([A-Za-z0-9_-]+)")
 # Real WH6 Ver6.8.964 confirm dialog line: "sc2701, 588.8, 买, 开, 1手" or "IF2701, 对手价, 卖, 平今, 2手"
 _WH6_CSV_CONFIRM_RE = re.compile(
-    r'^\s*([A-Za-z]{1,4}\d{3,4})\s*[,，]\s*([^,，]+?)\s*[,，]\s*(买|卖)(?:入|出|多|空)?\s*[,，]\s*(开仓?|平(?:今|昨|仓)?)\s*[,，]\s*(\d+)\s*手?\s*$'
+    r"^\s*([A-Za-z]{1,4}\d{3,4})\s*[,，]\s*([^,，]+?)\s*[,，]\s*(买|卖)(?:入|出|多|空)?\s*[,，]\s*(开仓?|平(?:今|昨|仓)?)\s*[,，]\s*(\d+)\s*手?\s*$"
 )
 
 
@@ -57,7 +57,7 @@ def parse_confirm_dialog_fields(texts: Sequence[str]) -> ConfirmDialogFields:
             if lbl in val:
                 found_modes.add(lbl)
         # Support pure decimal or wrapped e.g. '对手价(3520.0)' or '限价3520.0'
-        num_m = re.search(r'(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(?![A-Za-z0-9.])', val)
+        num_m = re.search(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(?![A-Za-z0-9.])", val)
         if num_m:
             dec = _parse_decimal_exact(num_m.group(1))
             if dec is not None:
@@ -81,9 +81,25 @@ def parse_confirm_dialog_fields(texts: Sequence[str]) -> ConfirmDialogFields:
     # 1) Label-value pairs across adjacent Static controls
     pair_map: dict[str, str] = {}
     for idx in range(len(body) - 1):
-        key = body[idx].rstrip(':：').strip()
+        key = body[idx].rstrip(":：").strip()
         val = body[idx + 1].strip()
-        if key in {"合约", "合约代码", "买卖", "方向", "开平", "手数", "数量", "委托量", "委托数量", "价格", "委托价", "委托价格", "出价", "合同号", "委托号"}:
+        if key in {
+            "合约",
+            "合约代码",
+            "买卖",
+            "方向",
+            "开平",
+            "手数",
+            "数量",
+            "委托量",
+            "委托数量",
+            "价格",
+            "委托价",
+            "委托价格",
+            "出价",
+            "合同号",
+            "委托号",
+        }:
             pair_map.setdefault(key, val)
 
     # 2) Contract
@@ -143,7 +159,7 @@ def parse_confirm_dialog_fields(texts: Sequence[str]) -> ConfirmDialogFields:
     lots_candidates: set[int] = set(csv_lots)
     for k in ("手数", "数量", "委托量", "委托数量"):
         if k in pair_map:
-            m = re.fullmatch(r'(\d+)\s*手?', pair_map[k])
+            m = re.fullmatch(r"(\d+)\s*手?", pair_map[k])
             if m:
                 lots_candidates.add(int(m.group(1)))
     for line in body_lines:
@@ -279,29 +295,29 @@ def verify_cancel_confirm_dialog(texts: Sequence[str], contract_no: str) -> tupl
 
 
 def _order_row_side_token(row: dict[str, str]) -> str:
-    raw = str(row.get('买卖') or row.get('方向') or '').strip()
-    if '买' in raw or raw.upper() == 'BUY':
-        return '买'
-    if '卖' in raw or raw.upper() == 'SELL':
-        return '卖'
-    return ''
+    raw = str(row.get("买卖") or row.get("方向") or "").strip()
+    if "买" in raw or raw.upper() == "BUY":
+        return "买"
+    if "卖" in raw or raw.upper() == "SELL":
+        return "卖"
+    return ""
 
 
 def _order_row_offset_token(row: dict[str, str]) -> str:
-    raw = str(row.get('开平') or '').strip()
-    if '开' in raw or raw.upper() == 'OPEN':
-        return '开'
-    if '平' in raw or 'CLOSE' in raw.upper():
-        return '平'
-    return ''
+    raw = str(row.get("开平") or "").strip()
+    if "开" in raw or raw.upper() == "OPEN":
+        return "开"
+    if "平" in raw or "CLOSE" in raw.upper():
+        return "平"
+    return ""
 
 
 def _order_row_qty(row: dict[str, str]) -> int | None:
-    for key in ('委托量', '委托数量', '手数', '数量'):
+    for key in ("委托量", "委托数量", "手数", "数量"):
         raw = row.get(key)
         if raw is None:
             continue
-        cleaned = str(raw).replace(',', '').strip()
+        cleaned = str(raw).replace(",", "").strip()
         if not cleaned:
             continue
         try:
@@ -312,7 +328,7 @@ def _order_row_qty(row: dict[str, str]) -> int | None:
 
 
 def _unassigned_row_signature(row: dict[str, str]) -> str:
-    contract = str(row.get('合约') or '').strip().upper()
+    contract = str(row.get("合约") or "").strip().upper()
     side = _order_row_side_token(row)
     offset = _order_row_offset_token(row)
     qty = _order_row_qty(row)
@@ -324,7 +340,7 @@ def build_order_baseline(orders: list[dict[str, str]] | None) -> dict[str, Any]:
     known_ids: set[str] = set()
     unassigned_counts: Counter[str] = Counter()
     for row in orders or []:
-        cno = str(row.get('合同号') or '').strip()
+        cno = str(row.get("合同号") or "").strip()
         if cno:
             known_ids.add(cno)
         else:
@@ -337,11 +353,11 @@ def build_order_baseline(orders: list[dict[str, str]] | None) -> dict[str, Any]:
 
 
 def _row_matches_intent(row: dict[str, str], contract: str, intent: OrderIntent | None) -> bool:
-    if (row.get('合约') or '').strip().upper() != contract.strip().upper():
+    if (row.get("合约") or "").strip().upper() != contract.strip().upper():
         return False
     if intent is None:
         return True
-    exp_dir, exp_offset = _ACTION_EXPECTATIONS.get(intent.action, ('', ''))
+    exp_dir, exp_offset = _ACTION_EXPECTATIONS.get(intent.action, ("", ""))
     row_side = _order_row_side_token(row)
     if exp_dir and row_side and row_side != exp_dir:
         return False
@@ -369,7 +385,7 @@ def _find_new_matching_rows(
     excess_unassigned: list[dict[str, str]] = []
 
     for row in orders:
-        cno = str(row.get('合同号') or '').strip()
+        cno = str(row.get("合同号") or "").strip()
         if cno:
             if cno not in before_ids and _row_matches_intent(row, contract, intent):
                 assigned_rows.append(row)
@@ -380,4 +396,3 @@ def _find_new_matching_rows(
                 if _row_matches_intent(row, contract, intent):
                     excess_unassigned.append(row)
     return assigned_rows, excess_unassigned
-

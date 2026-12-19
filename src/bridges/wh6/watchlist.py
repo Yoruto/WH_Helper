@@ -160,8 +160,5 @@ def sync_wh6_watchlist(
         added=verified_added,
         skipped=skipped,
         failed=failed,
-        message=(
-            f"WH6 watchlist synced: added={len(verified_added)}, "
-            f"skipped={len(skipped)}, failed={len(failed)}"
-        ),
+        message=(f"WH6 watchlist synced: added={len(verified_added)}, skipped={len(skipped)}, failed={len(failed)}"),
     )

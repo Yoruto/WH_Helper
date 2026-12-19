@@ -1,4 +1,4 @@
-﻿"""Exact, bounded domain values; no float or implicit zero/default conversions."""
+"""Exact, bounded domain values; no float or implicit zero/default conversions."""
 
 from decimal import Decimal, localcontext
 import re

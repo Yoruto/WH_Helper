@@ -1,4 +1,4 @@
-﻿"""OT-CJ-1 canonical JSON and bounded OTIP 1.0 byte-stream frames."""
+"""OT-CJ-1 canonical JSON and bounded OTIP 1.0 byte-stream frames."""
 
 from __future__ import annotations
 
@@ -89,12 +89,15 @@ def payload_hash(envelope: dict[str, Any]) -> str:
     """Hash business identity/content, excluding retry-specific transport fields."""
     if envelope.get("type") not in _HASHED_TYPES or type(envelope.get("body")) is not dict:
         raise TraderError("E_SCHEMA", "Message has no business hash contract")
-    return content_hash({
-        "account_key": envelope.get("account_key"),
-        "message_type": envelope["type"],
-        "payload": {key: value for key, value in envelope["body"].items()
-                    if key not in {"context_id", "payload_hash"}},
-    })
+    return content_hash(
+        {
+            "account_key": envelope.get("account_key"),
+            "message_type": envelope["type"],
+            "payload": {
+                key: value for key, value in envelope["body"].items() if key not in {"context_id", "payload_hash"}
+            },
+        }
+    )
 
 
 def _pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -127,8 +130,9 @@ def strict_loads(raw: bytes | str) -> Any:
         text = raw.decode("utf-8", errors="strict") if isinstance(raw, bytes) else raw
         if text.startswith("\ufeff"):
             raise TraderError("E_SCHEMA", "JSON BOM is forbidden")
-        value = json.loads(text, object_pairs_hook=_pairs, parse_int=_integer,
-                           parse_float=_not_number, parse_constant=_not_number)
+        value = json.loads(
+            text, object_pairs_hook=_pairs, parse_int=_integer, parse_float=_not_number, parse_constant=_not_number
+        )
         _check(value)
         return value
     except TraderError:
@@ -170,7 +174,8 @@ class FrameDecoder:
             while offset < len(data):
                 if self._length is None:
                     take = min(HEADER.size - len(self._header), len(data) - offset)
-                    self._header.extend(data[offset:offset + take]); offset += take
+                    self._header.extend(data[offset : offset + take])
+                    offset += take
                     if len(self._header) < HEADER.size:
                         continue
                     magic, major, minor, length = HEADER.unpack(self._header)
@@ -182,13 +187,16 @@ class FrameDecoder:
                         raise TraderError("E_FRAME", "Frame length is outside the protocol limit")
                     self._length = length
                 take = min(self._length - len(self._body), len(data) - offset)
-                self._body.extend(data[offset:offset + take]); offset += take
+                self._body.extend(data[offset : offset + take])
+                offset += take
                 if len(self._body) == self._length:
                     message = strict_loads(bytes(self._body))
                     if type(message) is not dict:
                         raise TraderError("E_FRAME", "Frame payload must be an object")
                     result.append(message)
-                    self._header.clear(); self._body.clear(); self._length = None
+                    self._header.clear()
+                    self._body.clear()
+                    self._length = None
             return result
         except TraderError:
             self._failed = True

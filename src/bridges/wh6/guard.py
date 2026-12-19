@@ -1,4 +1,4 @@
-﻿"""Simulation-only safety guard and main-caption parser for WH6."""
+"""Simulation-only safety guard and main-caption parser for WH6."""
 
 from __future__ import annotations
 
@@ -14,14 +14,14 @@ import psutil
 import win32gui
 import win32process
 
-_USER32 = ctypes.WinDLL('user32', use_last_error=True)
+_USER32 = ctypes.WinDLL("user32", use_last_error=True)
 _USER32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 
-_VERSION_RE = re.compile(r'(?i)wh6.{0,12}?ver([0-9]+(?:[.][0-9]+){1,3})')
-_MASKED_ACCOUNT_RE = re.compile(r'([0-9]+[*]{2,}[0-9]+)')
-_EQUITY_RE = re.compile(r'账户权益\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)')
-_AVAILABLE_RE = re.compile(r'可用资金\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)')
-_RISK_RE = re.compile(r'资金使用率\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)%?')
+_VERSION_RE = re.compile(r"(?i)wh6.{0,12}?ver([0-9]+(?:[.][0-9]+){1,3})")
+_MASKED_ACCOUNT_RE = re.compile(r"([0-9]+[*]{2,}[0-9]+)")
+_EQUITY_RE = re.compile(r"账户权益\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)")
+_AVAILABLE_RE = re.compile(r"可用资金\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)")
+_RISK_RE = re.compile(r"资金使用率\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)%?")
 
 
 class WH6SafetyError(RuntimeError):
@@ -85,9 +85,9 @@ def _is_trading_login_dialog(hwnd: int) -> bool:
             cls = win32gui.GetClassName(ch)
         except win32gui.error:
             return True
-        if cls == 'Edit' and cid == _LOGIN_PWD_EDIT_ID:
+        if cls == "Edit" and cid == _LOGIN_PWD_EDIT_ID:
             has_pwd = True
-        elif cls == 'Button' and cid == _LOGIN_BTN_ID:
+        elif cls == "Button" and cid == _LOGIN_BTN_ID:
             has_btn = True
         return not (has_pwd and has_btn)
 
@@ -113,7 +113,7 @@ def inspect_wh6_account_connection(
                 account_matched=False,
                 simulation_verified=False,
                 expected_account=expected_account,
-                message='未找到运行中的 mytrader_wh.exe 进程',
+                message="未找到运行中的 mytrader_wh.exe 进程",
             )
         if len(candidates) > 1:
             return WH6AccountProbe(
@@ -123,7 +123,7 @@ def inspect_wh6_account_connection(
                 simulation_verified=False,
                 candidate_pids=tuple(candidates),
                 expected_account=expected_account,
-                message=f'发现多个 mytrader_wh.exe 进程 {candidates}，请显式指定 pid',
+                message=f"发现多个 mytrader_wh.exe 进程 {candidates}，请显式指定 pid",
             )
         pid = candidates[0]
 
@@ -138,10 +138,10 @@ def inspect_wh6_account_connection(
             simulation_verified=False,
             pid=pid,
             expected_account=expected_account,
-            message=f'无法访问进程 {pid}: {exc}',
+            message=f"无法访问进程 {pid}: {exc}",
         )
 
-    if Path(exe_path).name.lower() != 'mytrader_wh.exe':
+    if Path(exe_path).name.lower() != "mytrader_wh.exe":
         return WH6AccountProbe(
             process_running=False,
             account_logged_in=False,
@@ -150,7 +150,7 @@ def inspect_wh6_account_connection(
             pid=pid,
             exe_path=exe_path,
             expected_account=expected_account,
-            message=f'进程 {pid} 不是 mytrader_wh.exe: {exe_path}',
+            message=f"进程 {pid} 不是 mytrader_wh.exe: {exe_path}",
         )
 
     logged_in_matches: list[tuple[int, str, dict[str, Any]]] = []
@@ -168,21 +168,21 @@ def inspect_wh6_account_connection(
         try:
             cls = win32gui.GetClassName(hwnd)
         except win32gui.error:
-            cls = ''
+            cls = ""
         text = read_window_text(hwnd)
-        if cls == '#32770':
-            if '模拟' in text and '账户' in text:
+        if cls == "#32770":
+            if "模拟" in text and "账户" in text:
                 account_hwnds.append(hwnd)
             elif not login_dialog_open and _is_trading_login_dialog(hwnd):
                 login_dialog_open = True
         if not text:
             return
         parsed = parse_main_caption_funds(text)
-        if parsed['wh6_version'] or 'wh6' in text.lower():
+        if parsed["wh6_version"] or "wh6" in text.lower():
             wh6_main_windows.append((hwnd, text, parsed))
-            if '模拟' in text:
+            if "模拟" in text:
                 sim_main_windows.append((hwnd, text, parsed))
-                if parsed['wh6_version'] and parsed['masked_account']:
+                if parsed["wh6_version"] and parsed["masked_account"]:
                     logged_in_matches.append((hwnd, text, parsed))
 
     win32gui.EnumWindows(_enum_cb, None)
@@ -192,12 +192,12 @@ def inspect_wh6_account_connection(
 
     if logged_in_matches:
         main_hwnd, caption_text, parsed = logged_in_matches[0]
-        masked_account = str(parsed['masked_account'])
+        masked_account = str(parsed["masked_account"])
         matched = True
-        msg = f'已连接用户账户 {masked_account}'
+        msg = f"已连接用户账户 {masked_account}"
         if expected_account and not _masked_account_matches(masked_account, expected_account):
             matched = False
-            msg = f'进程 {pid} 登录账号 {masked_account} 与预期账号不匹配'
+            msg = f"进程 {pid} 登录账号 {masked_account} 与预期账号不匹配"
         return WH6AccountProbe(
             process_running=True,
             account_logged_in=True,
@@ -207,25 +207,25 @@ def inspect_wh6_account_connection(
             candidate_pids=(pid,),
             exe_path=exe_path,
             main_hwnd=main_hwnd,
-            wh6_version=str(parsed['wh6_version']),
+            wh6_version=str(parsed["wh6_version"]),
             masked_account=masked_account,
             expected_account=expected_account,
             caption=caption_text,
             login_dialog_open=login_dialog_open,
             account_window_open=acct_hwnd is not None,
             account_window_minimized=acct_minimized,
-            equity=parsed.get('equity'),
-            available=parsed.get('available'),
-            risk_ratio=parsed.get('risk_ratio'),
+            equity=parsed.get("equity"),
+            available=parsed.get("available"),
+            risk_ratio=parsed.get("risk_ratio"),
             message=msg,
         )
 
     if sim_main_windows:
         main_hwnd, caption_text, parsed = sim_main_windows[0]
         msg = (
-            f'进程 {pid} 已打开 WH6 登录窗口，请完成用户交易账户登录'
+            f"进程 {pid} 已打开 WH6 登录窗口，请完成用户交易账户登录"
             if login_dialog_open
-            else f'进程 {pid} 已打开 WH6 模拟主窗口，但尚未登录用户交易账户'
+            else f"进程 {pid} 已打开 WH6 模拟主窗口，但尚未登录用户交易账户"
         )
         return WH6AccountProbe(
             process_running=True,
@@ -236,7 +236,7 @@ def inspect_wh6_account_connection(
             candidate_pids=(pid,),
             exe_path=exe_path,
             main_hwnd=main_hwnd,
-            wh6_version=str(parsed['wh6_version']) if parsed.get('wh6_version') else None,
+            wh6_version=str(parsed["wh6_version"]) if parsed.get("wh6_version") else None,
             expected_account=expected_account,
             caption=caption_text,
             login_dialog_open=login_dialog_open,
@@ -248,9 +248,9 @@ def inspect_wh6_account_connection(
     if wh6_main_windows:
         main_hwnd, caption_text, parsed = wh6_main_windows[0]
         msg = (
-            f'进程 {pid} 已打开 WH6，但尚未登录模拟交易账户（登录窗口待完成）'
+            f"进程 {pid} 已打开 WH6，但尚未登录模拟交易账户（登录窗口待完成）"
             if login_dialog_open
-            else f'进程 {pid} 已打开 WH6 主窗口，但未检测到已登录的模拟交易账户'
+            else f"进程 {pid} 已打开 WH6 主窗口，但未检测到已登录的模拟交易账户"
         )
         return WH6AccountProbe(
             process_running=True,
@@ -261,7 +261,7 @@ def inspect_wh6_account_connection(
             candidate_pids=(pid,),
             exe_path=exe_path,
             main_hwnd=main_hwnd,
-            wh6_version=str(parsed['wh6_version']) if parsed.get('wh6_version') else None,
+            wh6_version=str(parsed["wh6_version"]) if parsed.get("wh6_version") else None,
             expected_account=expected_account,
             caption=caption_text,
             login_dialog_open=login_dialog_open,
@@ -282,7 +282,7 @@ def inspect_wh6_account_connection(
         login_dialog_open=login_dialog_open,
         account_window_open=acct_hwnd is not None,
         account_window_minimized=acct_minimized,
-        message=f'进程 {pid} 未找到带“模拟”标志与版本号的 WH6 主窗口',
+        message=f"进程 {pid} 未找到带“模拟”标志与版本号的 WH6 主窗口",
     )
 
 
@@ -291,14 +291,14 @@ def read_window_text(hwnd: int) -> str:
     ctypes.set_last_error(0)
     count = _USER32.GetWindowTextW(hwnd, buf, len(buf))
     if not count and ctypes.get_last_error():
-        return ''
+        return ""
     return buf.value
 
 
 def _parse_decimal(text: str | None) -> Decimal | None:
     if not text:
         return None
-    cleaned = text.replace(',', '').strip()
+    cleaned = text.replace(",", "").strip()
     try:
         return Decimal(cleaned)
     except InvalidOperation:
@@ -315,22 +315,22 @@ def parse_main_caption_funds(caption_text: str) -> dict[str, Any]:
 
     risk_pct = _parse_decimal(risk_match.group(1)) if risk_match else None
     return {
-        'wh6_version': ver_match.group(1) if ver_match else None,
-        'masked_account': acct_match.group(1) if acct_match else None,
-        'equity': _parse_decimal(eq_match.group(1)) if eq_match else None,
-        'available': _parse_decimal(avail_match.group(1)) if avail_match else None,
-        'risk_ratio_pct': risk_pct,
-        'risk_ratio': (risk_pct / Decimal('100')) if risk_pct is not None else None,
+        "wh6_version": ver_match.group(1) if ver_match else None,
+        "masked_account": acct_match.group(1) if acct_match else None,
+        "equity": _parse_decimal(eq_match.group(1)) if eq_match else None,
+        "available": _parse_decimal(avail_match.group(1)) if avail_match else None,
+        "risk_ratio_pct": risk_pct,
+        "risk_ratio": (risk_pct / Decimal("100")) if risk_pct is not None else None,
     }
 
 
 def _find_wh6_pids() -> list[int]:
     pids: list[int] = []
-    for proc in psutil.process_iter(['pid', 'name']):
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
-            name = (proc.info.get('name') or '').lower()
-            if name == 'mytrader_wh.exe':
-                pids.append(int(proc.info['pid']))
+            name = (proc.info.get("name") or "").lower()
+            if name == "mytrader_wh.exe":
+                pids.append(int(proc.info["pid"]))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return pids
@@ -367,19 +367,19 @@ def verify_simulation_process(
     if pid is None:
         candidates = _find_wh6_pids()
         if not candidates:
-            raise WH6SafetyError('未找到运行中的 mytrader_wh.exe 进程')
+            raise WH6SafetyError("未找到运行中的 mytrader_wh.exe 进程")
         if len(candidates) > 1:
-            raise WH6SafetyError(f'发现多个 mytrader_wh.exe 进程 {candidates}，请显式指定 pid')
+            raise WH6SafetyError(f"发现多个 mytrader_wh.exe 进程 {candidates}，请显式指定 pid")
         pid = candidates[0]
 
     try:
         proc = psutil.Process(pid)
         exe_path = proc.exe()
     except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
-        raise WH6SafetyError(f'无法访问进程 {pid}: {exc}') from exc
+        raise WH6SafetyError(f"无法访问进程 {pid}: {exc}") from exc
 
-    if Path(exe_path).name.lower() != 'mytrader_wh.exe':
-        raise WH6SafetyError(f'进程 {pid} 不是 mytrader_wh.exe: {exe_path}')
+    if Path(exe_path).name.lower() != "mytrader_wh.exe":
+        raise WH6SafetyError(f"进程 {pid} 不是 mytrader_wh.exe: {exe_path}")
 
     matches: list[tuple[int, str, dict[str, Any]]] = []
     sim_main_windows: list[tuple[int, str, dict[str, Any]]] = []
@@ -393,28 +393,26 @@ def verify_simulation_process(
         if not text:
             return
         parsed = parse_main_caption_funds(text)
-        if parsed['wh6_version'] and '模拟' in text:
+        if parsed["wh6_version"] and "模拟" in text:
             sim_main_windows.append((hwnd, text, parsed))
-            if parsed['masked_account']:
+            if parsed["masked_account"]:
                 matches.append((hwnd, text, parsed))
 
     win32gui.EnumWindows(_enum_cb, None)
     if not matches:
         if sim_main_windows:
-            raise WH6SafetyError(f'进程 {pid} 已打开 WH6 模拟主窗口，但尚未登录用户交易账户')
-        raise WH6SafetyError(f'进程 {pid} 未找到带“模拟”标志与版本号的 WH6 主窗口，拒绝继续')
+            raise WH6SafetyError(f"进程 {pid} 已打开 WH6 模拟主窗口，但尚未登录用户交易账户")
+        raise WH6SafetyError(f"进程 {pid} 未找到带“模拟”标志与版本号的 WH6 主窗口，拒绝继续")
 
     main_hwnd, caption_text, parsed = matches[0]
-    masked_account = str(parsed['masked_account'])
+    masked_account = str(parsed["masked_account"])
     if expected_account and not _masked_account_matches(masked_account, expected_account):
-        raise WH6SafetyError(
-            f'进程 {pid} 模拟账号 {masked_account} 与预期账号不匹配，拒绝继续'
-        )
+        raise WH6SafetyError(f"进程 {pid} 模拟账号 {masked_account} 与预期账号不匹配，拒绝继续")
     return WH6ProcessInfo(
         pid=pid,
         exe_path=exe_path,
         main_hwnd=main_hwnd,
-        wh6_version=str(parsed['wh6_version']),
+        wh6_version=str(parsed["wh6_version"]),
         masked_account=masked_account,
         caption=caption_text,
     )

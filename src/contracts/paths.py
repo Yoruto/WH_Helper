@@ -172,9 +172,7 @@ def load_app_config(
 ) -> LoadedConfig:
     """Load split (``runtime.json`` + ``trade.json`` + ``symbols.json``) or legacy single-file config."""
     resolved_cfg_path = (
-        resolve_app_path(config_path, base=base_dir)
-        if config_path is not None
-        else default_config_path(base=base_dir)
+        resolve_app_path(config_path, base=base_dir) if config_path is not None else default_config_path(base=base_dir)
     )
     anchor_dir = base_dir.resolve() if base_dir is not None else _infer_config_base_dir(resolved_cfg_path)
     raw = _read_json_file(resolved_cfg_path, label="主配置文件")
@@ -192,7 +190,11 @@ def load_app_config(
     if raw_trade_file:
         trade_path = resolve_app_path(str(raw_trade_file), base=anchor_dir)
         trade_data = _read_json_file(trade_path, label="策略参数配置文件")
-        if isinstance(trade_data, dict) and isinstance(trade_data.get("trade"), dict) and set(trade_data.keys()) <= {"trade", "schema_version"}:
+        if (
+            isinstance(trade_data, dict)
+            and isinstance(trade_data.get("trade"), dict)
+            and set(trade_data.keys()) <= {"trade", "schema_version"}
+        ):
             trade_dict = dict(trade_data["trade"])
         elif isinstance(trade_data, dict):
             trade_dict = dict(trade_data)

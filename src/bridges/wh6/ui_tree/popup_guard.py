@@ -41,9 +41,7 @@ def classify_popup(
 
     for rule in rules:
         if rule.category == PopupCategory.CRITICAL_ALERT:
-            if any(k in title for k in rule.title_keywords) or any(
-                k in body_joined for k in rule.body_keywords
-            ):
+            if any(k in title for k in rule.title_keywords) or any(k in body_joined for k in rule.body_keywords):
                 return PopupDecision(
                     category=PopupCategory.CRITICAL_ALERT,
                     rule_name=rule.name,
@@ -63,9 +61,7 @@ def classify_popup(
 
     for rule in rules:
         if rule.category == PopupCategory.SAFE_DISMISS:
-            if any(k in title for k in rule.title_keywords) or any(
-                k in body_joined for k in rule.body_keywords
-            ):
+            if any(k in title for k in rule.title_keywords) or any(k in body_joined for k in rule.body_keywords):
                 btn = next((b for b in rule.dismiss_buttons if b in obs.buttons), None)
                 return PopupDecision(
                     category=PopupCategory.SAFE_DISMISS,

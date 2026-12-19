@@ -190,9 +190,7 @@ def resolve_session_window(
     close_dt = datetime(bj_now.year, bj_now.month, bj_now.day, 15, 0, tzinfo=_BEIJING)
     is_non_trading_day = bj_now.date().weekday() >= 5 or bj_now.date() in holiday_set
     effective_day = (
-        next_china_trading_day(bj_now.date(), holidays=holiday_set).isoformat()
-        if is_non_trading_day
-        else day_str
+        next_china_trading_day(bj_now.date(), holidays=holiday_set).isoformat() if is_non_trading_day else day_str
     )
     return SessionWindow(
         trading_day=effective_day,

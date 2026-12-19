@@ -1,4 +1,4 @@
-﻿"""Read-only CTP MdApi client abstraction, bounded mailbox, and isolated subprocess host.
+"""Read-only CTP MdApi client abstraction, bounded mailbox, and isolated subprocess host.
 
 Architecture boundary (approved read-only exception):
 - Only MdApi market-data subscription is permitted; never creates TraderApi,
@@ -44,22 +44,26 @@ def _sanitize_stderr_line(line: str, *, max_len: int = 240) -> str:
     if len(cleaned) > max_len:
         return cleaned[:max_len] + "..."
     return cleaned
-_IPC_PROTOCOL_VERSION = 'CTP_MD_WORKER/1'
-_MAX_IPC_LINE_BYTES = 16_384
-_KNOWN_CTP_MD_MODULES = ('openctp_ctp', 'ctp_md', 'ctp')
 
-SOURCE_STATES = frozenset({
-    'INIT',
-    'CONNECTING',
-    'LOGGING_IN',
-    'SUBSCRIBING',
-    'WAITING_FIRST_QUOTE',
-    'READY',
-    'DEGRADED',
-    'RECONNECTING',
-    'DISCONNECTED',
-    'STOPPED',
-})
+
+_IPC_PROTOCOL_VERSION = "CTP_MD_WORKER/1"
+_MAX_IPC_LINE_BYTES = 16_384
+_KNOWN_CTP_MD_MODULES = ("openctp_ctp", "ctp_md", "ctp")
+
+SOURCE_STATES = frozenset(
+    {
+        "INIT",
+        "CONNECTING",
+        "LOGGING_IN",
+        "SUBSCRIBING",
+        "WAITING_FIRST_QUOTE",
+        "READY",
+        "DEGRADED",
+        "RECONNECTING",
+        "DISCONNECTED",
+        "STOPPED",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -78,7 +82,7 @@ def probe_ctp_md_binding() -> CtpBindingProbe:
     Does not import legacy vnpy/V7/DSV runtimes and never loads DLLs during
     discovery (uses ``importlib.util.find_spec`` only).
     """
-    py_ver = f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     for name in _KNOWN_CTP_MD_MODULES:
         try:
             spec = importlib.util.find_spec(name)
@@ -89,13 +93,13 @@ def probe_ctp_md_binding() -> CtpBindingProbe:
                 available=True,
                 module_name=name,
                 python_version=py_ver,
-                reason_code='OK',
+                reason_code="OK",
             )
     return CtpBindingProbe(
         available=False,
         module_name=None,
         python_version=py_ver,
-        reason_code='CTP_BINDING_UNAVAILABLE',
+        reason_code="CTP_BINDING_UNAVAILABLE",
     )
 
 
@@ -133,7 +137,7 @@ class LatestSlotMailbox:
             if not self._slots:
                 return []
             items: list[MarketQuoteSnapshot] = []
-            for key in list(self._slots.keys())[:max(1, int(max_items))]:
+            for key in list(self._slots.keys())[: max(1, int(max_items))]:
                 items.append(self._slots.pop(key))
             return items
 
@@ -154,43 +158,38 @@ class LatestSlotMailbox:
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {
-                'pending_slots': len(self._slots),
-                'received_count': self.received_count,
-                'coalesced_count': self.coalesced_count,
-                'dropped_overflow_count': self.dropped_overflow_count,
+                "pending_slots": len(self._slots),
+                "received_count": self.received_count,
+                "coalesced_count": self.coalesced_count,
+                "dropped_overflow_count": self.dropped_overflow_count,
             }
 
 
 class ReadOnlyMarketFeedClient(Protocol):
     """Non-blocking interface consumed on the Owner thread."""
 
-    def start(self, contracts: Iterable[str]) -> None:
-        ...
+    def start(self, contracts: Iterable[str]) -> None: ...
 
-    def update_subscriptions(self, contracts: Iterable[str]) -> None:
-        ...
+    def update_subscriptions(self, contracts: Iterable[str]) -> None: ...
 
     def poll_supervision(self, now_mono_ns: int | None = None) -> None:
         del now_mono_ns
 
-    def drain_snapshots(self, *, max_items: int = 64) -> list[MarketQuoteSnapshot]:
-        ...
+    def drain_snapshots(self, *, max_items: int = 64) -> list[MarketQuoteSnapshot]: ...
 
-    def status(self) -> dict[str, Any]:
-        ...
+    def status(self) -> dict[str, Any]: ...
 
-    def close(self, *, timeout_seconds: float = 2.0) -> None:
-        ...
+    def close(self, *, timeout_seconds: float = 2.0) -> None: ...
 
 
 class InMemoryAuxMarketFeedClient:
     """Injectable pure-Python auxiliary feed client for P1/P2 offline replay & fault tests."""
 
-    def __init__(self, *, source: str = 'CTP', source_instance: str = 'ctp-injected', max_contracts: int = 256) -> None:
+    def __init__(self, *, source: str = "CTP", source_instance: str = "ctp-injected", max_contracts: int = 256) -> None:
         self.source = source
         self.source_instance = source_instance
         self._mailbox = LatestSlotMailbox(max_contracts=max_contracts)
-        self._state = 'INIT'
+        self._state = "INIT"
         self._reason: str | None = None
         self._epoch = 1
         self._recv_seq = 0
@@ -198,7 +197,7 @@ class InMemoryAuxMarketFeedClient:
 
     def start(self, contracts: Iterable[str]) -> None:
         self._contracts = {str(c) for c in contracts}
-        self._state = 'WAITING_FIRST_QUOTE'
+        self._state = "WAITING_FIRST_QUOTE"
         self._reason = None
 
     def update_subscriptions(self, contracts: Iterable[str]) -> None:
@@ -208,19 +207,19 @@ class InMemoryAuxMarketFeedClient:
 
     def set_state(self, state: str, *, reason: str | None = None, bump_epoch: bool = False) -> None:
         if state not in SOURCE_STATES:
-            raise ValueError(f'Unknown source state: {state!r}')
+            raise ValueError(f"Unknown source state: {state!r}")
         if bump_epoch:
             self._epoch += 1
         self._state = state
         self._reason = reason
 
     def inject_snapshot(self, snapshot: MarketQuoteSnapshot) -> None:
-        if self._state == 'STOPPED':
+        if self._state == "STOPPED":
             return
         if self._contracts and snapshot.contract_id not in self._contracts:
             return
-        if self._state == 'WAITING_FIRST_QUOTE' and snapshot.quality == 'VALID':
-            self._state = 'READY'
+        if self._state == "WAITING_FIRST_QUOTE" and snapshot.quality == "VALID":
+            self._state = "READY"
         self._mailbox.publish(snapshot)
 
     def inject_ctp_raw(
@@ -261,30 +260,30 @@ class InMemoryAuxMarketFeedClient:
 
     def status(self) -> dict[str, Any]:
         return {
-            'source': self.source,
-            'source_instance': self.source_instance,
-            'isolation_mode': 'IN_MEMORY',
-            'state': self._state,
-            'reason': self._reason,
-            'source_epoch': self._epoch,
-            'reconnect_attempts': 0,
-            'subscribed_contracts': sorted(self._contracts),
-            'mailbox': self._mailbox.stats(),
+            "source": self.source,
+            "source_instance": self.source_instance,
+            "isolation_mode": "IN_MEMORY",
+            "state": self._state,
+            "reason": self._reason,
+            "source_epoch": self._epoch,
+            "reconnect_attempts": 0,
+            "subscribed_contracts": sorted(self._contracts),
+            "mailbox": self._mailbox.stats(),
         }
 
     def close(self, *, timeout_seconds: float = 2.0) -> None:
-        self._state = 'STOPPED'
-        self._reason = 'CLOSED'
+        self._state = "STOPPED"
+        self._reason = "CLOSED"
 
 
 def resolve_ctp_worker_command(python_executable: str | None = None) -> list[str]:
     """Build the read-only CTP worker launch command for source and frozen EXE builds."""
     if python_executable is not None:
-        return [python_executable, '-X', 'utf8', '-m', 'strategy_core.market.ctp_worker']
-    if getattr(sys, 'frozen', False):
+        return [python_executable, "-X", "utf8", "-m", "strategy_core.market.ctp_worker"]
+    if getattr(sys, "frozen", False):
         exe = Path(sys.executable).resolve()
-        return [str(exe), '--ctp-worker']
-    return [sys.executable, '-X', 'utf8', '-m', 'strategy_core.market.ctp_worker']
+        return [str(exe), "--ctp-worker"]
+    return [sys.executable, "-X", "utf8", "-m", "strategy_core.market.ctp_worker"]
 
 
 class SubprocessCtpMarketClient:
@@ -319,7 +318,7 @@ class SubprocessCtpMarketClient:
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stderr_tail: deque[str] = deque(maxlen=20)
-        self._state = 'INIT'
+        self._state = "INIT"
         self._reason: str | None = None
         self._worker_epoch = 0
         self._recv_seq = 0
@@ -334,12 +333,12 @@ class SubprocessCtpMarketClient:
         with self._lock:
             self._contracts = {str(c) for c in contracts}
             if self._stopped or not self.config.enabled:
-                self._state = 'STOPPED'
+                self._state = "STOPPED"
                 return
             if self._command_override is None:
                 probe = probe_ctp_md_binding()
                 if not probe.available:
-                    self._state = 'DEGRADED'
+                    self._state = "DEGRADED"
                     self._reason = probe.reason_code
                     return
             self._reconnect_attempts = 0
@@ -353,64 +352,66 @@ class SubprocessCtpMarketClient:
             else resolve_ctp_worker_command(self._python_override)
         )
         self._worker_epoch += 1
-        self._state = 'CONNECTING'
+        self._state = "CONNECTING"
         self._reason = None
         self._stderr_tail.clear()
         try:
             popen_kwargs: dict[str, Any] = {
-                'stdin': subprocess.PIPE,
-                'stdout': subprocess.PIPE,
-                'stderr': subprocess.PIPE,
-                'text': True,
-                'encoding': 'utf-8',
-                'errors': 'replace',
-                'bufsize': 1,
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
             }
             if self._env_override is not None:
-                popen_kwargs['env'] = dict(self._env_override)
-            elif getattr(sys, 'frozen', False):
-                popen_kwargs['env'] = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1')
-            if os.name == 'nt':
-                popen_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                popen_kwargs["env"] = dict(self._env_override)
+            elif getattr(sys, "frozen", False):
+                popen_kwargs["env"] = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             self._proc = None
             self._ctrl_queue = None
-            self._state = 'DEGRADED'
-            self._reason = f'WORKER_SPAWN_FAILED:{type(exc).__name__}'
+            self._state = "DEGRADED"
+            self._reason = f"WORKER_SPAWN_FAILED:{type(exc).__name__}"
             return
         epoch = self._worker_epoch
         ctrl_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=16)
         self._proc = proc
         self._ctrl_queue = ctrl_queue
-        self._enqueue_control_locked({
-            'protocol': _IPC_PROTOCOL_VERSION,
-            'kind': 'INIT',
-            'boot_id': self.boot_id,
-            'worker_epoch': epoch,
-            'front_profile_id': self.config.front_profile_id,
-            'front_url': self.config.front_url,
-            'broker_id': self.config.broker_id,
-            'contracts': sorted(self._contracts),
-        })
+        self._enqueue_control_locked(
+            {
+                "protocol": _IPC_PROTOCOL_VERSION,
+                "kind": "INIT",
+                "boot_id": self.boot_id,
+                "worker_epoch": epoch,
+                "front_profile_id": self.config.front_profile_id,
+                "front_url": self.config.front_url,
+                "broker_id": self.config.broker_id,
+                "contracts": sorted(self._contracts),
+            }
+        )
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
             args=(proc, ctrl_queue, epoch),
-            name=f'ctp-md-writer-{epoch}',
+            name=f"ctp-md-writer-{epoch}",
             daemon=True,
         )
         self._writer_thread.start()
         self._reader_thread = threading.Thread(
             target=self._reader_loop,
             args=(proc, epoch),
-            name=f'ctp-md-reader-{epoch}',
+            name=f"ctp-md-reader-{epoch}",
             daemon=True,
         )
         self._reader_thread.start()
         self._stderr_thread = threading.Thread(
             target=self._stderr_loop,
             args=(proc, epoch),
-            name=f'ctp-md-stderr-{epoch}',
+            name=f"ctp-md-stderr-{epoch}",
             daemon=True,
         )
         self._stderr_thread.start()
@@ -444,13 +445,15 @@ class SubprocessCtpMarketClient:
             self._contracts = new_set
             self._mailbox.retain_contracts(new_set)
             if self._proc is not None and self._proc.poll() is None:
-                self._enqueue_control_locked({
-                    'protocol': _IPC_PROTOCOL_VERSION,
-                    'kind': 'SUBSCRIBE',
-                    'boot_id': self.boot_id,
-                    'worker_epoch': self._worker_epoch,
-                    'contracts': sorted(self._contracts),
-                })
+                self._enqueue_control_locked(
+                    {
+                        "protocol": _IPC_PROTOCOL_VERSION,
+                        "kind": "SUBSCRIBE",
+                        "boot_id": self.boot_id,
+                        "worker_epoch": self._worker_epoch,
+                        "contracts": sorted(self._contracts),
+                    }
+                )
 
     def _enqueue_control_locked(self, payload: dict[str, Any] | None) -> None:
         ctrl_queue = self._ctrl_queue
@@ -470,12 +473,12 @@ class SubprocessCtpMarketClient:
                 existing = ctrl_queue.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(existing, dict) and existing.get('kind') == 'SUBSCRIBE':
+            if isinstance(existing, dict) and existing.get("kind") == "SUBSCRIBE":
                 dropped = True
                 self._dropped_control_items += 1
                 continue
             retained.append(existing)
-        if not dropped and retained and isinstance(payload, dict) and payload.get('kind') == 'SUBSCRIBE':
+        if not dropped and retained and isinstance(payload, dict) and payload.get("kind") == "SUBSCRIBE":
             self._dropped_control_items += 1
             for item in retained:
                 try:
@@ -512,13 +515,13 @@ class SubprocessCtpMarketClient:
                     break
                 if proc.poll() is not None:
                     break
-                stdin.write(json.dumps(item, separators=(',', ':')) + '\n')
+                stdin.write(json.dumps(item, separators=(",", ":")) + "\n")
                 stdin.flush()
         except OSError:
             with self._lock:
-                if epoch == self._worker_epoch and not self._stopped and self._state != 'STOPPED':
-                    self._state = 'DEGRADED'
-                    self._reason = 'WORKER_IPC_WRITE_FAILED'
+                if epoch == self._worker_epoch and not self._stopped and self._state != "STOPPED":
+                    self._state = "DEGRADED"
+                    self._reason = "WORKER_IPC_WRITE_FAILED"
         finally:
             try:
                 stdin.close()
@@ -537,7 +540,7 @@ class SubprocessCtpMarketClient:
                 if len(line) > _MAX_IPC_LINE_BYTES:
                     with self._lock:
                         self._dropped_ipc_lines += 1
-                    while not line.endswith('\n'):
+                    while not line.endswith("\n"):
                         chunk = stdout.readline(_MAX_IPC_LINE_BYTES + 1)
                         if not chunk:
                             break
@@ -545,7 +548,7 @@ class SubprocessCtpMarketClient:
                     continue
                 self._handle_worker_line(line, epoch)
         except Exception as exc:
-            _LOGGER.warning('CTP read-only worker reader terminated: %s', exc)
+            _LOGGER.warning("CTP read-only worker reader terminated: %s", exc)
         finally:
             try:
                 stdout.close()
@@ -564,19 +567,15 @@ class SubprocessCtpMarketClient:
                 if (
                     epoch == self._worker_epoch
                     and not self._stopped
-                    and self._state != 'STOPPED'
-                    and self._reason != 'CTP_BINDING_UNAVAILABLE'
+                    and self._state != "STOPPED"
+                    and self._reason != "CTP_BINDING_UNAVAILABLE"
                 ):
                     backoff = self.config.reconnect_backoff_seconds
                     delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
                     self._reconnect_attempts += 1
-                    self._state = 'RECONNECTING'
+                    self._state = "RECONNECTING"
                     last_err = self._stderr_tail[-1] if self._stderr_tail else ""
-                    self._reason = (
-                        f'WORKER_EXITED:{exit_code}:{last_err}'
-                        if last_err
-                        else f'WORKER_EXITED:{exit_code}'
-                    )
+                    self._reason = f"WORKER_EXITED:{exit_code}:{last_err}" if last_err else f"WORKER_EXITED:{exit_code}"
                     self._next_reconnect_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
 
     def _handle_worker_line(self, line: str, epoch: int) -> None:
@@ -586,25 +585,25 @@ class SubprocessCtpMarketClient:
             with self._lock:
                 self._dropped_ipc_lines += 1
             return
-        if not isinstance(msg, dict) or msg.get('protocol') != _IPC_PROTOCOL_VERSION:
+        if not isinstance(msg, dict) or msg.get("protocol") != _IPC_PROTOCOL_VERSION:
             with self._lock:
                 self._dropped_ipc_lines += 1
             return
-        if msg.get('boot_id') != self.boot_id or msg.get('worker_epoch') != epoch:
+        if msg.get("boot_id") != self.boot_id or msg.get("worker_epoch") != epoch:
             with self._lock:
                 self._dropped_ipc_lines += 1
             return
-        kind = msg.get('kind')
-        if kind == 'STATE':
-            next_state = msg.get('state')
+        kind = msg.get("kind")
+        if kind == "STATE":
+            next_state = msg.get("state")
             with self._lock:
                 if epoch == self._worker_epoch and next_state in SOURCE_STATES:
                     self._state = next_state
-                    self._reason = msg.get('reason')
+                    self._reason = msg.get("reason")
             return
-        if kind == 'QUOTE':
-            contract_id = msg.get('contract_id')
-            raw = msg.get('raw')
+        if kind == "QUOTE":
+            contract_id = msg.get("contract_id")
+            raw = msg.get("raw")
             if not isinstance(contract_id, str) or not isinstance(raw, dict):
                 return
             parent_mono_ns = self._clock_mono_ns()
@@ -613,26 +612,28 @@ class SubprocessCtpMarketClient:
                     return
                 self._recv_seq += 1
                 seq = self._recv_seq
-            raw_mono = msg.get('received_mono_ns')
-            first_obs_mono_ns = int(raw_mono) if isinstance(raw_mono, int) and not isinstance(raw_mono, bool) else parent_mono_ns
+            raw_mono = msg.get("received_mono_ns")
+            first_obs_mono_ns = (
+                int(raw_mono) if isinstance(raw_mono, int) and not isinstance(raw_mono, bool) else parent_mono_ns
+            )
             snap = normalize_ctp_depth(
                 raw,
                 contract_id=contract_id,
                 source_epoch=epoch,
                 recv_seq=seq,
                 received_mono_ns=first_obs_mono_ns,
-                received_utc_ns=msg.get('received_utc_ns'),
-                tick_size=msg.get('tick_size'),
-                trading_day=msg.get('trading_day'),
-                session_id=msg.get('session_id'),
-                source_time_utc=msg.get('source_time_utc'),
-                source_instance=str(msg.get('source_instance') or 'ctp-md-subprocess'),
+                received_utc_ns=msg.get("received_utc_ns"),
+                tick_size=msg.get("tick_size"),
+                trading_day=msg.get("trading_day"),
+                session_id=msg.get("session_id"),
+                source_time_utc=msg.get("source_time_utc"),
+                source_instance=str(msg.get("source_instance") or "ctp-md-subprocess"),
             )
-            if snap.quality == 'VALID':
+            if snap.quality == "VALID":
                 with self._lock:
                     if epoch == self._worker_epoch:
-                        if self._state == 'WAITING_FIRST_QUOTE':
-                            self._state = 'READY'
+                        if self._state == "WAITING_FIRST_QUOTE":
+                            self._state = "READY"
                         self._reconnect_attempts = 0
             self._mailbox.publish(snap)
 
@@ -641,7 +642,7 @@ class SubprocessCtpMarketClient:
         with self._lock:
             if (
                 not self._stopped
-                and self._state == 'RECONNECTING'
+                and self._state == "RECONNECTING"
                 and self._next_reconnect_mono_ns is not None
                 and now_ns >= self._next_reconnect_mono_ns
             ):
@@ -659,36 +660,38 @@ class SubprocessCtpMarketClient:
         with self._lock:
             alive = bool(self._proc is not None and self._proc.poll() is None)
             return {
-                'source': 'CTP',
-                'source_instance': self.config.front_profile_id or 'ctp-md-subprocess',
-                'isolation_mode': self.config.isolation_mode,
-                'state': self._state,
-                'reason': self._reason,
-                'source_epoch': self._worker_epoch,
-                'worker_alive': alive,
-                'reconnect_attempts': self._reconnect_attempts,
-                'subscribed_contracts': sorted(self._contracts),
-                'dropped_ipc_lines': self._dropped_ipc_lines,
-                'last_stderr_tail': list(self._stderr_tail),
-                'mailbox': self._mailbox.stats(),
+                "source": "CTP",
+                "source_instance": self.config.front_profile_id or "ctp-md-subprocess",
+                "isolation_mode": self.config.isolation_mode,
+                "state": self._state,
+                "reason": self._reason,
+                "source_epoch": self._worker_epoch,
+                "worker_alive": alive,
+                "reconnect_attempts": self._reconnect_attempts,
+                "subscribed_contracts": sorted(self._contracts),
+                "dropped_ipc_lines": self._dropped_ipc_lines,
+                "last_stderr_tail": list(self._stderr_tail),
+                "mailbox": self._mailbox.stats(),
             }
 
     def close(self, *, timeout_seconds: float = 1.0) -> None:
         deadline = time.monotonic() + max(0.1, float(timeout_seconds))
         with self._lock:
             self._stopped = True
-            self._state = 'STOPPED'
-            self._reason = 'CLOSED'
+            self._state = "STOPPED"
+            self._reason = "CLOSED"
             self._next_reconnect_mono_ns = None
             proc = self._proc
             self._proc = None
             if proc is not None and proc.poll() is None:
-                self._enqueue_control_locked({
-                    'protocol': _IPC_PROTOCOL_VERSION,
-                    'kind': 'STOP',
-                    'boot_id': self.boot_id,
-                    'worker_epoch': self._worker_epoch,
-                })
+                self._enqueue_control_locked(
+                    {
+                        "protocol": _IPC_PROTOCOL_VERSION,
+                        "kind": "STOP",
+                        "boot_id": self.boot_id,
+                        "worker_epoch": self._worker_epoch,
+                    }
+                )
             self._enqueue_control_locked(None)
             self._ctrl_queue = None
         if proc is not None:

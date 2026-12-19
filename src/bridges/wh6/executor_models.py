@@ -9,19 +9,19 @@ import time
 from typing import Any
 
 _ACTION_EXPECTATIONS = {
-    'BUY_OPEN': ('买', '开'),
-    'SELL_OPEN': ('卖', '开'),
-    'SELL_CLOSE': ('卖', '平'),
-    'BUY_CLOSE': ('买', '平'),
+    "BUY_OPEN": ("买", "开"),
+    "SELL_OPEN": ("卖", "开"),
+    "SELL_CLOSE": ("卖", "平"),
+    "BUY_CLOSE": ("买", "平"),
 }
 
 
 _PRICE_MODE_LABELS = {
-    'QUEUE': '排队价',
-    'OPPONENT': '对手价',
-    'LIMIT_BOARD': '停板价',
-    'LAST': '最新价',
-    'OVER': '超价',
+    "QUEUE": "排队价",
+    "OPPONENT": "对手价",
+    "LIMIT_BOARD": "停板价",
+    "LAST": "最新价",
+    "OVER": "超价",
 }
 
 
@@ -30,7 +30,7 @@ class OrderIntent:
     contract: str
     action: str  # BUY_OPEN | SELL_OPEN | SELL_CLOSE | BUY_CLOSE
     lots: int
-    price_mode: str = 'LIMIT'  # LIMIT | OPPONENT | QUEUE | LAST | OVER | LIMIT_BOARD
+    price_mode: str = "LIMIT"  # LIMIT | OPPONENT | QUEUE | LAST | OVER | LIMIT_BOARD
     price: str | None = None
     dry_run: bool = False
 
@@ -143,7 +143,7 @@ class ExecutionResult:
 def _parse_decimal_exact(raw: str | None) -> Decimal | None:
     if raw is None:
         return None
-    cleaned = str(raw).replace(',', '').strip()
+    cleaned = str(raw).replace(",", "").strip()
     if not cleaned:
         return None
     try:
@@ -159,4 +159,3 @@ def _prices_equal(actual: str | None, expected: str | None) -> bool:
     if a is None or e is None:
         return False
     return a == e
-

@@ -12,42 +12,42 @@ from typing import Any, Literal, NotRequired, TypedDict
 
 
 class SendState(StrEnum):
-    SEND_POSSIBLE = 'SEND_POSSIBLE'
-    CALL_RETURNED = 'CALL_RETURNED'
-    NATIVE_SEEN = 'NATIVE_SEEN'
-    UNKNOWN = 'UNKNOWN'
-    DEFINITELY_NOT_SENT = 'DEFINITELY_NOT_SENT'
+    SEND_POSSIBLE = "SEND_POSSIBLE"
+    CALL_RETURNED = "CALL_RETURNED"
+    NATIVE_SEEN = "NATIVE_SEEN"
+    UNKNOWN = "UNKNOWN"
+    DEFINITELY_NOT_SENT = "DEFINITELY_NOT_SENT"
 
 
 class CancelStatus(StrEnum):
-    SEND_POSSIBLE = 'SEND_POSSIBLE'
-    CALL_RETURNED = 'CALL_RETURNED'
-    UNKNOWN = 'UNKNOWN'
-    DEFINITELY_NOT_SENT = 'DEFINITELY_NOT_SENT'
-    NOT_NEEDED = 'NOT_NEEDED'
+    SEND_POSSIBLE = "SEND_POSSIBLE"
+    CALL_RETURNED = "CALL_RETURNED"
+    UNKNOWN = "UNKNOWN"
+    DEFINITELY_NOT_SENT = "DEFINITELY_NOT_SENT"
+    NOT_NEEDED = "NOT_NEEDED"
 
 
 class CancelCapability(StrEnum):
-    READY = 'READY'
-    IN_FLIGHT = 'IN_FLIGHT'
-    IDENTITY_UNAVAILABLE = 'IDENTITY_UNAVAILABLE'
-    NO_REMAINING_ORDER = 'NO_REMAINING_ORDER'
-    FACT_CONFLICT = 'FACT_CONFLICT'
+    READY = "READY"
+    IN_FLIGHT = "IN_FLIGHT"
+    IDENTITY_UNAVAILABLE = "IDENTITY_UNAVAILABLE"
+    NO_REMAINING_ORDER = "NO_REMAINING_ORDER"
+    FACT_CONFLICT = "FACT_CONFLICT"
 
 
 class BrokerOrderState(StrEnum):
-    NOT_SEEN = 'NOT_SEEN'
-    ALIVE = 'ALIVE'
-    FILLED = 'FILLED'
-    CANCELLED = 'CANCELLED'
-    REJECTED = 'REJECTED'
+    NOT_SEEN = "NOT_SEEN"
+    ALIVE = "ALIVE"
+    FILLED = "FILLED"
+    CANCELLED = "CANCELLED"
+    REJECTED = "REJECTED"
 
 
 class CloseBucket(StrEnum):
-    TODAY = 'today'
-    HISTORICAL = 'historical'
-    COMBINED = 'combined'
-    UNKNOWN = 'unknown'
+    TODAY = "today"
+    HISTORICAL = "historical"
+    COMBINED = "combined"
+    UNKNOWN = "unknown"
 
 
 class ChildOrderRecord(TypedDict, total=False):
@@ -85,7 +85,7 @@ class ChildOrderRecord(TypedDict, total=False):
 class LocalOrderFactRecord(TypedDict):
     """Typed view of an unacknowledged local-session ``LOCAL_ORDER`` fact dict."""
 
-    kind: Literal['LOCAL_ORDER']
+    kind: Literal["LOCAL_ORDER"]
     account_key: str
     provider: str
     contract_id: str
@@ -99,7 +99,7 @@ class LocalOrderFactRecord(TypedDict):
 class BrokerOrderFactRecord(TypedDict):
     """Typed view of a verified native ``ORDER`` fact dict."""
 
-    kind: Literal['ORDER']
+    kind: Literal["ORDER"]
     account_key: str
     provider: str
     contract_id: str
@@ -119,7 +119,7 @@ class BrokerOrderFactRecord(TypedDict):
 class BrokerTradeFactRecord(TypedDict):
     """Typed view of a normalized native ``TRADE`` fact dict."""
 
-    kind: Literal['TRADE']
+    kind: Literal["TRADE"]
     account_key: str
     provider: str
     contract_id: str
@@ -139,7 +139,7 @@ class PreparedEffectRecord(TypedDict):
     """Typed view of an execution effect committed to ``Journal.prepare`` before dispatch."""
 
     id: str
-    kind: Literal['SEND', 'CANCEL']
+    kind: Literal["SEND", "CANCEL"]
     child_order_id: str
     contract_id: str
     account_key: str

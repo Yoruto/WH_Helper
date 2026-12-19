@@ -66,12 +66,8 @@ class StrategySectionView(QTabWidget):
         )
         configure_table(self.cfg_sym_table)
         self.cfg_sym_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.cfg_sym_table.currentCellChanged.connect(
-            lambda row, *_a: self.cfg_symbol_selected.emit(row)
-        )
-        self.cfg_sym_table.itemDoubleClicked.connect(
-            lambda _item: self.edit_symbol_requested.emit()
-        )
+        self.cfg_sym_table.currentCellChanged.connect(lambda row, *_a: self.cfg_symbol_selected.emit(row))
+        self.cfg_sym_table.itemDoubleClicked.connect(lambda _item: self.edit_symbol_requested.emit())
         cfg_card.addWidget(self.cfg_sym_table, 1)
 
         self.symbol_preview_label = QLabel("选中合约后显示几何过滤上限与单手止损/止盈风险估算；双击任意行可直接编辑。")

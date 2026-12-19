@@ -37,9 +37,7 @@ class ScreenClassifier:
                     return node_id
 
             acct_node = self.ui_map.nodes.get("ACCOUNT_WINDOW")
-            if acct_node and self._matches_window(
-                win, acct_node.title_contains, acct_node.class_name
-            ):
+            if acct_node and self._matches_window(win, acct_node.title_contains, acct_node.class_name):
                 for sub_id in ("ACCOUNT_WINDOW:TAB_POSITIONS", "ACCOUNT_WINDOW:TAB_TRADES"):
                     sub = self.ui_map.nodes.get(sub_id)
                     if sub and sub.required_control and sub.required_control in win.visible_control_ids:
@@ -48,9 +46,7 @@ class ScreenClassifier:
 
         for win in ordered:
             main_node = self.ui_map.nodes.get("MAIN_WINDOW")
-            if main_node and self._matches_window(
-                win, main_node.title_contains, main_node.class_name
-            ):
+            if main_node and self._matches_window(win, main_node.title_contains, main_node.class_name):
                 return "MAIN_WINDOW"
 
         return "UNKNOWN"

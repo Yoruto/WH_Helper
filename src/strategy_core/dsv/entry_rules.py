@@ -33,7 +33,12 @@ def continuation_direction(price, night_last, night_high, night_low, offset, fal
 def opening_jump_block(last_price, trigger, profit_distance, ratio):
     """DSV gui.opening_jump_block uses an inclusive absolute distance."""
     if all(type(value) is float for value in (last_price, trigger, profit_distance, ratio)):
-        return last_price > 0 and trigger > 0 and profit_distance > 0 and abs(last_price - trigger) >= profit_distance * ratio
+        return (
+            last_price > 0
+            and trigger > 0
+            and profit_distance > 0
+            and abs(last_price - trigger) >= profit_distance * ratio
+        )
     price, line, take, factor = map(Decimal, (last_price, trigger, profit_distance, ratio))
     return price > 0 and line > 0 and take > 0 and abs(price - line) >= take * factor
 

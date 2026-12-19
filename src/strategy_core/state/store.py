@@ -35,11 +35,7 @@ MigrationFn = Callable[[dict[str, dict[str, Any]]], dict[str, dict[str, Any]]]
 
 def _migrate_v0_to_v1(symbols: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Upgrade legacy bare {contract_id: state} payloads to v1 symbol dict."""
-    return {
-        str(k): (default_symbol_state() | v)
-        for k, v in symbols.items()
-        if isinstance(v, dict)
-    }
+    return {str(k): (default_symbol_state() | v) for k, v in symbols.items() if isinstance(v, dict)}
 
 
 _MIGRATIONS: dict[int, MigrationFn] = {
@@ -175,9 +171,7 @@ def migrate_state_payload(
             backup_paths=_available_backups(path) if path else (),
         )
 
-    symbols: dict[str, dict[str, Any]] = {
-        str(k): v for k, v in symbols_raw.items() if isinstance(v, dict)
-    }
+    symbols: dict[str, dict[str, Any]] = {str(k): v for k, v in symbols_raw.items() if isinstance(v, dict)}
     while version < CURRENT_STATE_SCHEMA_VERSION:
         migrator = _MIGRATIONS.get(version)
         if migrator is None:
@@ -189,11 +183,7 @@ def migrate_state_payload(
         symbols = migrator(symbols)
         version += 1
 
-    normalized = {
-        str(k): (default_symbol_state() | v)
-        for k, v in symbols.items()
-        if isinstance(v, dict)
-    }
+    normalized = {str(k): (default_symbol_state() | v) for k, v in symbols.items() if isinstance(v, dict)}
     return version, normalized
 
 
@@ -266,9 +256,7 @@ class StateStore:
         except Exception as exc:
             backups = self.available_backups()
             bak_hint = (
-                f"；检测到可用备份 {len(backups)} 份（请人工核对，严禁自动覆盖）"
-                if backups
-                else "；未检测到备份文件"
+                f"；检测到可用备份 {len(backups)} 份（请人工核对，严禁自动覆盖）" if backups else "；未检测到备份文件"
             )
             raise StateStoreError(
                 f"状态文件损坏或无法解析: {self.path} ({type(exc).__name__}: {exc}){bak_hint}",

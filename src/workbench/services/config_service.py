@@ -43,9 +43,7 @@ class WorkbenchConfigService:
         self.config: dict[str, Any] = self.loaded.config
         self.config.setdefault("trade", {})
         self.config.setdefault("symbols", [])
-        self.active_bridge_name: str = str(
-            bridge_name or self.config.get("bridge") or "wh6"
-        ).strip().lower()
+        self.active_bridge_name: str = str(bridge_name or self.config.get("bridge") or "wh6").strip().lower()
 
     @property
     def symbols(self) -> list[dict[str, Any]]:
@@ -95,10 +93,7 @@ class WorkbenchConfigService:
                 if pos.total_qty > 0 and pos.contract.strip().upper() not in configured:
                     _add(pos.contract, f"账户持仓:{pos.direction}x{pos.total_qty}")
             for order in latest_snapshot.orders or []:
-                if (
-                    not is_terminal_order_status(order.status)
-                    and order.contract.strip().upper() not in configured
-                ):
+                if not is_terminal_order_status(order.status) and order.contract.strip().upper() not in configured:
                     _add(order.contract, f"账户活动委托:{order.order_id or order.status.value}")
 
         return issues
@@ -298,8 +293,7 @@ class WorkbenchConfigService:
         return [
             resolve_contract_id(s)
             for s in self.symbols
-            if s.get("enabled", True)
-            or self.has_open_position_or_order(resolve_contract_id(s), latest_snapshot)
+            if s.get("enabled", True) or self.has_open_position_or_order(resolve_contract_id(s), latest_snapshot)
         ]
 
     def add_symbol(
@@ -362,11 +356,7 @@ class WorkbenchConfigService:
         normalized = dict(updated_spec)
         new_cid = resolve_contract_id(normalized)
         if new_cid != contract_id:
-            if any(
-                resolve_contract_id(s) == new_cid
-                for i, s in enumerate(self.symbols)
-                if i != idx
-            ):
+            if any(resolve_contract_id(s) == new_cid for i, s in enumerate(self.symbols) if i != idx):
                 return ActionResult(
                     ok=False,
                     level=ActionLevel.WARN,
@@ -381,11 +371,18 @@ class WorkbenchConfigService:
                     message=f"原合约 {contract_id} 仍有持仓或未终结委托，请先平仓/撤单后再更换合约代码。",
                 )
             normalized["contract_id"] = new_cid
-            if not str(normalized.get("wh6_code") or "").strip() or normalized.get("wh6_code") == contract_id.split(".", 1)[-1]:
+            if (
+                not str(normalized.get("wh6_code") or "").strip()
+                or normalized.get("wh6_code") == contract_id.split(".", 1)[-1]
+            ):
                 normalized["wh6_code"] = new_cid.split(".", 1)[-1]
         self.symbols[idx] = normalized
         self.save_symbols(bridge=bridge)
-        msg = f"已更换合约并更新参数: {contract_id} -> {new_cid}" if new_cid != contract_id else f"已更新合约参数: {contract_id}"
+        msg = (
+            f"已更换合约并更新参数: {contract_id} -> {new_cid}"
+            if new_cid != contract_id
+            else f"已更新合约参数: {contract_id}"
+        )
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,

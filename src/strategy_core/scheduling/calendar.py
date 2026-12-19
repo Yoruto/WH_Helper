@@ -1,4 +1,4 @@
-﻿"""Immutable, source-labelled trading windows for isolated development.
+"""Immutable, source-labelled trading windows for isolated development.
 
 Calendar completeness is a supplied fact with an explicit coverage interval. This
 module never synthesizes weekdays, holidays, night sessions or a cabinet day.
@@ -29,7 +29,15 @@ MAX_SESSIONS_PER_CONTRACT = 4096
 MAX_SESSIONS = 16384
 MAX_RECORD_BYTES = 4 * 1024 * 1024
 _UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z\Z")
-_TOP = {"schema_version", "calendar_id", "calendar_version", "complete", "coverage_from_utc", "coverage_to_utc", "contracts"}
+_TOP = {
+    "schema_version",
+    "calendar_id",
+    "calendar_version",
+    "complete",
+    "coverage_from_utc",
+    "coverage_to_utc",
+    "contracts",
+}
 _SESSION = {"session_id", "trading_day", "open_utc", "close_utc", "is_opening_session", "force_close_at_end"}
 
 
@@ -105,7 +113,8 @@ class TradingCalendar:
         _object(record, _TOP)
         if record["schema_version"] != SCHEMA_VERSION:
             _error("Unsupported trading calendar version")
-        identifier(record["calendar_id"]); identifier(record["calendar_version"])
+        identifier(record["calendar_id"])
+        identifier(record["calendar_version"])
         if type(record["complete"]) is not bool:
             _error("Calendar completeness must be an explicit boolean")
         start, end = _utc(record["coverage_from_utc"]), _utc(record["coverage_to_utc"])
@@ -114,7 +123,9 @@ class TradingCalendar:
         rows = record["contracts"]
         if type(rows) is not list or len(rows) > MAX_CONTRACTS:
             _error("Expected bounded explicit contract coverage")
-        contracts = []; names = set(); total = 0
+        contracts = []
+        names = set()
+        total = 0
         for row in rows:
             _object(row, {"contract_id", "sessions"})
             contract = identifier(row["contract_id"])
@@ -127,7 +138,9 @@ class TradingCalendar:
             total += len(periods)
             if total > MAX_SESSIONS:
                 _error("Calendar session capacity exceeded")
-            sessions = []; identities = set(); previous = None
+            sessions = []
+            identities = set()
+            previous = None
             for period in periods:
                 _object(period, _SESSION)
                 identity = identifier(period["session_id"])
@@ -147,8 +160,18 @@ class TradingCalendar:
                 if previous is not None and opened < previous:
                     _error("Sessions must be ordered and nonoverlapping within a contract")
                 previous = closed
-                sessions.append(_Session(identity, trading_day, period["open_utc"], period["close_utc"],
-                                         period["is_opening_session"], period["force_close_at_end"], opened, closed))
+                sessions.append(
+                    _Session(
+                        identity,
+                        trading_day,
+                        period["open_utc"],
+                        period["close_utc"],
+                        period["is_opening_session"],
+                        period["force_close_at_end"],
+                        opened,
+                        closed,
+                    )
+                )
             contracts.append((contract, tuple(sessions)))
         raw = canonical_bytes(record)
         if len(raw) > MAX_RECORD_BYTES:
@@ -215,8 +238,11 @@ class TradingCalendar:
         return next((sessions for contract, sessions in self._contracts if contract == contract_id), None)
 
     def _references(self):
-        return {"calendar_id": self.calendar_id, "calendar_version": self.calendar_version,
-                "calendar_hash": self.content_hash}
+        return {
+            "calendar_id": self.calendar_id,
+            "calendar_version": self.calendar_version,
+            "calendar_hash": self.content_hash,
+        }
 
     def query(self, contract_id, at_utc):
         """Resolve a half-open session or report that coverage is unknown.
@@ -225,14 +251,25 @@ class TradingCalendar:
         out-of-coverage facts return ``None`` so callers cannot treat unknown
         time as a proven holiday or as permission to reset existing protection.
         """
-        now = _utc(at_utc); sessions = self._scope(contract_id)
+        now = _utc(at_utc)
+        sessions = self._scope(contract_id)
         refs = self._references()
-        result = refs | {"contract_id": contract_id, "query_utc": at_utc,
-            "coverage_from_utc": self._coverage_from_utc, "coverage_to_utc": self._coverage_to_utc,
-            "quality": "UNKNOWN", "complete": False, "is_trading": None, "trading_day": None,
-            "session": None, "next_session": None, "since_open_ms": None, "until_close_ms": None,
+        result = refs | {
+            "contract_id": contract_id,
+            "query_utc": at_utc,
+            "coverage_from_utc": self._coverage_from_utc,
+            "coverage_to_utc": self._coverage_to_utc,
+            "quality": "UNKNOWN",
+            "complete": False,
+            "is_trading": None,
+            "trading_day": None,
+            "session": None,
+            "next_session": None,
+            "since_open_ms": None,
+            "until_close_ms": None,
             "next_forced_close_utc": None,
-            "reasons": []}
+            "reasons": [],
+        }
         if not self._complete:
             result["reasons"] = ["CALENDAR_INCOMPLETE"]
         elif sessions is None:
@@ -244,11 +281,22 @@ class TradingCalendar:
             upcoming = next((session for session in sessions if session.start > now), None)
             result.update(quality="COMPLETE", complete=True, is_trading=current is not None)
             if current is not None:
-                result.update(session=current.record() | refs, trading_day=current.trading_day,
+                result.update(
+                    session=current.record() | refs,
+                    trading_day=current.trading_day,
                     since_open_ms=_microseconds(now - current.start) // 1000,
-                    until_close_ms=_microseconds(current.end - now) // 1000)
-                forced = next((session for session in sessions if session.trading_day == current.trading_day
-                               and session.end > now and session.force_close_at_end), None)
+                    until_close_ms=_microseconds(current.end - now) // 1000,
+                )
+                forced = next(
+                    (
+                        session
+                        for session in sessions
+                        if session.trading_day == current.trading_day
+                        and session.end > now
+                        and session.force_close_at_end
+                    ),
+                    None,
+                )
                 if forced is not None:
                     result["next_forced_close_utc"] = forced.close_utc
             if upcoming is not None:
@@ -345,8 +393,11 @@ class TradingCalendar:
                 seconds_to_open=0,
             )
             forced = next(
-                (session for session in sessions if session.trading_day == current.trading_day
-                 and session.end > now and session.force_close_at_end),
+                (
+                    session
+                    for session in sessions
+                    if session.trading_day == current.trading_day and session.end > now and session.force_close_at_end
+                ),
                 None,
             )
             if forced is not None:
@@ -386,26 +437,39 @@ class TradingCalendar:
         sessions = self._scope(contract_id)
         if not self._complete or sessions is None or not self._start <= start <= end <= self._end:
             raise TraderError("E_CALENDAR_INCOMPLETE", "Active duration needs complete contract and interval coverage")
-        total = sum(_microseconds(min(end, session.end) - max(start, session.start))
-                    for session in sessions if max(start, session.start) < min(end, session.end))
+        total = sum(
+            _microseconds(min(end, session.end) - max(start, session.start))
+            for session in sessions
+            if max(start, session.start) < min(end, session.end)
+        )
         return total // 1000
 
-    def transition(self,contract_id,from_utc,to_utc):
+    def transition(self, contract_id, from_utc, to_utc):
         """Explain explicit cabinet-day transitions; midnight alone changes none.
 
         Missing coverage is UNKNOWN, never a reset instruction. Every returned
         day is taken from a supplied session, including holiday/night labels.
         """
-        start,end=_utc(from_utc),_utc(to_utc)
-        if start>end:_error('Day transition cannot move backwards')
-        sessions=self._scope(contract_id)
-        base=self._references()|{'contract_id':contract_id,'from_utc':from_utc,'to_utc':to_utc,'complete':False,
-            'days':[],'changed':None,'entry_reauthorization_required':True,'preserve_original_protection':True}
-        if not self._complete or sessions is None or not self._start<=start<=end<self._end:return base
-        previous=next((s for s in reversed(sessions) if s.start<=start),None)
-        relevant=([previous] if previous else [])+[s for s in sessions if start<s.start<=end]
-        days=[]
+        start, end = _utc(from_utc), _utc(to_utc)
+        if start > end:
+            _error("Day transition cannot move backwards")
+        sessions = self._scope(contract_id)
+        base = self._references() | {
+            "contract_id": contract_id,
+            "from_utc": from_utc,
+            "to_utc": to_utc,
+            "complete": False,
+            "days": [],
+            "changed": None,
+            "entry_reauthorization_required": True,
+            "preserve_original_protection": True,
+        }
+        if not self._complete or sessions is None or not self._start <= start <= end < self._end:
+            return base
+        previous = next((s for s in reversed(sessions) if s.start <= start), None)
+        relevant = ([previous] if previous else []) + [s for s in sessions if start < s.start <= end]
+        days = []
         for session in relevant:
-            if not days or days[-1]!=session.trading_day:days.append(session.trading_day)
-        return base|{'complete':True,'days':days,'changed':len(days)>1}
-
+            if not days or days[-1] != session.trading_day:
+                days.append(session.trading_day)
+        return base | {"complete": True, "days": days, "changed": len(days) > 1}

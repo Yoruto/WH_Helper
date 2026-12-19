@@ -271,10 +271,7 @@ def _update_night_reference(
         if None in (last, high, low) or not (low <= last <= high):
             return
         night = state.get("night_reference")
-        same_day = (
-            night is not None
-            and (trading_day is None or night.get("trading_day") in (None, trading_day))
-        )
+        same_day = night is not None and (trading_day is None or night.get("trading_day") in (None, trading_day))
         if night is None or not same_day:
             state["night_reference"] = {
                 "trading_day": trading_day,
@@ -314,18 +311,18 @@ def _apply_reduce_stops(
     if calendar is not None:
         raw_contracts = getattr(calendar, "_contracts", None)
         if raw_contracts:
-            cal_days = sorted({
-                str(sess.trading_day)
-                for _cid, sessions in raw_contracts
-                for sess in sessions
-                if getattr(sess, "trading_day", None)
-            })
+            cal_days = sorted(
+                {
+                    str(sess.trading_day)
+                    for _cid, sessions in raw_contracts
+                    for sess in sessions
+                    if getattr(sess, "trading_day", None)
+                }
+            )
         else:
-            cal_days = sorted({
-                str(rec.get("trading_day"))
-                for rec in getattr(calendar, "_records", [])
-                if rec.get("trading_day")
-            })
+            cal_days = sorted(
+                {str(rec.get("trading_day")) for rec in getattr(calendar, "_records", []) if rec.get("trading_day")}
+            )
     res = reduce_stops(
         contract_id,
         trading_day,
@@ -348,4 +345,3 @@ def _apply_reduce_stops(
     state["stop_days"] = st["stop_days"]
     state["month_stop"] = st["month_stop"]
     return res
-

@@ -1,4 +1,4 @@
-﻿"""Read-only UIA state reader for WH6 simulation main & account windows."""
+"""Read-only UIA state reader for WH6 simulation main & account windows."""
 
 from __future__ import annotations
 
@@ -11,7 +11,13 @@ import comtypes.client
 import win32con
 import win32gui
 
-from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, parse_main_caption_funds, read_window_text, verify_simulation_process
+from bridges.wh6.guard import (
+    WH6ProcessInfo,
+    WH6SafetyError,
+    parse_main_caption_funds,
+    read_window_text,
+    verify_simulation_process,
+)
 from bridges.wh6.ui_tree.schema import WH6UIMap, load_ui_map
 from bridges.wh6.window import ensure_account_window, find_account_window
 
@@ -37,7 +43,7 @@ def _ctrl_id(ui_map: WH6UIMap, name: str, default: str) -> str:
 def _get_uia():
     global _UIA, _UIA_CLIENT
     if _UIA is None:
-        _UIA = comtypes.client.GetModule('UIAutomationCore.dll')
+        _UIA = comtypes.client.GetModule("UIAutomationCore.dll")
     if _UIA_CLIENT is None:
         _UIA_CLIENT = comtypes.client.CreateObject(_UIA.CUIAutomation, interface=_UIA.IUIAutomation)
     return _UIA, _UIA_CLIENT
@@ -64,15 +70,15 @@ def _build_cache_request(uia, client):
     cache.TreeScope = uia.TreeScope_Subtree
     cache.TreeFilter = client.RawViewCondition
     for prop in (
-        'ProcessId',
-        'ControlType',
-        'AutomationId',
-        'Name',
-        'IsOffscreen',
-        'IsValuePatternAvailable',
-        'ValueValue',
+        "ProcessId",
+        "ControlType",
+        "AutomationId",
+        "Name",
+        "IsOffscreen",
+        "IsValuePatternAvailable",
+        "ValueValue",
     ):
-        cache.AddProperty(getattr(uia, f'UIA_{prop}PropertyId'))
+        cache.AddProperty(getattr(uia, f"UIA_{prop}PropertyId"))
     return cache
 
 
@@ -98,26 +104,26 @@ def _extract_table(uia, table_el) -> tuple[list[dict[str, str]] | None, bool]:
                 for j in range(h_children.Length):
                     h_item = h_children.GetElement(j)
                     if h_item.CachedControlType == uia.UIA_HeaderItemControlTypeId:
-                        headers.append((h_item.CachedName or '').strip())
+                        headers.append((h_item.CachedName or "").strip())
         elif ctype == uia.UIA_ListItemControlTypeId:
             cells: list[str] = []
             r_children = child.GetCachedChildren()
             if r_children:
                 for j in range(r_children.Length):
                     cell = r_children.GetElement(j)
-                    cells.append((cell.CachedName or '').strip())
+                    cells.append((cell.CachedName or "").strip())
             if not cells:
-                item_name = (child.CachedName or '').strip()
+                item_name = (child.CachedName or "").strip()
                 if item_name:
                     cells = [item_name]
             if not cells:
                 continue
-            if any(c.startswith('合计') for c in cells[:2]):
+            if any(c.startswith("合计") for c in cells[:2]):
                 continue
             if headers and len(cells) == len(headers):
                 rows.append(dict(zip(headers, cells)))
             else:
-                rows.append({f'col_{idx}': val for idx, val in enumerate(cells)})
+                rows.append({f"col_{idx}": val for idx, val in enumerate(cells)})
     # A valid SysListView32 exposes column headers even when empty; missing headers + no rows means unrendered.
     if not headers and not rows:
         return None, False
@@ -131,20 +137,20 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
     ord_id = _ctrl_id(umap, "orders_table", "2411")
     trd_id = _ctrl_id(umap, "trades_table", "2412")
     result: dict[str, Any] = {
-        'current_contract': None,
-        'positions': None,
-        'orders': None,
-        'trades': None,
-        'positions_complete': False,
-        'orders_complete': False,
-        'trades_complete': False,
+        "current_contract": None,
+        "positions": None,
+        "orders": None,
+        "trades": None,
+        "positions_complete": False,
+        "orders_complete": False,
+        "trades_complete": False,
     }
     stack = [root_el]
     while stack:
         el = stack.pop()
         if el.CachedProcessId != target_pid:
             continue
-        aid = (el.CachedAutomationId or '').strip()
+        aid = (el.CachedAutomationId or "").strip()
         ctype = el.CachedControlType
         offscreen = bool(el.CachedIsOffscreen)
 
@@ -152,21 +158,21 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
             try:
                 val = el.GetCachedPropertyValue(uia.UIA_ValueValuePropertyId)
                 if isinstance(val, str):
-                    result['current_contract'] = val.strip() or None
+                    result["current_contract"] = val.strip() or None
             except comtypes.COMError:
                 pass
         elif aid == pos_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
-            result['positions'] = rows
-            result['positions_complete'] = complete
+            result["positions"] = rows
+            result["positions_complete"] = complete
         elif aid == ord_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
-            result['orders'] = rows
-            result['orders_complete'] = complete
+            result["orders"] = rows
+            result["orders_complete"] = complete
         elif aid == trd_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
-            result['trades'] = rows
-            result['trades_complete'] = complete
+            result["trades"] = rows
+            result["trades_complete"] = complete
 
         children = el.GetCachedChildren()
         if children:
@@ -203,13 +209,13 @@ def read_account_snapshot(
             pass
 
     parsed: dict[str, Any] = {
-        'current_contract': None,
-        'positions': None,
-        'orders': None,
-        'trades': None,
-        'positions_complete': False,
-        'orders_complete': False,
-        'trades_complete': False,
+        "current_contract": None,
+        "positions": None,
+        "orders": None,
+        "trades": None,
+        "positions_complete": False,
+        "orders_complete": False,
+        "trades_complete": False,
     }
 
     if acct_hwnd and not minimized:
@@ -230,16 +236,16 @@ def read_account_snapshot(
                 break
 
     return AccountSnapshot(
-        captured_at=datetime.now(_BEIJING).isoformat(timespec='milliseconds'),
+        captured_at=datetime.now(_BEIJING).isoformat(timespec="milliseconds"),
         process=info,
         funds=funds,
         account_hwnd=acct_hwnd,
         account_window_minimized=minimized,
-        current_contract=parsed['current_contract'],
-        positions=parsed['positions'],
-        orders=parsed['orders'],
-        trades=parsed['trades'],
-        positions_complete=bool(parsed.get('positions_complete', False)),
-        orders_complete=bool(parsed.get('orders_complete', False)),
-        trades_complete=bool(parsed.get('trades_complete', False)),
+        current_contract=parsed["current_contract"],
+        positions=parsed["positions"],
+        orders=parsed["orders"],
+        trades=parsed["trades"],
+        positions_complete=bool(parsed.get("positions_complete", False)),
+        orders_complete=bool(parsed.get("orders_complete", False)),
+        trades_complete=bool(parsed.get("trades_complete", False)),
     )

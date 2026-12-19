@@ -1,4 +1,4 @@
-﻿"""Window discovery and safe activation helpers for WH6 simulation terminals."""
+"""Window discovery and safe activation helpers for WH6 simulation terminals."""
 
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ def find_account_window(pid: int) -> int | None:
             return
         if not win32gui.IsWindowVisible(hwnd):
             return
-        if win32gui.GetClassName(hwnd) != '#32770':
+        if win32gui.GetClassName(hwnd) != "#32770":
             return
         text = read_window_text(hwnd)
-        if '模拟' in text and '账户' in text:
+        if "模拟" in text and "账户" in text:
             candidates.append(hwnd)
 
     win32gui.EnumWindows(_enum_cb, None)
@@ -91,7 +91,7 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
     if hwnd is not None:
         return hwnd
     if not open_if_missing:
-        raise WH6SafetyError(f'WH6 模拟进程 {info.pid} 未打开“账户大窗口”')
+        raise WH6SafetyError(f"WH6 模拟进程 {info.pid} 未打开“账户大窗口”")
 
     deadline = time.monotonic() + max(0.5, float(timeout))
     restore_and_focus(info.main_hwnd)
@@ -131,4 +131,4 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
     hwnd = find_account_window(info.pid)
     if hwnd is not None:
         return hwnd
-    raise WH6SafetyError(f'发送 Ctrl+~ 后在 {timeout}s 内未检测到“账户大窗口”')
+    raise WH6SafetyError(f"发送 Ctrl+~ 后在 {timeout}s 内未检测到“账户大窗口”")

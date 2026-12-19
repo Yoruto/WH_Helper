@@ -47,6 +47,7 @@ from contracts import (
     resolve_app_path,
 )
 
+
 def _to_int(val: Any, default: int = 0) -> int:
     if val is None:
         return default
@@ -552,7 +553,9 @@ class WH6Bridge:
         if self._ui_lock.acquire(timeout=0.05):
             try:
                 if not probe.process_running or not probe.account_logged_in:
-                    if self._process is not None and (not probe.process_running or probe.pid in {None, self._process.pid}):
+                    if self._process is not None and (
+                        not probe.process_running or probe.pid in {None, self._process.pid}
+                    ):
                         self._process = None
                         self._executor = None
                 elif (
@@ -568,18 +571,12 @@ class WH6Bridge:
 
         if snapshot is not None:
             funds_readable = (
-                snapshot.equity is not None
-                and snapshot.available is not None
-                and snapshot.risk_ratio is not None
+                snapshot.equity is not None and snapshot.available is not None and snapshot.risk_ratio is not None
             )
             positions_readable = snapshot.positions is not None
             orders_readable = snapshot.orders is not None
         else:
-            funds_readable = (
-                probe.equity is not None
-                and probe.available is not None
-                and probe.risk_ratio is not None
-            )
+            funds_readable = probe.equity is not None and probe.available is not None and probe.risk_ratio is not None
             # Never infer table readability solely from window existence without an actual snapshot
             positions_readable = False
             orders_readable = False
@@ -773,9 +770,7 @@ class WH6Bridge:
         paused = st.paused
         healthy = st.healthy
         pid_synced = (
-            self.pid == self._process.pid
-            and self._executor is not None
-            and self._executor.pid == self._process.pid
+            self.pid == self._process.pid and self._executor is not None and self._executor.pid == self._process.pid
         )
         account_connected = bool(self._process.masked_account)
         if self._last_account_report is not None and self._last_account_report.state in {
@@ -837,7 +832,11 @@ class WH6Bridge:
             self._executor = None
             code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_SAFETY"
             raise BridgeError(str(exc), code=code) from exc
-        if snap.process.masked_account and self._bound_account is None and not self._resolve_explicit_expected_account():
+        if (
+            snap.process.masked_account
+            and self._bound_account is None
+            and not self._resolve_explicit_expected_account()
+        ):
             self._bound_account = snap.process.masked_account
         self._process = snap.process
         return snap
@@ -921,11 +920,7 @@ class WH6Bridge:
                 risk_ratio=risk_ratio,
                 margin=margin,
                 frozen_margin=frozen_margin,
-                current_contract=(
-                    self.to_canonical_contract(raw.current_contract)
-                    if raw.current_contract
-                    else None
-                ),
+                current_contract=(self.to_canonical_contract(raw.current_contract) if raw.current_contract else None),
                 positions=positions,
                 orders=orders,
                 trades=trades,

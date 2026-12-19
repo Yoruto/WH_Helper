@@ -25,18 +25,20 @@ _FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"alerts\.json$", re.IGNORECASE),
     re.compile(r"\.(?:key|pem|pfx|p12)$", re.IGNORECASE),
 )
-_SENSITIVE_CONFIG_KEYS = frozenset({
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "webhook",
-    "expected_account",
-    "account_id",
-    "investor_id",
-    "user_id",
-})
+_SENSITIVE_CONFIG_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "webhook",
+        "expected_account",
+        "account_id",
+        "investor_id",
+        "user_id",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -122,10 +124,12 @@ def _summarize_state(state_path: Path) -> dict[str, Any]:
                 pending = st.get("pending_order")
                 if isinstance(pending, dict):
                     summary["symbols_with_pending_order"] += 1
-                    pending_statuses.append({
-                        "contract": cid,
-                        "status": str(pending.get("status") or "UNKNOWN"),
-                    })
+                    pending_statuses.append(
+                        {
+                            "contract": cid,
+                            "status": str(pending.get("status") or "UNKNOWN"),
+                        }
+                    )
                 if st.get("day_stop"):
                     summary["symbols_with_day_stop"] += 1
                 fills = st.get("fills")
@@ -178,14 +182,13 @@ def export_diagnostics_bundle(
     included: list[str] = []
 
     sanitized_config = _sanitize_value("config", dict(config), redacted_fields)
-    sanitized_diag_rows = [
-        [str(k), redact_sensitive_text(str(v))] for k, v in diagnostics_rows
-    ]
+    sanitized_diag_rows = [[str(k), redact_sensitive_text(str(v))] for k, v in diagnostics_rows]
     state_summary = _summarize_state(state_file)
     ui_map_info = _ui_map_meta(base_dir)
     build_info = load_build_info()
 
     with zipfile.ZipFile(dest, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+
         def _write_json(arcname: str, obj: Any) -> None:
             zf.writestr(arcname, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
             included.append(arcname)

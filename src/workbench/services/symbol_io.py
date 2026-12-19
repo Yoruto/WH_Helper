@@ -140,7 +140,9 @@ def _parse_half_ratio(raw: str, line: int, default: str) -> str:
     val = Decimal(val_str)
     if is_percent or val > 1:
         if val > 100:
-            raise SymbolIoError(f"第 {line} 行「半仓比例」必须在 0~1（或 0%~100%）之间", line=line, field="half_close_ratio")
+            raise SymbolIoError(
+                f"第 {line} 行「半仓比例」必须在 0~1（或 0%~100%）之间", line=line, field="half_close_ratio"
+            )
         val = val / Decimal("100")
     return _decimal_text(val)
 
@@ -199,7 +201,9 @@ def parse_symbols_csv_text(
         if not any(cell.strip() for cell in cells):
             continue
         if len(cells) != len(fields):
-            raise SymbolIoError(f"第 {line} 行列数与表头不一致（期望 {len(fields)} 列，实际 {len(cells)} 列）", line=line)
+            raise SymbolIoError(
+                f"第 {line} 行列数与表头不一致（期望 {len(fields)} 列，实际 {len(cells)} 列）", line=line
+            )
         if len(parsed_rows) >= MAX_IMPORT_SYMBOLS:
             raise SymbolIoError(f"单次最多导入 {MAX_IMPORT_SYMBOLS} 个合约", line=line)
 
@@ -208,7 +212,9 @@ def parse_symbols_csv_text(
         try:
             cid = validate_configured_contract(raw_code, today=today)
         except ContractIdentityError as exc:
-            raise SymbolIoError(f"第 {line} 行合约代码无效（{raw_code}）：{exc.message}", line=line, field="contract_id") from None
+            raise SymbolIoError(
+                f"第 {line} 行合约代码无效（{raw_code}）：{exc.message}", line=line, field="contract_id"
+            ) from None
 
         if cid in seen_cids:
             raise SymbolIoError(f"第 {line} 行存在重复合约：{cid}", line=line, field="contract_id")
@@ -245,7 +251,9 @@ def parse_symbols_csv_text(
         elif re.fullmatch(r"0|[1-9][0-9]{0,6}", vol_raw):
             order_volume = int(vol_raw)
         else:
-            raise SymbolIoError(f"第 {line} 行「下单手数」请填写大于等于 0 的整数或“自动”", line=line, field="order_volume")
+            raise SymbolIoError(
+                f"第 {line} 行「下单手数」请填写大于等于 0 的整数或“自动”", line=line, field="order_volume"
+            )
 
         code_new = ""
         if "code_new" in values:
@@ -316,25 +324,28 @@ def export_symbols_csv_bytes(symbols: Sequence[Mapping[str, Any]]) -> bytes:
         if name and (name[0] in "=+-@'" or name != name.strip()):
             name = "'" + name
         vol = int(sym.get("order_volume", 1) or 0)
-        writer.writerow([
-            name,
-            cid,
-            str(sym.get("open_offset", "0")),
-            str(sym.get("stop_offset", "0")),
-            str(sym.get("profit_offset", "0")),
-            "自动" if vol == 0 else str(vol),
-            str(sym.get("half_close_ratio", "0.4")),
-            str(sym.get("hysteresis_points", "0")),
-            str(sym.get("code_new", "")),
-            str(sym.get("tick_size", "1")),
-            str(sym.get("multiplier", "10")),
-            str(sym.get("wh6_code") or cid.split(".", 1)[-1]),
-            "启用" if bool(sym.get("enabled", True)) else "停用",
-        ])
+        writer.writerow(
+            [
+                name,
+                cid,
+                str(sym.get("open_offset", "0")),
+                str(sym.get("stop_offset", "0")),
+                str(sym.get("profit_offset", "0")),
+                "自动" if vol == 0 else str(vol),
+                str(sym.get("half_close_ratio", "0.4")),
+                str(sym.get("hysteresis_points", "0")),
+                str(sym.get("code_new", "")),
+                str(sym.get("tick_size", "1")),
+                str(sym.get("multiplier", "10")),
+                str(sym.get("wh6_code") or cid.split(".", 1)[-1]),
+                "启用" if bool(sym.get("enabled", True)) else "停用",
+            ]
+        )
     return stream.getvalue().encode("utf-8-sig")
 
 
 # --- Minimal stdlib XLSX reader & writer ---
+
 
 def _xlsx_part(archive: ZipFile, path: str) -> ET.Element:
     part = archive.getinfo(path)
@@ -393,7 +404,9 @@ def _read_xlsx_rows(archive: ZipFile) -> list[tuple[int, list[str]]]:
     sheet_path = target.lstrip("/") if target.startswith("/") else "xl/" + target
     strings: list[str] = []
     if "xl/sharedStrings.xml" in names:
-        strings = [_xlsx_inline_text(item) for item in _xlsx_part(archive, "xl/sharedStrings.xml").findall(_MAIN + "si")]
+        strings = [
+            _xlsx_inline_text(item) for item in _xlsx_part(archive, "xl/sharedStrings.xml").findall(_MAIN + "si")
+        ]
     data = _xlsx_part(archive, sheet_path).find(_MAIN + "sheetData")
     if data is None:
         return []
@@ -438,21 +451,23 @@ def export_symbols_xlsx_bytes(symbols: Sequence[Mapping[str, Any]]) -> bytes:
     for sym in symbols:
         cid = resolve_contract_id(dict(sym))
         vol = int(sym.get("order_volume", 1) or 0)
-        rows.append([
-            str(sym.get("name", "")),
-            cid,
-            str(sym.get("open_offset", "0")),
-            str(sym.get("stop_offset", "0")),
-            str(sym.get("profit_offset", "0")),
-            "自动" if vol == 0 else str(vol),
-            str(sym.get("half_close_ratio", "0.4")),
-            str(sym.get("hysteresis_points", "0")),
-            str(sym.get("code_new", "")),
-            str(sym.get("tick_size", "1")),
-            str(sym.get("multiplier", "10")),
-            str(sym.get("wh6_code") or cid.split(".", 1)[-1]),
-            "启用" if bool(sym.get("enabled", True)) else "停用",
-        ])
+        rows.append(
+            [
+                str(sym.get("name", "")),
+                cid,
+                str(sym.get("open_offset", "0")),
+                str(sym.get("stop_offset", "0")),
+                str(sym.get("profit_offset", "0")),
+                "自动" if vol == 0 else str(vol),
+                str(sym.get("half_close_ratio", "0.4")),
+                str(sym.get("hysteresis_points", "0")),
+                str(sym.get("code_new", "")),
+                str(sym.get("tick_size", "1")),
+                str(sym.get("multiplier", "10")),
+                str(sym.get("wh6_code") or cid.split(".", 1)[-1]),
+                "启用" if bool(sym.get("enabled", True)) else "停用",
+            ]
+        )
 
     widths = [16, 16, 11, 11, 11, 11, 11, 10, 14, 12, 10, 12, 10]
     sheet = ET.Element(_MAIN + "worksheet")
@@ -460,7 +475,9 @@ def export_symbols_xlsx_bytes(symbols: Sequence[Mapping[str, Any]]) -> bytes:
     ET.SubElement(sheet, _MAIN + "dimension", {"ref": f"A1:{_col_letter(cols_count)}{max(1, len(rows))}"})
     views = ET.SubElement(sheet, _MAIN + "sheetViews")
     view = ET.SubElement(views, _MAIN + "sheetView", {"workbookViewId": "0"})
-    ET.SubElement(view, _MAIN + "pane", {"ySplit": "1", "topLeftCell": "A2", "activePane": "bottomLeft", "state": "frozen"})
+    ET.SubElement(
+        view, _MAIN + "pane", {"ySplit": "1", "topLeftCell": "A2", "activePane": "bottomLeft", "state": "frozen"}
+    )
     cols_el = ET.SubElement(sheet, _MAIN + "cols")
     for idx, w in enumerate(widths, 1):
         ET.SubElement(cols_el, _MAIN + "col", {"min": str(idx), "max": str(idx), "width": str(w), "customWidth": "1"})
@@ -541,7 +558,16 @@ def load_symbols_file(
                 writer.writerows([[]] * (row_num - prev_row - 1))
                 writer.writerow(cells + [""] * (width - len(cells)))
                 prev_row = row_num
-        except (OSError, BadZipFile, ET.ParseError, UnicodeError, InvalidOperation, ValueError, KeyError, IndexError) as exc:
+        except (
+            OSError,
+            BadZipFile,
+            ET.ParseError,
+            UnicodeError,
+            InvalidOperation,
+            ValueError,
+            KeyError,
+            IndexError,
+        ) as exc:
             raise SymbolIoError(f"无法读取 XLSX 品种表：{exc}") from exc
         return parse_symbols_csv_text(
             stream.getvalue(),

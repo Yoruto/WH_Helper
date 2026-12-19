@@ -82,9 +82,7 @@ def compute_dependent_enabled_map(switches: Mapping[str, bool]) -> dict[str, boo
     """Compute special cross-switch dependent field enablement flags."""
     overrides: dict[str, bool] = {}
     if "half_close_enabled" in switches and "half_stage2" in switches:
-        overrides["half_stage2_trigger_ratio"] = bool(
-            switches["half_close_enabled"] and switches["half_stage2"]
-        )
+        overrides["half_stage2_trigger_ratio"] = bool(switches["half_close_enabled"] and switches["half_stage2"])
     if "first_minute_jump_block_enabled" in switches and "first_minute_hysteresis_enabled" in switches:
         overrides["first_minute_observation_seconds"] = bool(
             switches["first_minute_jump_block_enabled"] or switches["first_minute_hysteresis_enabled"]

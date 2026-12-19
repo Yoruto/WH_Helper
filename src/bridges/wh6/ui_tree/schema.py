@@ -92,8 +92,7 @@ def load_ui_map(path: str | Path | None = None) -> WH6UIMap:
                 break
     if target is None:
         raise FileNotFoundError(
-            "缺少 WH6 UI 控件映射资源文件 wh6_ui_map.json，已检查路径: "
-            + ", ".join(str(p) for p in checked)
+            "缺少 WH6 UI 控件映射资源文件 wh6_ui_map.json，已检查路径: " + ", ".join(str(p) for p in checked)
         )
     raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8-sig"))
 

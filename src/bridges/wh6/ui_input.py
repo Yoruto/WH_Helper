@@ -25,46 +25,49 @@ _KEYEVENTF_UNICODE = 0x0004
 
 class _MOUSEINPUT(ctypes.Structure):
     _fields_ = [
-        ('dx', ctypes.c_long),
-        ('dy', ctypes.c_long),
-        ('mouseData', ctypes.c_ulong),
-        ('dwFlags', ctypes.c_ulong),
-        ('time', ctypes.c_ulong),
-        ('dwExtraInfo', ctypes.POINTER(ctypes.c_ulong)),
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
     ]
 
 
 class _KEYBDINPUT(ctypes.Structure):
     _fields_ = [
-        ('wVk', ctypes.c_ushort),
-        ('wScan', ctypes.c_ushort),
-        ('dwFlags', ctypes.c_ulong),
-        ('time', ctypes.c_ulong),
-        ('dwExtraInfo', ctypes.POINTER(ctypes.c_ulong)),
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
     ]
 
 
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [('mi', _MOUSEINPUT), ('ki', _KEYBDINPUT)]
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
 
 
 class _INPUT(ctypes.Structure):
     _fields_ = [
-        ('type', ctypes.c_ulong),
-        ('union', _INPUT_UNION),
+        ("type", ctypes.c_ulong),
+        ("union", _INPUT_UNION),
     ]
 
 
 def _send_unicode_char(hwnd: int, ch: str) -> None:
     code = ord(ch)
     down = _INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, _KEYEVENTF_UNICODE, 0, None)))
-    up = _INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, 0, None)))
+    up = _INPUT(
+        type=_INPUT_KEYBOARD,
+        union=_INPUT_UNION(ki=_KEYBDINPUT(0, code, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, 0, None)),
+    )
     arr = (_INPUT * 2)(down, up)
-    ctypes.WinDLL('user32').SendInput(2, arr, ctypes.sizeof(_INPUT))
+    ctypes.WinDLL("user32").SendInput(2, arr, ctypes.sizeof(_INPUT))
 
 
 def _get_uia():
-    uia = comtypes.client.GetModule('UIAutomationCore.dll')
+    uia = comtypes.client.GetModule("UIAutomationCore.dll")
     client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
     return uia, client
 
@@ -103,14 +106,15 @@ def _send_message_timeout(hwnd: int, msg: int, wparam: int = 0, lparam: Any = 0,
         )
         return int(result)
     except Exception as exc:
-        raise WH6SafetyError(f'WH6 窗口消息超时或失败 (hwnd={hwnd}, msg={msg}): {exc}') from exc
+        raise WH6SafetyError(f"WH6 窗口消息超时或失败 (hwnd={hwnd}, msg={msg}): {exc}") from exc
 
 
 def _read_control_text(hwnd: int) -> str:
     length = _send_message_timeout(hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
     if length <= 0:
-        return ''
+        return ""
     import ctypes
+
     buf = ctypes.create_unicode_buffer(length + 2)
     _send_message_timeout(hwnd, win32con.WM_GETTEXT, len(buf), buf)
     return buf.value.strip()
@@ -120,11 +124,7 @@ def _is_window_usable(hwnd: int | None) -> bool:
     if not hwnd:
         return False
     try:
-        return bool(
-            win32gui.IsWindow(hwnd)
-            and win32gui.IsWindowVisible(hwnd)
-            and not win32gui.IsIconic(hwnd)
-        )
+        return bool(win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd))
     except win32gui.error:
         return False
 
@@ -168,7 +168,7 @@ def _send_escape_if_focused(pid: int | None) -> None:
 
 def _get_clipboard_sequence_number() -> int | None:
     try:
-        return int(ctypes.WinDLL('user32').GetClipboardSequenceNumber())
+        return int(ctypes.WinDLL("user32").GetClipboardSequenceNumber())
     except Exception:
         return None
 
@@ -301,7 +301,7 @@ def _find_modal_dialog(pid: int, exclude_hwnds: set[int], *, allow_empty_title: 
             return
         if not win32gui.IsWindowVisible(hwnd):
             return
-        if win32gui.GetClassName(hwnd) == '#32770' and (allow_empty_title or read_window_text(hwnd).strip()):
+        if win32gui.GetClassName(hwnd) == "#32770" and (allow_empty_title or read_window_text(hwnd).strip()):
             found.append(hwnd)
 
     win32gui.EnumWindows(_cb, None)
@@ -328,7 +328,7 @@ def _read_dialog_texts(dialog_hwnd: int) -> tuple[list[str], dict[str, int]]:
         txt = read_window_text(hwnd).strip()
         if txt:
             texts.append(txt)
-        if cls == 'Button' and txt:
+        if cls == "Button" and txt:
             buttons[txt] = hwnd
         return True
 
@@ -353,15 +353,17 @@ def _select_list_row(pid: int, account_hwnd: int, table_aid: int, predicate) -> 
         uia.TreeScope_Descendants,
         client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_HeaderItemControlTypeId),
     )
-    headers = [(headers_el.GetElement(i).CurrentName or '').strip() for i in range(headers_el.Length)] if headers_el else []
+    headers = (
+        [(headers_el.GetElement(i).CurrentName or "").strip() for i in range(headers_el.Length)] if headers_el else []
+    )
     for i in range(items.Length):
         item = items.GetElement(i)
         children = item.FindAll(
             uia.TreeScope_Children,
             client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
         )
-        cells = [(children.GetElement(j).CurrentName or '').strip() for j in range(children.Length)] if children else []
-        if not cells or any(c == '合计' for c in cells[:2]):
+        cells = [(children.GetElement(j).CurrentName or "").strip() for j in range(children.Length)] if children else []
+        if not cells or any(c == "合计" for c in cells[:2]):
             continue
         row = dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
         if predicate(row):
@@ -395,15 +397,21 @@ def _read_selected_list_row(pid: int, account_hwnd: int, table_aid: int) -> dict
             uia.TreeScope_Descendants,
             client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_HeaderItemControlTypeId),
         )
-        headers = [(headers_el.GetElement(i).CurrentName or '').strip() for i in range(headers_el.Length)] if headers_el else []
+        headers = (
+            [(headers_el.GetElement(i).CurrentName or "").strip() for i in range(headers_el.Length)]
+            if headers_el
+            else []
+        )
 
         def _item_to_row(item_obj: Any) -> dict[str, str] | None:
             children = item_obj.FindAll(
                 uia.TreeScope_Children,
                 client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
             )
-            cells = [(children.GetElement(j).CurrentName or '').strip() for j in range(children.Length)] if children else []
-            if not cells or any(c == '合计' for c in cells[:2]):
+            cells = (
+                [(children.GetElement(j).CurrentName or "").strip() for j in range(children.Length)] if children else []
+            )
+            if not cells or any(c == "合计" for c in cells[:2]):
                 return None
             return dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
 
@@ -431,4 +439,3 @@ def _read_selected_list_row(pid: int, account_hwnd: int, table_aid: int) -> dict
     except Exception:
         return None
     return None
-

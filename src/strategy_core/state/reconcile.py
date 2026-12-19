@@ -104,15 +104,9 @@ def apply_order_fill_to_state(
     if filled_qty <= 0:
         return
     effect = "OPEN" if offset == "OPEN" else "REDUCE"
-    pos_dir = (
-        ("LONG" if side == "BUY" else "SHORT")
-        if effect == "OPEN"
-        else ("LONG" if side == "SELL" else "SHORT")
-    )
+    pos_dir = ("LONG" if side == "BUY" else "SHORT") if effect == "OPEN" else ("LONG" if side == "SELL" else "SHORT")
     offset_kind = (
-        "CLOSE_TODAY"
-        if offset == "CLOSE_TODAY"
-        else ("CLOSE_YESTERDAY" if offset == "CLOSE_YESTERDAY" else "CLOSE")
+        "CLOSE_TODAY" if offset == "CLOSE_TODAY" else ("CLOSE_YESTERDAY" if offset == "CLOSE_YESTERDAY" else "CLOSE")
     )
     if effect == "OPEN":
         symbol_state["consecutive_rejects"] = 0
@@ -124,9 +118,7 @@ def apply_order_fill_to_state(
             if entry_kind:
                 meta["entry_kind"] = entry_kind
             symbol_state["last_open_target"] = meta
-    already_recorded = any(
-        f.get("trade_key") == trade_key for f in symbol_state.get("fills", [])
-    )
+    already_recorded = any(f.get("trade_key") == trade_key for f in symbol_state.get("fills", []))
     record_fill_from_order(
         symbol_state,
         contract_id=contract_id,
@@ -184,9 +176,7 @@ def reconcile_symbol_state(
         return ["POSITIONS_UNAVAILABLE"]
 
     target = _normalize_contract(contract_id)
-    matching_pos = [
-        p for p in account.positions if _normalize_contract(p.contract) == target
-    ]
+    matching_pos = [p for p in account.positions if _normalize_contract(p.contract) == target]
 
     pos = symbol_state.get("position")
     prev_pos_owned = int(pos.get("owned", 0)) if pos is not None else 0
@@ -239,10 +229,9 @@ def reconcile_symbol_state(
     if pending is not None and account.orders is None:
         warnings.append(f"ORDERS_UNAVAILABLE:{contract_id}")
     elif pending is not None and account.orders is not None:
-        was_uncertain = (
-            str(pending.get("status") or "").upper() == "UNKNOWN"
-            or str(pending.get("send_state") or "").upper() in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}
-        )
+        was_uncertain = str(pending.get("status") or "").upper() == "UNKNOWN" or str(
+            pending.get("send_state") or ""
+        ).upper() in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}
         oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
         cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
         order = None
@@ -333,11 +322,7 @@ def reconcile_symbol_state(
                         and cur_owned == prev_pos_owned
                     )
                     restored_cycle = False
-                    if (
-                        order.offset != "OPEN"
-                        and not symbol_state.get("position_cycle_id")
-                        and prev_cycle_id
-                    ):
+                    if order.offset != "OPEN" and not symbol_state.get("position_cycle_id") and prev_cycle_id:
                         symbol_state["position_cycle_id"] = prev_cycle_id
                         restored_cycle = True
                     apply_order_fill_to_state(
@@ -347,9 +332,12 @@ def reconcile_symbol_state(
                         offset=order.offset,
                         filled_qty=delta_to_apply,
                         trading_day=trading_day,
-                        trade_key=f"ord-{order.order_id or cid}" if already_applied == 0 else f"ord-{order.order_id or cid}-final-{effective_filled}",
+                        trade_key=f"ord-{order.order_id or cid}"
+                        if already_applied == 0
+                        else f"ord-{order.order_id or cid}-final-{effective_filled}",
                         target_meta=pending.get("target"),
-                        update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos) or reduce_needs_sync,
+                        update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos)
+                        or reduce_needs_sync,
                     )
                     pending["applied_fill_qty"] = effective_filled
                     if restored_cycle and symbol_state.get("position") is None:
@@ -386,7 +374,9 @@ def reconcile_symbol_state(
                         offset=order.offset,
                         filled_qty=delta_fill,
                         trading_day=trading_day,
-                        trade_key=f"ord-{order.order_id or cid}" if already_applied == 0 else f"ord-{order.order_id or cid}-partial-{observed_filled}",
+                        trade_key=f"ord-{order.order_id or cid}"
+                        if already_applied == 0
+                        else f"ord-{order.order_id or cid}-partial-{observed_filled}",
                         target_meta=pending.get("target"),
                         update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos),
                     )

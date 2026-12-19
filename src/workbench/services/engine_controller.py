@@ -392,16 +392,14 @@ class WorkbenchEngineController(QObject):
         account_stopped = True
         if self.account_worker is not None and self.account_worker.isRunning():
             account_stopped = (
-                bool(self.account_worker.wait(self.close_account_wait_ms))
-                and not self.account_worker.isRunning()
+                bool(self.account_worker.wait(self.close_account_wait_ms)) and not self.account_worker.isRunning()
             )
 
         worker_stopped = True
         if self.engine_worker is not None and self.engine_worker.isRunning():
             self.engine_worker.request_stop()
             worker_stopped = (
-                bool(self.engine_worker.wait(self.close_worker_wait_ms))
-                and not self.engine_worker.isRunning()
+                bool(self.engine_worker.wait(self.close_worker_wait_ms)) and not self.engine_worker.isRunning()
             )
 
         bridge_stopped = True

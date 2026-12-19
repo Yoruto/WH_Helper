@@ -1,4 +1,4 @@
-﻿"""D10 nominal stop state for one contract and cabinet trading day."""
+"""D10 nominal stop state for one contract and cabinet trading day."""
 
 from decimal import Decimal, localcontext
 
@@ -9,8 +9,21 @@ MONTH_STOP_REASON = "本月连续停机停开"
 NET_LOSS_REASON = "净亏达{threshold}点"
 
 
-def reduce_stops(contract_id, trading_day, *, loss, stop_streak, continuation_stopped,
-                 day_stopped, day_stopped_reason, history, month_stop, calendar, stop_offset, trade):
+def reduce_stops(
+    contract_id,
+    trading_day,
+    *,
+    loss,
+    stop_streak,
+    continuation_stopped,
+    day_stopped,
+    day_stopped_reason,
+    history,
+    month_stop,
+    calendar,
+    stop_offset,
+    trade,
+):
     """Apply daily and monthly stops, then report ordinary and continuation availability."""
     current_month = trading_day[:7]
     monthly_count = trade["month_stop_days"]
@@ -56,9 +69,20 @@ def reduce_stops(contract_id, trading_day, *, loss, stop_streak, continuation_st
         continuation_allowed = False
         reasons.append("CONTINUATION_DAY_STOPPED")
 
-    state = {"contract_id": contract_id, "trading_day": trading_day, "net_loss_points": decimal_text(loss),
-             "stop_streak": stop_streak, "continuation_stopped": continuation_stopped,
-             "day_stopped": day_stopped, "day_stopped_reason": day_stopped_reason,
-             "stop_days": history, "month_stop": month_stop}
-    return {"allow_new_entries": not day_stopped, "allow_continuation": continuation_allowed,
-            "reasons": reasons, "state": state}
+    state = {
+        "contract_id": contract_id,
+        "trading_day": trading_day,
+        "net_loss_points": decimal_text(loss),
+        "stop_streak": stop_streak,
+        "continuation_stopped": continuation_stopped,
+        "day_stopped": day_stopped,
+        "day_stopped_reason": day_stopped_reason,
+        "stop_days": history,
+        "month_stop": month_stop,
+    }
+    return {
+        "allow_new_entries": not day_stopped,
+        "allow_continuation": continuation_allowed,
+        "reasons": reasons,
+        "state": state,
+    }

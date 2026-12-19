@@ -141,18 +141,12 @@ class MockBridge:
             )
         if snapshot is not None:
             funds_ok = (
-                snapshot.equity is not None
-                and snapshot.available is not None
-                and snapshot.risk_ratio is not None
+                snapshot.equity is not None and snapshot.available is not None and snapshot.risk_ratio is not None
             )
             pos_ok = snapshot.positions is not None
             ord_ok = snapshot.orders is not None
         else:
-            funds_ok = (
-                self.equity is not None
-                and self.available is not None
-                and self.risk_ratio is not None
-            )
+            funds_ok = self.equity is not None and self.available is not None and self.risk_ratio is not None
             pos_ok = True
             ord_ok = True
         if not funds_ok or not pos_ok or not ord_ok:

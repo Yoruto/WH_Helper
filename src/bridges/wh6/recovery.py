@@ -27,12 +27,14 @@ from contracts import BridgeError
 
 _BEIJING = timezone(timedelta(hours=8))
 _RECONNECT_KEYWORDS = ("断线", "连接断开", "网络断开", "登录失效", "异地登录", "会话超时")
-_MANUAL_AUTH_ERROR_CODES = frozenset({
-    "E_CAPTCHA_REQUIRED",
-    "E_WH6_AMBIGUOUS_PROCESS",
-    "E_WH6_ACCOUNT_MISMATCH",
-    "E_INVALID_CREDENTIALS",
-})
+_MANUAL_AUTH_ERROR_CODES = frozenset(
+    {
+        "E_CAPTCHA_REQUIRED",
+        "E_WH6_AMBIGUOUS_PROCESS",
+        "E_WH6_ACCOUNT_MISMATCH",
+        "E_INVALID_CREDENTIALS",
+    }
+)
 _BACKOFF_LADDER: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
 
 
@@ -164,9 +166,7 @@ class WH6RecoveryManager:
         self._verify = verify_fn
         self._launch = launch_fn
         self._dismiss = dismiss_fn
-        self._collect_dialogs = collect_dialogs_fn or (
-            lambda target_pid: collect_dialogs(target_pid, self.ui_map)
-        )
+        self._collect_dialogs = collect_dialogs_fn or (lambda target_pid: collect_dialogs(target_pid, self.ui_map))
         self._collect_windows = collect_windows_fn
         self._ensure_account = ensure_account_fn
         self._find_account = find_account_fn
@@ -343,7 +343,11 @@ class WH6RecoveryManager:
                 self.state.auto_recovering = True
                 self.state.last_action = "COOLDOWN"
                 return "COOLDOWN"
-            if self.state.last_retry_at > 0.0 and (now_mono - self.state.last_retry_at) < self.config.retry_cooldown_seconds and self.state.next_retry_at == 0.0:
+            if (
+                self.state.last_retry_at > 0.0
+                and (now_mono - self.state.last_retry_at) < self.config.retry_cooldown_seconds
+                and self.state.next_retry_at == 0.0
+            ):
                 return "COOLDOWN"
             self.state.retry_count += 1
             self.state.last_retry_at = now_mono
@@ -460,9 +464,7 @@ class WH6RecoveryManager:
                     "ACCOUNT_WINDOW:TAB_POSITIONS",
                     observe_windows=lambda: self._collect_windows(proc.pid),
                     observe_dialogs=lambda: self._collect_dialogs(proc.pid),
-                    execute_transition=lambda tr: self._transition(
-                        proc.pid, self.ui_map, tr, main_hwnd=proc.main_hwnd
-                    ),
+                    execute_transition=lambda tr: self._transition(proc.pid, self.ui_map, tr, main_hwnd=proc.main_hwnd),
                 )
             except (BridgeError, WH6SafetyError) as exc:
                 self.state.healthy = False

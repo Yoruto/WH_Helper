@@ -30,9 +30,7 @@ class WH6Watchdog:
         self._run_serialized = run_serialized
         self.config = config or recovery.config
         self._verify = verify_fn
-        self._collect_dialogs = collect_dialogs_fn or (
-            lambda pid: collect_dialogs(pid, self.recovery.ui_map)
-        )
+        self._collect_dialogs = collect_dialogs_fn or (lambda pid: collect_dialogs(pid, self.recovery.ui_map))
         self._on_operation_timeout = on_operation_timeout
         self._lock_acquire_timeout = lock_acquire_timeout
 
@@ -45,9 +43,8 @@ class WH6Watchdog:
         self._op_timed_out: bool = False
         try:
             sig = inspect.signature(run_serialized)
-            self._run_serialized_accepts_timeout = (
-                "timeout" in sig.parameters
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            self._run_serialized_accepts_timeout = "timeout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
         except (TypeError, ValueError):
             self._run_serialized_accepts_timeout = False
