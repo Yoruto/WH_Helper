@@ -96,14 +96,26 @@ class ServicesZeroQtTests(unittest.TestCase):
 
             # Locked when engine is running
             res_locked = svc.add_symbol(
-                {"name": "白银", "contract_id": "SHFE.ag2702", "open_offset": "20", "stop_offset": "10", "profit_offset": "30"},
+                {
+                    "name": "白银",
+                    "contract_id": "SHFE.ag2702",
+                    "open_offset": "20",
+                    "stop_offset": "10",
+                    "profit_offset": "30",
+                },
                 engine_running=True,
             )
             self.assertFalse(res_locked.ok)
 
             # Add succeeds when idle and fills defaults
             res_add = svc.add_symbol(
-                {"name": "白银", "contract_id": "SHFE.ag2702", "open_offset": "20", "stop_offset": "10", "profit_offset": "30"},
+                {
+                    "name": "白银",
+                    "contract_id": "SHFE.ag2702",
+                    "open_offset": "20",
+                    "stop_offset": "10",
+                    "profit_offset": "30",
+                },
                 engine_running=False,
             )
             self.assertTrue(res_add.ok)
@@ -184,10 +196,17 @@ class ServicesZeroQtTests(unittest.TestCase):
         fail_out = fail_svc.fetch_snapshot()
         self.assertFalse(fail_out.ok)
         self.assertEqual(fail_out.report.state, AccountConnectionState.DISCONNECTED)
-        self.assertEqual(evaluate_account_connection(bridge, status=bridge.get_status()).state, AccountConnectionState.CONNECTED)
+        self.assertEqual(
+            evaluate_account_connection(bridge, status=bridge.get_status()).state, AccountConnectionState.CONNECTED
+        )
 
     def test_rr10_and_rr11_state_path_isolation_by_bridge_and_unmanaged_symbol_switch_guard(self) -> None:
-        from contracts import DEFAULT_MOCK_STATE_FILE, DEFAULT_WH6_STATE_FILE, load_app_config, resolve_bridge_state_path
+        from contracts import (
+            DEFAULT_MOCK_STATE_FILE,
+            DEFAULT_WH6_STATE_FILE,
+            load_app_config,
+            resolve_bridge_state_path,
+        )
         from strategy_core.state import StateStore, default_symbol_state
 
         with tempfile.TemporaryDirectory() as tmp:

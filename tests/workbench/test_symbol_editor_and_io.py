@@ -135,7 +135,9 @@ class TestSymbolCsvAndXlsxIo(unittest.TestCase):
         self.assertEqual(oi["order_volume"], 0)
 
         with self.assertRaises(SymbolIoError):
-            parse_symbols_csv_text("合约代码,开仓偏移,止损偏移,止盈偏移\r\nBADCODE,10,5,20\r\n", [], mode="replace", today=ref)
+            parse_symbols_csv_text(
+                "合约代码,开仓偏移,止损偏移,止盈偏移\r\nBADCODE,10,5,20\r\n", [], mode="replace", today=ref
+            )
 
 
 class TestSymbolEditorDialogAndBatchService(unittest.TestCase):
@@ -186,40 +188,44 @@ class TestSymbolEditorDialogAndBatchService(unittest.TestCase):
             cfg_dir = Path(tmp) / "config"
             cfg_dir.mkdir(parents=True)
             (cfg_dir / "runtime.json").write_text(
-                json.dumps({"bridge": "mock", "trade_file": "config/trade.json", "symbols_file": "config/symbols.json"}),
+                json.dumps(
+                    {"bridge": "mock", "trade_file": "config/trade.json", "symbols_file": "config/symbols.json"}
+                ),
                 encoding="utf-8",
             )
             (cfg_dir / "trade.json").write_text(json.dumps({"max_volume": 30}), encoding="utf-8")
             (cfg_dir / "symbols.json").write_text(
-                json.dumps({
-                    "symbols": [
-                        {
-                            "name": "豆油(大商所)",
-                            "contract_id": "DCE.y2705",
-                            "wh6_code": "y2705",
-                            "tick_size": "2",
-                            "multiplier": "10",
-                            "open_offset": "56",
-                            "stop_offset": "11",
-                            "profit_offset": "50",
-                            "half_close_ratio": "0.4",
-                            "order_volume": 1,
-                            "code_new": "DCE.y2709",
-                        },
-                        {
-                            "name": "棕榈油(大商所)",
-                            "contract_id": "DCE.p2705",
-                            "wh6_code": "p2705",
-                            "tick_size": "2",
-                            "multiplier": "10",
-                            "open_offset": "74",
-                            "stop_offset": "16",
-                            "profit_offset": "67",
-                            "half_close_ratio": "0.4",
-                            "order_volume": 1,
-                        },
-                    ]
-                }),
+                json.dumps(
+                    {
+                        "symbols": [
+                            {
+                                "name": "豆油(大商所)",
+                                "contract_id": "DCE.y2705",
+                                "wh6_code": "y2705",
+                                "tick_size": "2",
+                                "multiplier": "10",
+                                "open_offset": "56",
+                                "stop_offset": "11",
+                                "profit_offset": "50",
+                                "half_close_ratio": "0.4",
+                                "order_volume": 1,
+                                "code_new": "DCE.y2709",
+                            },
+                            {
+                                "name": "棕榈油(大商所)",
+                                "contract_id": "DCE.p2705",
+                                "wh6_code": "p2705",
+                                "tick_size": "2",
+                                "multiplier": "10",
+                                "open_offset": "74",
+                                "stop_offset": "16",
+                                "profit_offset": "67",
+                                "half_close_ratio": "0.4",
+                                "order_volume": 1,
+                            },
+                        ]
+                    }
+                ),
                 encoding="utf-8",
             )
             svc = WorkbenchConfigService(cfg_dir / "runtime.json")

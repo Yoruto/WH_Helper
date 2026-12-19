@@ -82,9 +82,7 @@ class WH6RecoveryAndWatchdogTests(unittest.TestCase):
         bridge = WH6Bridge(dry_run=True, auto_start_watchdog=False)
         bridge._recovery = mgr
         with self.assertRaises(BridgeError) as ctx:
-            bridge.submit_order(
-                OrderIntent(contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1)
-            )
+            bridge.submit_order(OrderIntent(contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1))
         self.assertEqual(ctx.exception.code, "E_WH6_PAUSED")
 
         bridge.reset_recovery_pause()
@@ -195,8 +193,9 @@ class WH6RecoveryAndWatchdogTests(unittest.TestCase):
             body_texts=("可用资金不足",),
             buttons={"确定": 1},
         )
-        with patch("bridges.wh6.executor.verify_simulation_process", return_value=_fake_proc()), patch(
-            "bridges.wh6.executor.collect_dialogs", return_value=[alert_dlg]
+        with (
+            patch("bridges.wh6.executor.verify_simulation_process", return_value=_fake_proc()),
+            patch("bridges.wh6.executor.collect_dialogs", return_value=[alert_dlg]),
         ):
             with self.assertRaises(WH6SafetyError) as ctx:
                 executor._prepare()
@@ -206,29 +205,37 @@ class WH6RecoveryAndWatchdogTests(unittest.TestCase):
         calls: list[str] = []
 
         # 1) UIA ValuePattern succeeds -> does not touch clipboard or SendInput
-        with patch("bridges.wh6.executor._set_via_uia_value", side_effect=lambda *a, **kw: calls.append("UIA") or True), \
-             patch("bridges.wh6.executor._read_control_text", return_value="y2701"), \
-             patch("bridges.wh6.executor._set_via_clipboard", side_effect=lambda *a, **kw: calls.append("CLIP") or True), \
-             patch("bridges.wh6.executor._send_text", side_effect=lambda *a, **kw: calls.append("SEND")):
+        with (
+            patch("bridges.wh6.executor._set_via_uia_value", side_effect=lambda *a, **kw: calls.append("UIA") or True),
+            patch("bridges.wh6.executor._read_control_text", return_value="y2701"),
+            patch("bridges.wh6.executor._set_via_clipboard", side_effect=lambda *a, **kw: calls.append("CLIP") or True),
+            patch("bridges.wh6.executor._send_text", side_effect=lambda *a, **kw: calls.append("SEND")),
+        ):
             mode = _set_text_fast(101, "y2701", press_enter=True, case_insensitive=True)
         self.assertEqual(mode, "UIA_VALUE")
         self.assertEqual(calls, ["UIA"])
 
         # 2) UIA fails -> Clipboard succeeds
         calls.clear()
-        with patch("bridges.wh6.executor._set_via_uia_value", side_effect=lambda *a, **kw: calls.append("UIA") or False), \
-             patch("bridges.wh6.executor._set_via_clipboard", side_effect=lambda *a, **kw: calls.append("CLIP") or True), \
-             patch("bridges.wh6.executor._read_control_text", return_value="3"), \
-             patch("bridges.wh6.executor._send_text", side_effect=lambda *a, **kw: calls.append("SEND")):
+        with (
+            patch("bridges.wh6.executor._set_via_uia_value", side_effect=lambda *a, **kw: calls.append("UIA") or False),
+            patch("bridges.wh6.executor._set_via_clipboard", side_effect=lambda *a, **kw: calls.append("CLIP") or True),
+            patch("bridges.wh6.executor._read_control_text", return_value="3"),
+            patch("bridges.wh6.executor._send_text", side_effect=lambda *a, **kw: calls.append("SEND")),
+        ):
             mode = _set_text_fast(102, "3")
         self.assertEqual(mode, "CLIPBOARD")
         self.assertEqual(calls, ["UIA", "CLIP"])
 
         # 3) Both UIA and Clipboard fail -> SendInput fallback
         calls.clear()
-        with patch("bridges.wh6.executor._set_via_uia_value", side_effect=lambda *a, **kw: calls.append("UIA") or False), \
-             patch("bridges.wh6.executor._set_via_clipboard", side_effect=lambda *a, **kw: calls.append("CLIP") or False), \
-             patch("bridges.wh6.executor._send_text", side_effect=lambda *a, **kw: calls.append("SEND")):
+        with (
+            patch("bridges.wh6.executor._set_via_uia_value", side_effect=lambda *a, **kw: calls.append("UIA") or False),
+            patch(
+                "bridges.wh6.executor._set_via_clipboard", side_effect=lambda *a, **kw: calls.append("CLIP") or False
+            ),
+            patch("bridges.wh6.executor._send_text", side_effect=lambda *a, **kw: calls.append("SEND")),
+        ):
             mode = _set_text_fast(103, "ru2701")
         self.assertEqual(mode, "SEND_TEXT")
         self.assertEqual(calls, ["UIA", "CLIP", "SEND"])

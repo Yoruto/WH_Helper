@@ -371,7 +371,14 @@ class V01AutoRecoveryTests(unittest.TestCase):
                 bridge_name="wh6",
                 connected=True,
                 ready=False,
-                details={"watchdog": {"auth_blocked": True, "paused": True, "requires_manual": True, "paused_reason": "需要验证码"}},
+                details={
+                    "watchdog": {
+                        "auth_blocked": True,
+                        "paused": True,
+                        "requires_manual": True,
+                        "paused_reason": "需要验证码",
+                    }
+                },
             ),
             engine_running=True,
         )

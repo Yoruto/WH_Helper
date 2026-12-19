@@ -128,9 +128,41 @@ class ViewStateZeroQtTests(unittest.TestCase):
             frozen_margin=Decimal("0"),
             risk_ratio=Decimal("0.1"),
             current_contract="IF2701",
-            positions=[Position(contract="CFFEX.IF2701", direction="LONG", total_qty=2, today_qty=2, yesterday_qty=0, avg_price=Decimal("4000"))],
-            orders=[Order(order_id="O1", contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=0, price=Decimal("4000"), status=OrderStatus.SUBMITTED, submitted_at="10:00:00")],
-            trades=[Trade(trade_id="T1", order_id="O1", contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, price=Decimal("4000"), traded_at="10:00:01")],
+            positions=[
+                Position(
+                    contract="CFFEX.IF2701",
+                    direction="LONG",
+                    total_qty=2,
+                    today_qty=2,
+                    yesterday_qty=0,
+                    avg_price=Decimal("4000"),
+                )
+            ],
+            orders=[
+                Order(
+                    order_id="O1",
+                    contract="CFFEX.IF2701",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    filled_quantity=0,
+                    price=Decimal("4000"),
+                    status=OrderStatus.SUBMITTED,
+                    submitted_at="10:00:00",
+                )
+            ],
+            trades=[
+                Trade(
+                    trade_id="T1",
+                    order_id="O1",
+                    contract="CFFEX.IF2701",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    price=Decimal("4000"),
+                    traded_at="10:00:01",
+                )
+            ],
         )
         b_ok = derive_bridge_banner(st, snapshot=snap)
         self.assertEqual(b_ok.dot_state, "ok")

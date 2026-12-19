@@ -139,7 +139,7 @@ class DiagnosticsBundleTests(unittest.TestCase):
 
             log_path = local / "workbench_runtime.log"
             # Write > 5 MB log to verify tail truncation
-            chunk = ("2026-12-19 info password=LEAK_ME access_token=TOKEN_SECRET " + "A" * 200 + "\n")
+            chunk = "2026-12-19 info password=LEAK_ME access_token=TOKEN_SECRET " + "A" * 200 + "\n"
             log_path.write_text(chunk * 25000, encoding="utf-8")
             self.assertGreater(log_path.stat().st_size, 5 * 1024 * 1024)
 

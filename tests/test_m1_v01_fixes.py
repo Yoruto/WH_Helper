@@ -441,7 +441,11 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
             "profit_offset": "30",
             "order_volume": 1,
         }
-        settings = {"block_trading_breaks": False, "geometry_filter_enabled": False, "morning_open_gap_block_enabled": False}
+        settings = {
+            "block_trading_breaks": False,
+            "geometry_filter_enabled": False,
+            "morning_open_gap_block_enabled": False,
+        }
         quote = _make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0)
         account = AccountSnapshot(
             captured_at="2026-12-18T10:00:00+08:00",
@@ -450,7 +454,15 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
             risk_ratio=Decimal("0.15"),
             positions=[],
             orders=[
-                Order(order_id="BASE-1", contract="SHFE.rb2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=1, status=OrderStatus.FILLED)
+                Order(
+                    order_id="BASE-1",
+                    contract="SHFE.rb2701",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    filled_quantity=1,
+                    status=OrderStatus.FILLED,
+                )
             ],
         )
 
@@ -534,7 +546,9 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
         executor = WH6Executor(pid=4001)
         intent = WH6OrderIntent(contract="rb2701", action="BUY_OPEN", lots=1, price_mode="LIMIT", price="3500")
         early_snap = _raw_snap([])
-        s06_snap = _raw_snap([{"合同号": "EXT-1", "合约": "rb2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "全成"}])
+        s06_snap = _raw_snap(
+            [{"合同号": "EXT-1", "合约": "rb2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "全成"}]
+        )
         boundary_baselines: list[dict] = []
 
         clock = {"t": 0.0}
@@ -737,7 +751,11 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
                 "profit_offset": "30",
                 "order_volume": 0,
             },
-            settings={"block_trading_breaks": False, "geometry_filter_enabled": False, "morning_open_gap_block_enabled": False},
+            settings={
+                "block_trading_breaks": False,
+                "geometry_filter_enabled": False,
+                "morning_open_gap_block_enabled": False,
+            },
             bridge=bridge,
             session_window=SessionWindow(
                 trading_day="2026-12-18",
@@ -774,7 +792,11 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
                 "profit_offset": "30",
                 "order_volume": 1,
             },
-            settings={"block_trading_breaks": False, "geometry_filter_enabled": False, "morning_open_gap_block_enabled": False},
+            settings={
+                "block_trading_breaks": False,
+                "geometry_filter_enabled": False,
+                "morning_open_gap_block_enabled": False,
+            },
             bridge=bridge,
             session_window=SessionWindow(
                 trading_day="2026-12-18",
@@ -1050,7 +1072,9 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
                 equity=Decimal("1000000"),
                 available=Decimal("850000"),
                 risk_ratio=Decimal("0.15"),
-                positions=[Position(contract="SHFE.ru2701", direction="LONG", today_qty=1, yesterday_qty=0, total_qty=1)],
+                positions=[
+                    Position(contract="SHFE.ru2701", direction="LONG", today_qty=1, yesterday_qty=0, total_qty=1)
+                ],
                 orders=[],
             ),
             engine_running=False,
@@ -1062,7 +1086,9 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
 class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
     """Directed regressions RR05, RR06, RR09 (R06-d persist failure, R06-e CTP stderr)."""
 
-    def test_rr05_cancel_pre_save_failure_blocks_click_and_uncertain_cancel_survives_restart_without_recancel(self) -> None:
+    def test_rr05_cancel_pre_save_failure_blocks_click_and_uncertain_cancel_survives_restart_without_recancel(
+        self,
+    ) -> None:
         from strategy_core.execution.types import BrokerOrderState, CancelStatus, SendState
 
         session = resolve_session_window("SHFE.rb2701", datetime(2026, 12, 18, 10, 0, 0, tzinfo=_BEIJING))
@@ -1082,11 +1108,19 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
                 self.responses = list(responses)
                 self.cancel_calls: list[str] = []
 
-            def cancel_order(self, order_id: str, *, before_cancel_boundary=None, check_execution_allowed=None) -> ExecutionResult:
+            def cancel_order(
+                self, order_id: str, *, before_cancel_boundary=None, check_execution_allowed=None
+            ) -> ExecutionResult:
                 if check_execution_allowed is not None:
                     allowed, reason = check_execution_allowed()
                     if not allowed:
-                        return ExecutionResult(False, OrderStatus.REJECTED, f"INTENT_EXPIRED:{reason}", order_id=order_id, raw_details={"definitely_not_sent": True})
+                        return ExecutionResult(
+                            False,
+                            OrderStatus.REJECTED,
+                            f"INTENT_EXPIRED:{reason}",
+                            order_id=order_id,
+                            raw_details={"definitely_not_sent": True},
+                        )
                 if before_cancel_boundary is not None:
                     before_cancel_boundary()
                 self.cancel_calls.append(order_id)
@@ -1124,7 +1158,9 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
                 equity=Decimal("1000000"),
                 available=Decimal("850000"),
                 risk_ratio=Decimal("0.15"),
-                positions=[Position(contract="SHFE.rb2701", direction="LONG", today_qty=1, yesterday_qty=0, total_qty=1)],
+                positions=[
+                    Position(contract="SHFE.rb2701", direction="LONG", today_qty=1, yesterday_qty=0, total_qty=1)
+                ],
                 orders=[
                     Order(
                         order_id="ORD-C1",
@@ -1212,7 +1248,9 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
                 equity=Decimal("1000000"),
                 available=Decimal("850000"),
                 risk_ratio=Decimal("0.15"),
-                positions=[Position(contract="SHFE.rb2701", direction="LONG", today_qty=2, yesterday_qty=0, total_qty=2)],
+                positions=[
+                    Position(contract="SHFE.rb2701", direction="LONG", today_qty=2, yesterday_qty=0, total_qty=2)
+                ],
                 orders=[
                     Order(
                         order_id="ORD-C1",
@@ -1263,8 +1301,16 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
         bridge_sl.seed_position("SHFE.rb2701", "LONG", today_qty=2, avg_price="3500")
         st_sl = default_symbol_state()
         st_sl["position"] = {
-            "direction": "LONG", "owned": 2, "theory": "3500", "stop": "10", "profit": "30",
-            "peak": "0", "protected": False, "half_stage": 0, "exit_target": None, "entry_kind": "NORMAL_ENTRY",
+            "direction": "LONG",
+            "owned": 2,
+            "theory": "3500",
+            "stop": "10",
+            "profit": "30",
+            "peak": "0",
+            "protected": False,
+            "half_stage": 0,
+            "exit_target": None,
+            "entry_kind": "NORMAL_ENTRY",
         }
         out_sl, res_sl = run_once(
             state=st_sl,
@@ -1335,7 +1381,17 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
             available=Decimal("850000"),
             risk_ratio=Decimal("0.15"),
             positions=[],
-            orders=[Order(order_id="ORD-STOP-C", contract="SHFE.rb2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=0, status=OrderStatus.SUBMITTED)],
+            orders=[
+                Order(
+                    order_id="ORD-STOP-C",
+                    contract="SHFE.rb2701",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    filled_quantity=0,
+                    status=OrderStatus.SUBMITTED,
+                )
+            ],
         )
         out_c, res_c = run_once(
             state=st_c,

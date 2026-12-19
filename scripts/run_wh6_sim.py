@@ -82,9 +82,7 @@ def main(argv: list[str] | None = None) -> int:
                 client.poll_supervision()
                 for snap in client.drain_snapshots():
                     if snap.last and snap.source_time_utc:
-                        dt = datetime.fromisoformat(
-                            snap.source_time_utc.replace("Z", "+00:00")
-                        ).astimezone(_BEIJING)
+                        dt = datetime.fromisoformat(snap.source_time_utc.replace("Z", "+00:00")).astimezone(_BEIJING)
                         finished = aggregator.update(float(snap.last), dt)
                         if finished is not None:
                             print(
@@ -127,8 +125,7 @@ def main(argv: list[str] | None = None) -> int:
                 reason = ev["outcome"]["decision"].get("reason")
                 exec_reason = ev["exec_result"].reason if ev["exec_result"] else None
                 print(
-                    f"[MULTI] {ev['contract_id']} last={ev['last']} "
-                    f"decision={reason} exec={exec_reason}",
+                    f"[MULTI] {ev['contract_id']} last={ev['last']} decision={reason} exec={exec_reason}",
                     flush=True,
                 )
             time.sleep(0.1)

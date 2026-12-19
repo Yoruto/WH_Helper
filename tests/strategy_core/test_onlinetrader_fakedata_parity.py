@@ -60,15 +60,7 @@ def _resolve_fake_db_path(root: Path | None) -> Path | None:
         return Path(env_db)
     if root is None:
         return None
-    return (
-        root
-        / "qa"
-        / "fixtures"
-        / "market"
-        / "synthetic"
-        / "2026-11-25-fullmarket-v1"
-        / "market_fixture.sqlite3"
-    )
+    return root / "qa" / "fixtures" / "market" / "synthetic" / "2026-11-25-fullmarket-v1" / "market_fixture.sqlite3"
 
 
 _ONLINE_TRADER_ROOT = _resolve_online_trader_root()
@@ -507,10 +499,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 f"(resolved: {_ONLINE_TRADER_ROOT})"
             )
         if _FAKE_DB_PATH is None or not _FAKE_DB_PATH.exists():
-            self.fail(
-                "Strict parity check requires OnlineTrader fakedata fixture DB "
-                f"(resolved: {_FAKE_DB_PATH})"
-            )
+            self.fail(f"Strict parity check requires OnlineTrader fakedata fixture DB (resolved: {_FAKE_DB_PATH})")
         from contracts import load_app_config
 
         cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
@@ -624,9 +613,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         wh_reasons: list[str] = []
         ot_reasons: list[str] = []
 
-        first_session = session_window or resolve_session_window(
-            symbol, datetime.fromisoformat(ticks[0]["bj_iso"])
-        )
+        first_session = session_window or resolve_session_window(symbol, datetime.fromisoformat(ticks[0]["bj_iso"]))
 
         with tempfile.TemporaryDirectory() as tmp:
             session = DsvSession(
@@ -798,9 +785,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                     # Verify per-tick position parity between WH_Helper and OnlineTrader
                     wh_acct = bridge.get_account()
                     wh_long = sum(
-                        p.total_qty
-                        for p in (wh_acct.positions or [])
-                        if p.contract == symbol and p.direction == "LONG"
+                        p.total_qty for p in (wh_acct.positions or []) if p.contract == symbol and p.direction == "LONG"
                     )
                     wh_short = sum(
                         p.total_qty
@@ -837,7 +822,9 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         self.assertEqual(bool(wh_state.get("day_stop")), bool(ot_sym.get("day_stop")))
         if wh_state.get("position") is not None and ot_sym.get("position") is not None:
             self.assertEqual(bool(wh_state["position"].get("protected")), bool(ot_sym["position"].get("protected")))
-            self.assertEqual(int(wh_state["position"].get("half_stage", 0)), int(ot_sym["position"].get("half_stage", 0)))
+            self.assertEqual(
+                int(wh_state["position"].get("half_stage", 0)), int(ot_sym["position"].get("half_stage", 0))
+            )
         return {
             "ticks": len(ticks),
             "wh_intents": len(bridge.submitted_intents),
@@ -1129,7 +1116,9 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                         p.total_qty for p in (wh_acct.positions or []) if p.contract == symbol and p.direction == "LONG"
                     )
                     wh_short = sum(
-                        p.total_qty for p in (wh_acct.positions or []) if p.contract == symbol and p.direction == "SHORT"
+                        p.total_qty
+                        for p in (wh_acct.positions or [])
+                        if p.contract == symbol and p.direction == "SHORT"
                     )
                     self.assertEqual(
                         (wh_long, wh_short),
@@ -1160,7 +1149,9 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         self.assertEqual(bool(wh_state.get("day_stop")), bool(ot_sym.get("day_stop")))
         if wh_state.get("position") is not None and ot_sym.get("position") is not None:
             self.assertEqual(bool(wh_state["position"].get("protected")), bool(ot_sym["position"].get("protected")))
-            self.assertEqual(int(wh_state["position"].get("half_stage", 0)), int(ot_sym["position"].get("half_stage", 0)))
+            self.assertEqual(
+                int(wh_state["position"].get("half_stage", 0)), int(ot_sym["position"].get("half_stage", 0))
+            )
         return {
             "reasons": wh_reasons,
             "reason_counts": dict(Counter(wh_reasons)),
@@ -1532,10 +1523,38 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "trailing_activate_ratio": 0.8,
             },
             steps=[
-                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3520, "day_high": 3522, "day_low": 3500, "session": sess},
-                {"bj_iso": "2026-12-18T09:11:00+08:00", "candle_id": "2026-12-18 09:11", "last": 3540, "day_high": 3540, "day_low": 3500, "session": sess},
-                {"bj_iso": "2026-12-18T09:12:00+08:00", "candle_id": "2026-12-18 09:12", "last": 3546, "day_high": 3546, "day_low": 3500, "session": sess},
-                {"bj_iso": "2026-12-18T09:13:00+08:00", "candle_id": "2026-12-18 09:13", "last": 3560, "day_high": 3560, "day_low": 3500, "session": sess},
+                {
+                    "bj_iso": "2026-12-18T09:10:00+08:00",
+                    "candle_id": "2026-12-18 09:10",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "session": sess,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:11:00+08:00",
+                    "candle_id": "2026-12-18 09:11",
+                    "last": 3540,
+                    "day_high": 3540,
+                    "day_low": 3500,
+                    "session": sess,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:12:00+08:00",
+                    "candle_id": "2026-12-18 09:12",
+                    "last": 3546,
+                    "day_high": 3546,
+                    "day_low": 3500,
+                    "session": sess,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:13:00+08:00",
+                    "candle_id": "2026-12-18 09:13",
+                    "last": 3560,
+                    "day_high": 3560,
+                    "day_low": 3500,
+                    "session": sess,
+                },
             ],
         )
         self.assertEqual(res["reasons"], ["NORMAL_ENTRY", "PARTIAL_STAGE_1", "PARTIAL_STAGE_2", "TAKE_PROFIT"])
@@ -1562,8 +1581,22 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             trading_day="2026-12-18",
             trade_overrides={"close_before_seconds": 30},
             steps=[
-                {"bj_iso": "2026-12-18T10:00:00+08:00", "candle_id": "2026-12-18 10:00", "last": 3520, "day_high": 3522, "day_low": 3500, "session": sess},
-                {"bj_iso": "2026-12-18T14:59:45+08:00", "candle_id": "2026-12-18 14:59", "last": 3522, "day_high": 3525, "day_low": 3500, "session": sess},
+                {
+                    "bj_iso": "2026-12-18T10:00:00+08:00",
+                    "candle_id": "2026-12-18 10:00",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "session": sess,
+                },
+                {
+                    "bj_iso": "2026-12-18T14:59:45+08:00",
+                    "candle_id": "2026-12-18 14:59",
+                    "last": 3522,
+                    "day_high": 3525,
+                    "day_low": 3500,
+                    "session": sess,
+                },
             ],
         )
         self.assertEqual(res["reasons"], ["NORMAL_ENTRY", "SCHEDULED_CLOSE"])
@@ -1589,8 +1622,22 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             },
             trading_day="2026-12-18",
             steps=[
-                {"bj_iso": "2026-12-18T10:00:00+08:00", "candle_id": "2026-12-18 10:00", "last": 4015, "day_high": 4016, "day_low": 4000, "session": cffex_sess},
-                {"bj_iso": "2026-12-18T10:01:00+08:00", "candle_id": "2026-12-18 10:01", "last": 4005, "day_high": 4016, "day_low": 4000, "session": cffex_sess},
+                {
+                    "bj_iso": "2026-12-18T10:00:00+08:00",
+                    "candle_id": "2026-12-18 10:00",
+                    "last": 4015,
+                    "day_high": 4016,
+                    "day_low": 4000,
+                    "session": cffex_sess,
+                },
+                {
+                    "bj_iso": "2026-12-18T10:01:00+08:00",
+                    "candle_id": "2026-12-18 10:01",
+                    "last": 4005,
+                    "day_high": 4016,
+                    "day_low": 4000,
+                    "session": cffex_sess,
+                },
             ],
         )
         self.assertEqual([i.offset for i in res_cffex["wh_intents"]], ["OPEN", "CLOSE"])
@@ -1673,10 +1720,20 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         shfe_sess = SessionWindow("2026-12-18", "2026-12-18T09:00:00+08:00", "2026-12-18T15:00:00+08:00", True, False)
         out, _ = run_once(
             state=st,
-            snapshot=_FakeQuote("SHFE.rb2701", "2026-12-18T02:00:00Z", "3505", "3520", "3505", "3504", "3505", "1", "3200", "3800"),
+            snapshot=_FakeQuote(
+                "SHFE.rb2701", "2026-12-18T02:00:00Z", "3505", "3520", "3505", "3504", "3505", "1", "3200", "3800"
+            ),
             account=bridge.get_account(),
             frame={"wall_time": "2026-12-18T10:00:00+08:00"},
-            spec={"contract_id": "SHFE.rb2701", "tick_size": "1", "multiplier": "10", "open_offset": "20", "stop_offset": "10", "profit_offset": "30", "order_volume": 5},
+            spec={
+                "contract_id": "SHFE.rb2701",
+                "tick_size": "1",
+                "multiplier": "10",
+                "open_offset": "20",
+                "stop_offset": "10",
+                "profit_offset": "30",
+                "order_volume": 5,
+            },
             settings={"block_trading_breaks": False},
             bridge=bridge,
             session_window=shfe_sess,
@@ -1716,8 +1773,28 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             tick_size="0.2",
         )
         symbols = [
-            {"name": "螺纹", "contract_id": "SHFE.rb2701", "tick_size": "1", "multiplier": "10", "open_offset": "20", "stop_offset": "10", "profit_offset": "30", "order_volume": 1, "enabled": True},
-            {"name": "股指", "contract_id": "CFFEX.IF2701", "tick_size": "0.2", "multiplier": "300", "open_offset": "20", "stop_offset": "10", "profit_offset": "30", "order_volume": 1, "enabled": True},
+            {
+                "name": "螺纹",
+                "contract_id": "SHFE.rb2701",
+                "tick_size": "1",
+                "multiplier": "10",
+                "open_offset": "20",
+                "stop_offset": "10",
+                "profit_offset": "30",
+                "order_volume": 1,
+                "enabled": True,
+            },
+            {
+                "name": "股指",
+                "contract_id": "CFFEX.IF2701",
+                "tick_size": "0.2",
+                "multiplier": "300",
+                "open_offset": "20",
+                "stop_offset": "10",
+                "profit_offset": "30",
+                "order_volume": 1,
+                "enabled": True,
+            },
         ]
         with tempfile.TemporaryDirectory() as tmp:
             runner = MultiSymbolRunner(
@@ -1782,8 +1859,19 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         wh_bridge.connect()
         wh_state = default_symbol_state()
         sess_win = SessionWindow("2026-12-18", "2026-12-18T09:00:00+08:00", "2026-12-18T15:00:00+08:00", True, False)
-        spec = {"contract_id": "SHFE.rb2701", "tick_size": "1", "multiplier": "10", "open_offset": "20", "stop_offset": "10", "profit_offset": "30", "half_close_ratio": "0.5", "order_volume": 2}
-        q1 = _FakeQuote("SHFE.rb2701", "2026-12-18T02:00:00Z", "3520", "3522", "3500", "3519", "3520", "1", "3200", "3800")
+        spec = {
+            "contract_id": "SHFE.rb2701",
+            "tick_size": "1",
+            "multiplier": "10",
+            "open_offset": "20",
+            "stop_offset": "10",
+            "profit_offset": "30",
+            "half_close_ratio": "0.5",
+            "order_volume": 2,
+        }
+        q1 = _FakeQuote(
+            "SHFE.rb2701", "2026-12-18T02:00:00Z", "3520", "3522", "3500", "3519", "3520", "1", "3200", "3800"
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             ot_sess = DsvSession(
@@ -1821,7 +1909,20 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                         "market": [
                             {
                                 "contract_id": "SHFE.rb2701",
-                                "ticks": [{"native_time": "2026-12-18T02:00:00Z", "candle_id": "2026-12-18 10:00", "last": "3520", "day_high": "3522", "day_low": "3500", "bid1": "3519", "ask1": "3520", "tick_size": "1", "lower_limit": "3200", "upper_limit": "3800"}],
+                                "ticks": [
+                                    {
+                                        "native_time": "2026-12-18T02:00:00Z",
+                                        "candle_id": "2026-12-18 10:00",
+                                        "last": "3520",
+                                        "day_high": "3522",
+                                        "day_low": "3500",
+                                        "bid1": "3519",
+                                        "ask1": "3520",
+                                        "tick_size": "1",
+                                        "lower_limit": "3200",
+                                        "upper_limit": "3800",
+                                    }
+                                ],
                                 "opening_session": True,
                                 "session_open": "2026-12-18T01:00:00Z",
                                 "session_close": "2026-12-18T07:00:00Z",
@@ -1882,8 +1983,21 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 self.assertEqual(wh_state["position"]["owned"], 1)
 
                 terminal_facts = [
-                    {"kind": "ORDER", "child_order_id": ot_cid, "native_order_id": f"{ot_cid}|n", "status": "CANCELLED", "filled_qty": 1},
-                    {"kind": "TRADE", "child_order_id": ot_cid, "native_order_id": f"{ot_cid}|n", "native_trade_id": "trd-p1", "quantity": 1, "price": "3520"},
+                    {
+                        "kind": "ORDER",
+                        "child_order_id": ot_cid,
+                        "native_order_id": f"{ot_cid}|n",
+                        "status": "CANCELLED",
+                        "filled_qty": 1,
+                    },
+                    {
+                        "kind": "TRADE",
+                        "child_order_id": ot_cid,
+                        "native_order_id": f"{ot_cid}|n",
+                        "native_trade_id": "trd-p1",
+                        "quantity": 1,
+                        "price": "3520",
+                    },
                 ]
                 for seq_n, t_utc in ((2, "2026-12-18T02:00:10Z"), (3, "2026-12-18T02:00:12Z")):
                     ot_sess.apply_round(
@@ -1896,7 +2010,20 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                             "market": [
                                 {
                                     "contract_id": "SHFE.rb2701",
-                                    "ticks": [{"native_time": t_utc, "candle_id": "2026-12-18 10:00", "last": "3520", "day_high": "3522", "day_low": "3500", "bid1": "3519", "ask1": "3520", "tick_size": "1", "lower_limit": "3200", "upper_limit": "3800"}],
+                                    "ticks": [
+                                        {
+                                            "native_time": t_utc,
+                                            "candle_id": "2026-12-18 10:00",
+                                            "last": "3520",
+                                            "day_high": "3522",
+                                            "day_low": "3500",
+                                            "bid1": "3519",
+                                            "ask1": "3520",
+                                            "tick_size": "1",
+                                            "lower_limit": "3200",
+                                            "upper_limit": "3800",
+                                        }
+                                    ],
                                     "opening_session": True,
                                     "session_open": "2026-12-18T01:00:00Z",
                                     "session_close": "2026-12-18T07:00:00Z",
@@ -1955,11 +2082,46 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "protect_keep_ratio": 0.5,
             },
             steps=[
-                {"bj_iso": "2026-12-18T09:02:00+08:00", "candle_id": "2026-12-18 09:02", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T09:06:00+08:00", "candle_id": "2026-12-18 09:06", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3545, "day_high": 3545, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T09:12:00+08:00", "candle_id": "2026-12-18 09:12", "last": 3534, "day_high": 3545, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T14:52:00+08:00", "candle_id": "2026-12-18 14:52", "last": 3520, "day_high": 3545, "day_low": 3500, "session": day1},
+                {
+                    "bj_iso": "2026-12-18T09:02:00+08:00",
+                    "candle_id": "2026-12-18 09:02",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:06:00+08:00",
+                    "candle_id": "2026-12-18 09:06",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:10:00+08:00",
+                    "candle_id": "2026-12-18 09:10",
+                    "last": 3545,
+                    "day_high": 3545,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:12:00+08:00",
+                    "candle_id": "2026-12-18 09:12",
+                    "last": 3534,
+                    "day_high": 3545,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T14:52:00+08:00",
+                    "candle_id": "2026-12-18 14:52",
+                    "last": 3520,
+                    "day_high": 3545,
+                    "day_low": 3500,
+                    "session": day1,
+                },
             ],
         )
         self.assertEqual(
@@ -1982,9 +2144,32 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "chase_window_minutes": 1,
             },
             steps=[
-                {"bj_iso": "2026-12-18T09:00:10+08:00", "candle_id": "2026-12-18 09:00", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T09:00:20+08:00", "candle_id": "2026-12-18 09:00", "last": 3520, "day_high": 3522, "day_low": 3500, "open": 3525, "session": day1},
-                {"bj_iso": "2026-12-18T09:00:40+08:00", "candle_id": "2026-12-18 09:01", "last": 3520, "day_high": 3522, "day_low": 3500, "open": 3520, "session": day1},
+                {
+                    "bj_iso": "2026-12-18T09:00:10+08:00",
+                    "candle_id": "2026-12-18 09:00",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:00:20+08:00",
+                    "candle_id": "2026-12-18 09:00",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "open": 3525,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:00:40+08:00",
+                    "candle_id": "2026-12-18 09:01",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "open": 3520,
+                    "session": day1,
+                },
             ],
         )
         self.assertEqual(
@@ -2000,7 +2185,15 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             trading_day="2026-12-18",
             trade_overrides={"min_days_to_expiry": 5},
             steps=[
-                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3520, "day_high": 3522, "day_low": 3500, "days_to_expiry": 3, "session": day1},
+                {
+                    "bj_iso": "2026-12-18T09:10:00+08:00",
+                    "candle_id": "2026-12-18 09:10",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "days_to_expiry": 3,
+                    "session": day1,
+                },
             ],
         )
         self.assertEqual(res_exp_block["reasons"], ["EXPIRY_ENTRY_BLOCK"])
@@ -2012,7 +2205,15 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             trading_day="2026-12-18",
             trade_overrides={"min_days_to_expiry": 5},
             steps=[
-                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3520, "day_high": 3522, "day_low": 3500, "days_to_expiry": 10, "session": day1},
+                {
+                    "bj_iso": "2026-12-18T09:10:00+08:00",
+                    "candle_id": "2026-12-18 09:10",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "days_to_expiry": 10,
+                    "session": day1,
+                },
             ],
         )
         self.assertEqual(res_exp_allow["reasons"], ["NORMAL_ENTRY"])
@@ -2030,11 +2231,46 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "stop_day_on_trailing": True,
             },
             steps=[
-                {"bj_iso": "2026-12-18T09:10:00+08:00", "candle_id": "2026-12-18 09:10", "last": 3520, "day_high": 3522, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T09:11:00+08:00", "candle_id": "2026-12-18 09:11", "last": 3545, "day_high": 3545, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T09:12:00+08:00", "candle_id": "2026-12-18 09:12", "last": 3541, "day_high": 3545, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-18T09:15:00+08:00", "candle_id": "2026-12-18 09:15", "last": 3520, "day_high": 3545, "day_low": 3500, "session": day1},
-                {"bj_iso": "2026-12-21T09:10:00+08:00", "candle_id": "2026-12-21 09:10", "last": 3620, "day_high": 3622, "day_low": 3600, "session": day2},
+                {
+                    "bj_iso": "2026-12-18T09:10:00+08:00",
+                    "candle_id": "2026-12-18 09:10",
+                    "last": 3520,
+                    "day_high": 3522,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:11:00+08:00",
+                    "candle_id": "2026-12-18 09:11",
+                    "last": 3545,
+                    "day_high": 3545,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:12:00+08:00",
+                    "candle_id": "2026-12-18 09:12",
+                    "last": 3541,
+                    "day_high": 3545,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-18T09:15:00+08:00",
+                    "candle_id": "2026-12-18 09:15",
+                    "last": 3520,
+                    "day_high": 3545,
+                    "day_low": 3500,
+                    "session": day1,
+                },
+                {
+                    "bj_iso": "2026-12-21T09:10:00+08:00",
+                    "candle_id": "2026-12-21 09:10",
+                    "last": 3620,
+                    "day_high": 3622,
+                    "day_low": 3600,
+                    "session": day2,
+                },
             ],
         )
         self.assertEqual(
@@ -2182,32 +2418,88 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             {
                 "bj_time": datetime(2026, 12, 18, 9, 0, 20, tzinfo=_BJ),
                 "quotes": {
-                    "SHFE.rb2701": {"last": 3520, "high": 3522, "low": 3500, "open": 3525, "low_lim": 3200, "up_lim": 3800},
-                    "CFFEX.IF2701": {"last": 4005, "high": 4008, "low": 4000, "open": 4002, "low_lim": 3600, "up_lim": 4400},
+                    "SHFE.rb2701": {
+                        "last": 3520,
+                        "high": 3522,
+                        "low": 3500,
+                        "open": 3525,
+                        "low_lim": 3200,
+                        "up_lim": 3800,
+                    },
+                    "CFFEX.IF2701": {
+                        "last": 4005,
+                        "high": 4008,
+                        "low": 4000,
+                        "open": 4002,
+                        "low_lim": 3600,
+                        "up_lim": 4400,
+                    },
                     "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
                 },
             },
             {
                 "bj_time": datetime(2026, 12, 18, 9, 35, 0, tzinfo=_BJ),
                 "quotes": {
-                    "SHFE.rb2701": {"last": 3520, "high": 3522, "low": 3500, "open": 3520, "low_lim": 3200, "up_lim": 3800},
-                    "CFFEX.IF2701": {"last": 4015, "high": 4016, "low": 4000, "open": 4015, "low_lim": 3600, "up_lim": 4400},
+                    "SHFE.rb2701": {
+                        "last": 3520,
+                        "high": 3522,
+                        "low": 3500,
+                        "open": 3520,
+                        "low_lim": 3200,
+                        "up_lim": 3800,
+                    },
+                    "CFFEX.IF2701": {
+                        "last": 4015,
+                        "high": 4016,
+                        "low": 4000,
+                        "open": 4015,
+                        "low_lim": 3600,
+                        "up_lim": 4400,
+                    },
                     "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
                 },
             },
             {
                 "bj_time": datetime(2026, 12, 18, 9, 36, 0, tzinfo=_BJ),
                 "quotes": {
-                    "SHFE.rb2701": {"last": 3542, "high": 3542, "low": 3500, "open": 3520, "low_lim": 3200, "up_lim": 3800},
-                    "CFFEX.IF2701": {"last": 4005, "high": 4016, "low": 4000, "open": 4015, "low_lim": 3600, "up_lim": 4400},
+                    "SHFE.rb2701": {
+                        "last": 3542,
+                        "high": 3542,
+                        "low": 3500,
+                        "open": 3520,
+                        "low_lim": 3200,
+                        "up_lim": 3800,
+                    },
+                    "CFFEX.IF2701": {
+                        "last": 4005,
+                        "high": 4016,
+                        "low": 4000,
+                        "open": 4015,
+                        "low_lim": 3600,
+                        "up_lim": 4400,
+                    },
                     "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
                 },
             },
             {
                 "bj_time": datetime(2026, 12, 18, 9, 37, 0, tzinfo=_BJ),
                 "quotes": {
-                    "SHFE.rb2701": {"last": 3560, "high": 3560, "low": 3500, "open": 3520, "low_lim": 3200, "up_lim": 3800},
-                    "CFFEX.IF2701": {"last": 4008, "high": 4016, "low": 4000, "open": 4015, "low_lim": 3600, "up_lim": 4400},
+                    "SHFE.rb2701": {
+                        "last": 3560,
+                        "high": 3560,
+                        "low": 3500,
+                        "open": 3520,
+                        "low_lim": 3200,
+                        "up_lim": 3800,
+                    },
+                    "CFFEX.IF2701": {
+                        "last": 4008,
+                        "high": 4016,
+                        "low": 4000,
+                        "open": 4015,
+                        "low_lim": 3600,
+                        "up_lim": 4400,
+                    },
                     "DCE.i2701": {"last": 810, "high": 812, "low": 800, "open": 810, "low_lim": 720, "up_lim": 880},
                 },
             },
@@ -2358,13 +2650,22 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                     if any(r == "PROTECTION_EXIT_SYNCHRONIZED" for r in dec_by_cid.values()):
                         ot_seq += 1
                         postsync = session.apply_round(
-                            ot_frame | {"id": f"mr-{ot_seq}-postsync", "sequence": ot_seq, "monotonic_ms": ot_seq * 1000, "native": []}
+                            ot_frame
+                            | {
+                                "id": f"mr-{ot_seq}-postsync",
+                                "sequence": ot_seq,
+                                "monotonic_ms": ot_seq * 1000,
+                                "native": [],
+                            }
                         )
                         post_dec = {d["contract_id"]: d["reason"] for d in postsync["decisions"] if "contract_id" in d}
                         for cid in tick_sizes:
                             if dec_by_cid[cid] == "PROTECTION_EXIT_SYNCHRONIZED":
                                 dec_by_cid[cid] = post_dec[cid]
-                        receipt = {"decisions": receipt["decisions"] + postsync["decisions"], "effects": receipt["effects"] + postsync["effects"]}
+                        receipt = {
+                            "decisions": receipt["decisions"] + postsync["decisions"],
+                            "effects": receipt["effects"] + postsync["effects"],
+                        }
                     for cid in tick_sizes:
                         ot_reasons_by_cid[cid].append(dec_by_cid[cid])
 

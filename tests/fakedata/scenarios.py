@@ -92,7 +92,9 @@ class ScenarioResult:
         return asdict(self)
 
 
-def _symbol_spec_from_meta(meta: dict[str, Any], *, open_offset: str = "10", stop_offset: str = "10", profit_offset: str = "20") -> dict[str, Any]:
+def _symbol_spec_from_meta(
+    meta: dict[str, Any], *, open_offset: str = "10", stop_offset: str = "10", profit_offset: str = "20"
+) -> dict[str, Any]:
     cid = meta["contract_id"]
     return {
         "name": cid.split(".")[-1],
@@ -179,7 +181,9 @@ def _run_fd02_microstructure_regimes(tmp_dir: Path) -> ScenarioResult:
     batches = load_fixture_batches(db_path, contracts=chosen, max_ticks_per_symbol=0, stride=5)
     assert batches, "generated microstructure fixture produced no batches"
 
-    specs = [_symbol_spec_from_meta(instruments[c], open_offset="5", stop_offset="5", profit_offset="15") for c in chosen]
+    specs = [
+        _symbol_spec_from_meta(instruments[c], open_offset="5", stop_offset="5", profit_offset="15") for c in chosen
+    ]
     bridge = FaultMockBridge()
     bridge.connect()
     feed = SQLiteReplayFeed(batches)
@@ -254,12 +258,16 @@ def _run_fd03_read_timeout_no_unknown(tmp_dir: Path) -> ScenarioResult:
     class _StaticFeed:
         def start(self, contracts):
             _ = contracts
+
         def poll_supervision(self):
             return None
+
         def drain_snapshots(self):
             return [quote]
+
         def status(self):
             return {"state": "CONNECTED"}
+
         def close(self):
             return None
 
@@ -634,7 +642,9 @@ def _run_fd08_night_cross_midnight_and_restart(tmp_dir: Path) -> ScenarioResult:
     )
 
 
-def run_all_scenarios(fixture_db: Path | None = None, *, seed: int = 20261219, minutes: int = 15) -> list[ScenarioResult]:
+def run_all_scenarios(
+    fixture_db: Path | None = None, *, seed: int = 20261219, minutes: int = 15
+) -> list[ScenarioResult]:
     """Run all FD-01..FD-08 scenarios in an isolated temporary directory."""
     with tempfile.TemporaryDirectory(prefix="wh_fakedata_") as td:
         tmp_dir = Path(td)

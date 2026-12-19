@@ -50,6 +50,7 @@ class WorkbenchIntegrationTests(unittest.TestCase):
         cfg_path = Path(__file__).resolve().parents[2] / "config" / "runtime.json"
         base_cfg = load_app_config(cfg_path).config
         import tempfile
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_cfg = Path(tmpdir) / "symbols_sim.json"
             tmp_cfg.write_text(json.dumps(base_cfg, ensure_ascii=False), encoding="utf-8")

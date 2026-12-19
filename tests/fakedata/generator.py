@@ -109,13 +109,93 @@ class FakeContractSpec:
 
 
 FULL_MARKET_CONTRACTS: tuple[FakeContractSpec, ...] = (
-    FakeContractSpec("SHFE.ag2702", "SHFE", "ag2702", Decimal("1"), "15", Decimal("7800"), 1, Decimal("0.06"), "2027-02-15", True, 2, 30),
-    FakeContractSpec("SHFE.rb2705", "SHFE", "rb2705", Decimal("1"), "10", Decimal("3500"), 1, Decimal("0.06"), "2027-05-15", True, 23, 0),
-    FakeContractSpec("DCE.p2701", "DCE", "p2701", Decimal("2"), "10", Decimal("9600"), 1, Decimal("0.06"), "2027-01-15", True, 23, 0),
-    FakeContractSpec("CZCE.OI701", "CZCE", "OI701", Decimal("1"), "10", Decimal("9100"), 1, Decimal("0.06"), "2027-01-15", True, 23, 0),
-    FakeContractSpec("CFFEX.IF2703", "CFFEX", "IF2703", Decimal("0.2"), "300", Decimal("3980.0"), 2, Decimal("0.10"), "2027-03-19", False, 0, 0),
-    FakeContractSpec("INE.sc2701", "INE", "sc2701", Decimal("0.1"), "1000", Decimal("540.0"), 1, Decimal("0.07"), "2027-01-15", True, 2, 30),
-    FakeContractSpec("GFEX.lc2701", "GFEX", "lc2701", Decimal("50"), "1", Decimal("76500"), 1, Decimal("0.07"), "2027-01-15", False, 0, 0),
+    FakeContractSpec(
+        "SHFE.ag2702",
+        "SHFE",
+        "ag2702",
+        Decimal("1"),
+        "15",
+        Decimal("7800"),
+        1,
+        Decimal("0.06"),
+        "2027-02-15",
+        True,
+        2,
+        30,
+    ),
+    FakeContractSpec(
+        "SHFE.rb2705",
+        "SHFE",
+        "rb2705",
+        Decimal("1"),
+        "10",
+        Decimal("3500"),
+        1,
+        Decimal("0.06"),
+        "2027-05-15",
+        True,
+        23,
+        0,
+    ),
+    FakeContractSpec(
+        "DCE.p2701", "DCE", "p2701", Decimal("2"), "10", Decimal("9600"), 1, Decimal("0.06"), "2027-01-15", True, 23, 0
+    ),
+    FakeContractSpec(
+        "CZCE.OI701",
+        "CZCE",
+        "OI701",
+        Decimal("1"),
+        "10",
+        Decimal("9100"),
+        1,
+        Decimal("0.06"),
+        "2027-01-15",
+        True,
+        23,
+        0,
+    ),
+    FakeContractSpec(
+        "CFFEX.IF2703",
+        "CFFEX",
+        "IF2703",
+        Decimal("0.2"),
+        "300",
+        Decimal("3980.0"),
+        2,
+        Decimal("0.10"),
+        "2027-03-19",
+        False,
+        0,
+        0,
+    ),
+    FakeContractSpec(
+        "INE.sc2701",
+        "INE",
+        "sc2701",
+        Decimal("0.1"),
+        "1000",
+        Decimal("540.0"),
+        1,
+        Decimal("0.07"),
+        "2027-01-15",
+        True,
+        2,
+        30,
+    ),
+    FakeContractSpec(
+        "GFEX.lc2701",
+        "GFEX",
+        "lc2701",
+        Decimal("50"),
+        "1",
+        Decimal("76500"),
+        1,
+        Decimal("0.07"),
+        "2027-01-15",
+        False,
+        0,
+        0,
+    ),
 )
 
 
@@ -352,9 +432,9 @@ def generate_fixture(
         if include_night_cross_midnight:
             night_specs = tuple(s for s in contracts if s.has_night)
             # Start 23:55 prev day -> cross midnight to 00:05 trading_day
-            night_start = datetime.combine(day_date - timedelta(days=1), datetime.min.time(), tzinfo=BEIJING_TZ).replace(
-                hour=23, minute=55, second=0
-            )
+            night_start = datetime.combine(
+                day_date - timedelta(days=1), datetime.min.time(), tzinfo=BEIJING_TZ
+            ).replace(hour=23, minute=55, second=0)
             night_rows, seq = _generate_ticks_for_window(
                 specs=night_specs,
                 trading_day=trading_day,

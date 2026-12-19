@@ -118,7 +118,11 @@ class OnlineTraderParityTests(unittest.TestCase):
     def test_session_window_and_scheduled_close(self) -> None:
         cffex_day = resolve_session_window("CFFEX.IF2612", datetime(2026, 12, 15, 14, 59, 50, tzinfo=_BJ))
         self.assertTrue(cffex_day.session_open.endswith("09:30:00+08:00"))
-        self.assertTrue(in_scheduled_close_window(cffex_day, datetime(2026, 12, 15, 14, 59, 50, tzinfo=_BJ), close_before_seconds=20))
+        self.assertTrue(
+            in_scheduled_close_window(
+                cffex_day, datetime(2026, 12, 15, 14, 59, 50, tzinfo=_BJ), close_before_seconds=20
+            )
+        )
 
         shfe_night = resolve_session_window("SHFE.ru2701", datetime(2026, 12, 15, 21, 5, 0, tzinfo=_BJ))
         self.assertEqual(shfe_night.trading_day, "2026-12-16")

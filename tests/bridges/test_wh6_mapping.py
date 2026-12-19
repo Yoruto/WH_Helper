@@ -49,9 +49,7 @@ class WH6BridgeMappingTests(unittest.TestCase):
     def test_normalize_positions_orders_trades(self) -> None:
         rev = {"IF2612": "CFFEX.IF2612"}
         positions = normalize_wh6_positions(
-            [
-                {"合约": "IF2612", "方向": "多", "总仓": "3", "今仓": "2", "昨仓": "1", "开仓均价": "3,980.2"}
-            ],
+            [{"合约": "IF2612", "方向": "多", "总仓": "3", "今仓": "2", "昨仓": "1", "开仓均价": "3,980.2"}],
             reverse_map=rev,
         )
         self.assertIsNotNone(positions)
@@ -127,6 +125,7 @@ class WH6BridgeMappingTests(unittest.TestCase):
             raise RuntimeError("stop")
 
         with patch.object(bridge, "_read_raw_account", side_effect=_fake_read_raw):
+
             def _worker():
                 try:
                     bridge.get_account()

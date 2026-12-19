@@ -167,9 +167,7 @@ def _bind_fake_ui(stack: ExitStack, executor: WH6Executor, ui: _FakeWH6UI) -> No
         if ui.on_trade_click is not None:
             ui.on_trade_click(ui, active_confirm)
             return
-        texts, buttons = (
-            ui.confirm_texts_queue.pop(0) if ui.confirm_texts_queue else ui.default_confirm_texts()
-        )
+        texts, buttons = ui.confirm_texts_queue.pop(0) if ui.confirm_texts_queue else ui.default_confirm_texts()
         dlg = DialogObservation(
             hwnd=8000 + ui.trade_btn_clicks,
             title=texts[0] if texts else "操作确认",
@@ -225,18 +223,39 @@ def _bind_fake_ui(stack: ExitStack, executor: WH6Executor, ui: _FakeWH6UI) -> No
     stack.enter_context(patch.object(executor, "_read_contract_edit_text", side_effect=lambda _h: ui.contract_edit))
     stack.enter_context(patch.object(executor, "_read_lots_edit_text", side_effect=lambda _h: ui.lots_edit))
     stack.enter_context(patch.object(executor, "_read_price_edit_text", side_effect=lambda _h, _m: ui.price_edit))
-    stack.enter_context(patch("bridges.wh6.executor._is_window_usable", side_effect=lambda h: ui.window_usable and h == ui.hwnd))
+    stack.enter_context(
+        patch("bridges.wh6.executor._is_window_usable", side_effect=lambda h: ui.window_usable and h == ui.hwnd)
+    )
     stack.enter_context(patch("bridges.wh6.executor._find_child_by_aid", return_value=7001))
     stack.enter_context(patch("bridges.wh6.executor._focus_child_by_click", side_effect=_focus_click))
     stack.enter_context(patch("bridges.wh6.executor._click_hwnd", side_effect=_click_hwnd))
     stack.enter_context(patch("bridges.wh6.executor._select_list_row", side_effect=_select_row))
     stack.enter_context(patch("bridges.wh6.executor._read_selected_list_row", side_effect=_read_sel_row))
     stack.enter_context(patch("bridges.wh6.executor.collect_dialogs", side_effect=lambda *a, **kw: list(ui.dialogs)))
-    stack.enter_context(patch("bridges.wh6.executor._read_dialog_texts", side_effect=lambda _h: (list(active_confirm["texts"]), dict(active_confirm["buttons"]))))
-    stack.enter_context(patch("bridges.wh6.executor.read_account_snapshot", side_effect=lambda *a, **kw: ui.make_snap()))
-    stack.enter_context(patch("bridges.wh6.executor.verify_simulation_process", side_effect=lambda *a, **kw: _fake_proc(ui.pid)))
-    stack.enter_context(patch("bridges.wh6.executor.win32gui.IsWindow", side_effect=lambda h: ui.confirm_dialog_visible if h == active_confirm["hwnd"] else True))
-    stack.enter_context(patch("bridges.wh6.executor.win32gui.IsWindowVisible", side_effect=lambda h: ui.confirm_dialog_visible if h == active_confirm["hwnd"] else True))
+    stack.enter_context(
+        patch(
+            "bridges.wh6.executor._read_dialog_texts",
+            side_effect=lambda _h: (list(active_confirm["texts"]), dict(active_confirm["buttons"])),
+        )
+    )
+    stack.enter_context(
+        patch("bridges.wh6.executor.read_account_snapshot", side_effect=lambda *a, **kw: ui.make_snap())
+    )
+    stack.enter_context(
+        patch("bridges.wh6.executor.verify_simulation_process", side_effect=lambda *a, **kw: _fake_proc(ui.pid))
+    )
+    stack.enter_context(
+        patch(
+            "bridges.wh6.executor.win32gui.IsWindow",
+            side_effect=lambda h: ui.confirm_dialog_visible if h == active_confirm["hwnd"] else True,
+        )
+    )
+    stack.enter_context(
+        patch(
+            "bridges.wh6.executor.win32gui.IsWindowVisible",
+            side_effect=lambda h: ui.confirm_dialog_visible if h == active_confirm["hwnd"] else True,
+        )
+    )
     stack.enter_context(patch("bridges.wh6.executor.time.sleep"))
 
 
@@ -405,9 +424,15 @@ class WH6OperationRecoveryMatrixTests(unittest.TestCase):
         set_data_calls: list = []
 
         class _FakeClipboard:
-            def OpenClipboard(self): pass
-            def CloseClipboard(self): pass
-            def EmptyClipboard(self): pass
+            def OpenClipboard(self):
+                pass
+
+            def CloseClipboard(self):
+                pass
+
+            def EmptyClipboard(self):
+                pass
+
             def SetClipboardData(self, fmt, data):
                 set_data_calls.append((fmt, data))
 
@@ -570,7 +595,9 @@ class WH6OperationRecoveryMatrixTests(unittest.TestCase):
         def _mismatch_and_unreadable(fake_ui: _FakeWH6UI, active_confirm: dict) -> None:
             texts = ["操作确认", "合约：IF2701", "买开", "手数：10手", "价格：3520.0"]
             buttons = {"确定": 9001, "取消": 9002}
-            dlg = DialogObservation(hwnd=8100, title="操作确认", class_name="#32770", body_texts=tuple(texts[1:]), buttons=buttons)
+            dlg = DialogObservation(
+                hwnd=8100, title="操作确认", class_name="#32770", body_texts=tuple(texts[1:]), buttons=buttons
+            )
             active_confirm.update(hwnd=dlg.hwnd, texts=texts, buttons=buttons)
             fake_ui.confirm_dialog_visible = True
             fake_ui.dialogs.append(dlg)
@@ -620,9 +647,7 @@ class WH6OperationRecoveryMatrixTests(unittest.TestCase):
         intent = WH6OrderIntent(contract="IF2701", action="BUY_OPEN", lots=1, price_mode="LIMIT", price="3520.0")
         with ExitStack() as stack:
             _bind_fake_ui(stack, executor, ui)
-            stack.enter_context(
-                patch.object(executor, "set_lots", side_effect=WH6SafetyError("持续焦点丢失"))
-            )
+            stack.enter_context(patch.object(executor, "set_lots", side_effect=WH6SafetyError("持续焦点丢失")))
             res = executor.submit_order(intent)
         self.assertFalse(res.ok)
         self.assertTrue(res.definitely_not_sent)
@@ -722,7 +747,15 @@ class WH6OperationRecoveryMatrixTests(unittest.TestCase):
             patch(
                 "bridges.wh6.executor.collect_dialogs",
                 side_effect=[
-                    [DialogObservation(hwnd=8801, title="撤单确认", class_name="#32770", body_texts=("合同号：ORD-PART",), buttons={"确定": 9101, "取消": 9102})],
+                    [
+                        DialogObservation(
+                            hwnd=8801,
+                            title="撤单确认",
+                            class_name="#32770",
+                            body_texts=("合同号：ORD-PART",),
+                            buttons={"确定": 9101, "取消": 9102},
+                        )
+                    ],
                     [],
                 ],
             ),
@@ -869,8 +902,26 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
             risk_ratio=Decimal("0.15"),
             positions=[],
             orders=[
-                NormOrder(order_id="HIST-01", contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=0, status=OrderStatus.SUBMITTED, price=Decimal("3520.0")),
-                NormOrder(order_id="LATE-99", contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, filled_quantity=0, status=OrderStatus.SUBMITTED, price=Decimal("3520.0")),
+                NormOrder(
+                    order_id="HIST-01",
+                    contract="CFFEX.IF2701",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    filled_quantity=0,
+                    status=OrderStatus.SUBMITTED,
+                    price=Decimal("3520.0"),
+                ),
+                NormOrder(
+                    order_id="LATE-99",
+                    contract="CFFEX.IF2701",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    filled_quantity=0,
+                    status=OrderStatus.SUBMITTED,
+                    price=Decimal("3520.0"),
+                ),
             ],
         )
         reconcile_symbol_state(st, "CFFEX.IF2701", late_snap, trading_day="2026-12-18")
@@ -888,7 +939,12 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         clock2 = {"t": 0.0}
         with ExitStack() as stack:
             _bind_fake_ui(stack, bridge2._executor, ui_s07)
-            stack.enter_context(patch("bridges.wh6.executor.time.sleep", side_effect=lambda dt=0.0: clock2.__setitem__("t", clock2["t"] + max(0.5, float(dt)))))
+            stack.enter_context(
+                patch(
+                    "bridges.wh6.executor.time.sleep",
+                    side_effect=lambda dt=0.0: clock2.__setitem__("t", clock2["t"] + max(0.5, float(dt))),
+                )
+            )
             stack.enter_context(patch("bridges.wh6.executor.time.monotonic", side_effect=lambda: clock2["t"]))
             res_s07 = bridge2.submit_order(intent)
         self.assertFalse(res_s07.ok)
@@ -913,7 +969,12 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
             # Keep dialog visible even after cancel clicked
             stack.enter_context(patch("bridges.wh6.executor.win32gui.IsWindowVisible", return_value=True))
             stack.enter_context(patch("bridges.wh6.executor.win32gui.IsWindow", return_value=True))
-            stack.enter_context(patch("bridges.wh6.executor.time.sleep", side_effect=lambda dt=0.0: clock.__setitem__("t", clock["t"] + 0.5)))
+            stack.enter_context(
+                patch(
+                    "bridges.wh6.executor.time.sleep",
+                    side_effect=lambda dt=0.0: clock.__setitem__("t", clock["t"] + 0.5),
+                )
+            )
             stack.enter_context(patch("bridges.wh6.executor.time.monotonic", side_effect=lambda: clock["t"]))
             res = executor_stuck.submit_order(intent, before_send_boundary=lambda b: callbacks.append(b))
         self.assertFalse(res.ok)
@@ -940,7 +1001,14 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
                     ui_late.confirm_dialog_visible = False
                     ui_late.dialogs.clear()
                     ui_late.orders.append(
-                        {"合同号": "ORD-LATE-7", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "全挂"}
+                        {
+                            "合同号": "ORD-LATE-7",
+                            "合约": "IF2701",
+                            "买卖": "买",
+                            "开平": "开",
+                            "委托量": "1",
+                            "状态": "全挂",
+                        }
                     )
 
             stack.enter_context(patch("bridges.wh6.executor._click_hwnd", side_effect=_cancel_adds_late_order))
@@ -960,12 +1028,16 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
             panel_contract="IF2701",
             lots_edit="2",
             price_edit="3520.0",
-            orders=[{"合同号": "HIST-OLD", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"}],
+            orders=[
+                {"合同号": "HIST-OLD", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"}
+            ],
         )
-        ui_amb.on_confirm_click = lambda u: u.orders.extend([
-            {"合同号": "NEW-1", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"},
-            {"合同号": "NEW-2", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"},
-        ])
+        ui_amb.on_confirm_click = lambda u: u.orders.extend(
+            [
+                {"合同号": "NEW-1", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"},
+                {"合同号": "NEW-2", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "全挂"},
+            ]
+        )
         ex_amb = WH6Executor(pid=5001)
         with ExitStack() as stack:
             _bind_fake_ui(stack, ex_amb, ui_amb)
@@ -977,7 +1049,15 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         # (b) Explicit rejection without 合同号 -> REJECTED
         ui_rej = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="2", price_edit="3520.0")
         ui_rej.on_confirm_click = lambda u: u.orders.append(
-            {"合同号": "", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "2", "状态": "废单", "状态说明": "资金不足"}
+            {
+                "合同号": "",
+                "合约": "IF2701",
+                "买卖": "买",
+                "开平": "开",
+                "委托量": "2",
+                "状态": "废单",
+                "状态说明": "资金不足",
+            }
         )
         ex_rej = WH6Executor(pid=5001)
         with ExitStack() as stack:
@@ -1038,13 +1118,26 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
             patch("bridges.wh6.executor._click_hwnd"),
             patch(
                 "bridges.wh6.executor.collect_dialogs",
-                return_value=[DialogObservation(hwnd=8801, title="撤单确认", class_name="#32770", body_texts=("合同号：WRONG-2",), buttons={"确定": 9101, "取消": 9102})],
+                return_value=[
+                    DialogObservation(
+                        hwnd=8801,
+                        title="撤单确认",
+                        class_name="#32770",
+                        body_texts=("合同号：WRONG-2",),
+                        buttons={"确定": 9101, "取消": 9102},
+                    )
+                ],
             ),
-            patch("bridges.wh6.executor._read_dialog_texts", return_value=(["撤单确认", "合同号：WRONG-2"], {"确定": 9101, "取消": 9102})),
+            patch(
+                "bridges.wh6.executor._read_dialog_texts",
+                return_value=(["撤单确认", "合同号：WRONG-2"], {"确定": 9101, "取消": 9102}),
+            ),
             patch("bridges.wh6.executor.win32gui.IsWindow", return_value=True),
             patch("bridges.wh6.executor.win32gui.IsWindowVisible", return_value=True),
             patch("bridges.wh6.executor.read_account_snapshot", return_value=snap_live),
-            patch("bridges.wh6.executor.time.sleep", side_effect=lambda dt=0.0: clock.__setitem__("t", clock["t"] + 0.5)),
+            patch(
+                "bridges.wh6.executor.time.sleep", side_effect=lambda dt=0.0: clock.__setitem__("t", clock["t"] + 0.5)
+            ),
             patch("bridges.wh6.executor.time.monotonic", side_effect=lambda: clock["t"]),
         ):
             res_stuck = bridge.cancel_order("ORD-1")
@@ -1061,6 +1154,7 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         assert bridge_exc._executor is not None
         with patch.object(bridge_exc._executor, "cancel_order", side_effect=WH6SafetyError("boom", send_possible=True)):
             from contracts import BridgeError
+
             with self.assertRaises(BridgeError) as exc_ctx:
                 bridge_exc.cancel_order("ORD-1")
         self.assertTrue(exc_ctx.exception.send_possible)
@@ -1073,10 +1167,19 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         bridge_req._bind_process(_fake_proc(5001))
         assert bridge_req._executor is not None
         from bridges.wh6.executor import ExecutionResult as WH6ExecRes
+
         with patch.object(
             bridge_req._executor,
             "cancel_order",
-            return_value=WH6ExecRes(False, False, "CANCEL_REQUESTED", ["撤单确认"], reconciled_status="未成交", filled_quantity=0, send_possible=True),
+            return_value=WH6ExecRes(
+                False,
+                False,
+                "CANCEL_REQUESTED",
+                ["撤单确认"],
+                reconciled_status="未成交",
+                filled_quantity=0,
+                send_possible=True,
+            ),
         ):
             res_req = bridge_req.cancel_order("ORD-1")
         self.assertFalse(res_req.ok)
@@ -1264,7 +1367,9 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         bridge = WH6Bridge(pid=5001, auto_start_watchdog=False)
         bridge._bind_process(_fake_proc(5001))
         assert bridge._executor is not None
-        intent = OrderIntent(contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, price_type="LIMIT", price="3520.0")
+        intent = OrderIntent(
+            contract="CFFEX.IF2701", side="BUY", offset="OPEN", quantity=1, price_type="LIMIT", price="3520.0"
+        )
         with ExitStack() as stack:
             _bind_fake_ui(stack, bridge._executor, ui)
             res = bridge.submit_order(intent)

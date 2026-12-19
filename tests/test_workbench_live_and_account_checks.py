@@ -320,9 +320,7 @@ class WorkbenchScalingLiveAndAccountCheckTests(unittest.TestCase):
                 top = win.findChild(QWidget, "workspaceTop")
                 assert top is not None
                 width_before = top.minimumSizeHint().width()
-                win._on_account_refresh_failed(
-                    "未找到运行中的 mytrader_wh.exe 进程 — " + ("超长错误详情" * 20)
-                )
+                win._on_account_refresh_failed("未找到运行中的 mytrader_wh.exe 进程 — " + ("超长错误详情" * 20))
                 app.processEvents()
                 width_after = top.minimumSizeHint().width()
                 self.assertEqual(width_after, width_before)

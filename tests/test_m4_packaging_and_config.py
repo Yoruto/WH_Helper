@@ -210,11 +210,17 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_file = Path(tmp) / "report.json"
             with patch.object(sys, "stdout", None):
-                entry_mod._emit_cli_json({"ok": True, "mode": "explicit"}, output_path=str(out_file), default_filename="verify_runtime_report.json")
+                entry_mod._emit_cli_json(
+                    {"ok": True, "mode": "explicit"},
+                    output_path=str(out_file),
+                    default_filename="verify_runtime_report.json",
+                )
             self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["mode"], "explicit")
 
             with patch.dict(os.environ, {"WH_HELPER_ROOT": tmp}), patch.object(sys, "stdout", None):
-                entry_mod._emit_cli_json({"ok": True, "mode": "fallback"}, output_path=None, default_filename="verify_runtime_report.json")
+                entry_mod._emit_cli_json(
+                    {"ok": True, "mode": "fallback"}, output_path=None, default_filename="verify_runtime_report.json"
+                )
             fallback_file = Path(tmp) / ".local" / "verify_runtime_report.json"
             self.assertTrue(fallback_file.is_file())
             self.assertEqual(json.loads(fallback_file.read_text(encoding="utf-8"))["mode"], "fallback")

@@ -168,9 +168,7 @@ class Fix04UnifiedOrderStatusParsingTests(unittest.TestCase):
                     patch("bridges.wh6.executor.time.sleep"),
                     patch("bridges.wh6.executor.time.monotonic", side_effect=[0.0, 0.2, 2.0]),
                 ):
-                    res = executor._reconcile_cancel_status(
-                        1001, 2000, "C-1", texts=[], dry_run=False, timeout=1.0
-                    )
+                    res = executor._reconcile_cancel_status(1001, 2000, "C-1", texts=[], dry_run=False, timeout=1.0)
                 self.assertFalse(res.ok)
                 self.assertEqual(res.reason, "CANCEL_REQUESTED")
                 self.assertEqual(res.filled_quantity, expected_qty)
@@ -197,9 +195,7 @@ class Fix04UnifiedOrderStatusParsingTests(unittest.TestCase):
                     patch("bridges.wh6.executor.read_account_snapshot", return_value=snap),
                     patch("bridges.wh6.executor.time.sleep"),
                 ):
-                    res = executor._reconcile_cancel_status(
-                        1001, 2000, "C-2", texts=[], dry_run=False, timeout=1.0
-                    )
+                    res = executor._reconcile_cancel_status(1001, 2000, "C-2", texts=[], dry_run=False, timeout=1.0)
                 self.assertEqual(res.ok, exp_ok)
                 self.assertTrue(res.reason.startswith(exp_reason_prefix), res.reason)
                 self.assertEqual(res.filled_quantity, exp_qty)
@@ -602,7 +598,9 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
             st,
             "SHFE.rb2701",
             self._acct(
-                positions=[Position(contract="SHFE.rb2701", direction="LONG", today_qty=3, yesterday_qty=0, total_qty=3)],
+                positions=[
+                    Position(contract="SHFE.rb2701", direction="LONG", today_qty=3, yesterday_qty=0, total_qty=3)
+                ],
                 orders=[terminal_order],
             ),
             trading_day="2026-12-18",
@@ -752,7 +750,9 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
         for exit_price, expected_reason in ((3489.0, "STOP_LOSS"), (3531.0, "TAKE_PROFIT")):
             with self.subTest(expected_reason=expected_reason):
                 st = default_symbol_state()
-                self._seed_production_pending_open(st, qty=3, order_id=f"ORD-{expected_reason}", theory="3500", stop="10", profit="30")
+                self._seed_production_pending_open(
+                    st, qty=3, order_id=f"ORD-{expected_reason}", theory="3500", stop="10", profit="30"
+                )
                 bridge = _ScriptedCancelBridge(
                     [
                         ExecutionResult(
@@ -1578,7 +1578,9 @@ class Fix05TradingDayAndCalendarTests(unittest.TestCase):
         self.assertTrue(sw.from_calendar)
         self.assertTrue(sw.is_break)
         self.assertFalse(sw.trading_day_confirmed)
-        self.assertIn(sw.calendar_status, {"CONTRACT_COVERAGE_UNKNOWN", "CALENDAR_COVERAGE_UNKNOWN", "CALENDAR_INCOMPLETE"})
+        self.assertIn(
+            sw.calendar_status, {"CONTRACT_COVERAGE_UNKNOWN", "CALENDAR_COVERAGE_UNKNOWN", "CALENDAR_INCOMPLETE"}
+        )
 
         bridge = MockBridge(auto_fill=True)
         bridge.connect()

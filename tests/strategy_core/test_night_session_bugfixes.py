@@ -333,9 +333,10 @@ class NightSessionBugfixTests(unittest.TestCase):
     def test_wh6_click_hwnd_uses_async_post_message(self) -> None:
         from bridges.wh6 import executor as wh6_exec
 
-        with patch.object(wh6_exec.win32gui, "PostMessage") as mock_post, patch.object(
-            wh6_exec.win32gui, "SendMessage"
-        ) as mock_send:
+        with (
+            patch.object(wh6_exec.win32gui, "PostMessage") as mock_post,
+            patch.object(wh6_exec.win32gui, "SendMessage") as mock_send,
+        ):
             wh6_exec._click_hwnd(12345)
             mock_post.assert_called_once_with(12345, wh6_exec.win32con.BM_CLICK, 0, 0)
             mock_send.assert_not_called()
@@ -426,9 +427,7 @@ class NightSessionBugfixTests(unittest.TestCase):
             equity=Decimal("920000"),
             available=Decimal("800000"),
             risk_ratio=Decimal("0.1"),
-            positions=[
-                Position(contract="CZCE.MA705", direction="LONG", total_qty=1, today_qty=1, yesterday_qty=0)
-            ],
+            positions=[Position(contract="CZCE.MA705", direction="LONG", total_qty=1, today_qty=1, yesterday_qty=0)],
             orders=[],
         )
         spec = {
@@ -488,11 +487,13 @@ class NightSessionBugfixTests(unittest.TestCase):
         from bridges.wh6 import window as wh6_win
 
         fake_info = SimpleNamespace(pid=22016, main_hwnd=99999)
-        with patch.object(wh6_win, "verify_simulation_process", return_value=fake_info), patch.object(
-            wh6_win, "find_account_window", side_effect=[None, 134198]
-        ), patch.object(wh6_win, "restore_and_focus") as mock_restore, patch.object(
-            wh6_win.win32api, "keybd_event"
-        ) as mock_keybd, patch.object(wh6_win.time, "sleep"):
+        with (
+            patch.object(wh6_win, "verify_simulation_process", return_value=fake_info),
+            patch.object(wh6_win, "find_account_window", side_effect=[None, 134198]),
+            patch.object(wh6_win, "restore_and_focus") as mock_restore,
+            patch.object(wh6_win.win32api, "keybd_event") as mock_keybd,
+            patch.object(wh6_win.time, "sleep"),
+        ):
             hwnd = wh6_win.ensure_account_window(22016, open_if_missing=True)
             self.assertEqual(hwnd, 134198)
             mock_restore.assert_called_once_with(99999)
