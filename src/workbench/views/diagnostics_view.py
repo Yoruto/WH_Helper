@@ -156,7 +156,9 @@ class DiagnosticsSectionView(QTabWidget):
         self.dingtalk_webhook.setText(str(values.get("webhook", "")))
         self.dingtalk_secret.setText(str(values.get("secret", "")))
         self.dingtalk_mobiles.setText(str(values.get("mobiles", "")))
-        self.dingtalk_throttle.setValue(int(values.get("throttle_seconds", 10)))
+        raw_throttle = values.get("throttle_seconds", 10)
+        throttle = int(raw_throttle) if isinstance(raw_throttle, (int, float, str)) else 10
+        self.dingtalk_throttle.setValue(throttle)
 
     def set_dingtalk_status(self, text: str) -> None:
         self.dingtalk_status_label.setText(text)

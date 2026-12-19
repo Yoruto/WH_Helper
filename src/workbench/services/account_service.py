@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from contracts import (
@@ -12,6 +13,7 @@ from contracts import (
     BridgeStatus,
     LaunchableBridge,
     OrderIntent,
+    Side,
     TradingBridge,
     WatchlistBridge,
 )
@@ -93,11 +95,7 @@ def evaluate_account_connection(
     acct_win_open = True
     acct_win_min = False
     if snapshot is not None:
-        funds_ok = (
-            snapshot.equity is not None
-            and snapshot.available is not None
-            and snapshot.risk_ratio is not None
-        )
+        funds_ok = snapshot.equity is not None and snapshot.available is not None and snapshot.risk_ratio is not None
         pos_ok = snapshot.positions is not None
         ord_ok = snapshot.orders is not None
         acct_win_open = bool(snapshot.extra.get("account_window_open", True))
@@ -357,7 +355,7 @@ class AccountService:
                 message="策略运行期间禁止通过工作台直接手工平仓，请先停止策略。",
                 log_line="[WARN] 策略运行期间已拦截手工平仓操作，请先停止策略",
             )
-        side = "SELL" if direction == "LONG" else "BUY"
+        side: Side = "SELL" if direction == "LONG" else "BUY"
         try:
             res = self.bridge.submit_order(
                 OrderIntent(
@@ -447,12 +445,13 @@ class AccountService:
 
     def ensure_wh6_account_window_if_applicable(self, *, timeout: float = 6.0) -> ActionResult | None:
         """Open WH6 account window when auto-starting against a live WH6 bridge."""
-        if self.bridge.get_status().bridge_name != "wh6" or not getattr(self.bridge, "pid", None):
+        pid = getattr(self.bridge, "pid", None)
+        if self.bridge.get_status().bridge_name != "wh6" or not pid:
             return None
         try:
             from bridges.wh6.window import ensure_account_window
 
-            ensure_account_window(self.bridge.pid, open_if_missing=True, timeout=timeout)
+            ensure_account_window(pid, open_if_missing=True, timeout=timeout)
             return ActionResult(ok=True)
         except Exception as exc:
             return ActionResult(

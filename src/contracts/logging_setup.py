@@ -100,15 +100,17 @@ def _install_crash_hooks(logger: logging.Logger) -> None:
     sys.excepthook = _sys_hook
 
     if _orig_threading_excepthook is not None:
+
         def _thread_hook(args: threading.ExceptHookArgs) -> None:
             if args.exc_type is SystemExit:
                 return
             thread_name = args.thread.name if args.thread is not None else "unknown"
             try:
+                exc_info = (args.exc_type, args.exc_value, args.exc_traceback) if args.exc_value is not None else None
                 logger.critical(
                     "Unhandled exception in thread %s",
                     thread_name,
-                    exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+                    exc_info=exc_info,
                 )
             except Exception:
                 pass
@@ -132,11 +134,7 @@ def configure_runtime_logging(
     resolved_log.parent.mkdir(parents=True, exist_ok=True)
     handler_key = f"{logger_name}:{resolved_log}"
 
-    resolved_level = (
-        getattr(logging, str(level).upper(), logging.INFO)
-        if isinstance(level, str)
-        else int(level)
-    )
+    resolved_level = getattr(logging, str(level).upper(), logging.INFO) if isinstance(level, str) else int(level)
 
     logger = logging.getLogger(logger_name)
     logger.setLevel(resolved_level)
@@ -181,10 +179,7 @@ def configure_runtime_logging(
 def close_runtime_logging(logger_name: str | None = None) -> None:
     """Flush and detach managed rotating handlers (primarily for tests/clean shutdown)."""
     with _configured_lock:
-        keys = [
-            k for k in _configured_handlers
-            if logger_name is None or k.startswith(f"{logger_name}:")
-        ]
+        keys = [k for k in _configured_handlers if logger_name is None or k.startswith(f"{logger_name}:")]
         for key in keys:
             name = key.split(":", 1)[0]
             handler = _configured_handlers.pop(key)

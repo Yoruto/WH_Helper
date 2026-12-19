@@ -44,9 +44,7 @@ def build_lock_identity(
     """Derive a deterministic lock identity from app_root and resolved state_file."""
     resolved_state = Path(state_file).expanduser().resolve(strict=False)
     resolved_root = (
-        Path(app_root_dir).expanduser().resolve(strict=False)
-        if app_root_dir is not None
-        else resolved_state.parent
+        Path(app_root_dir).expanduser().resolve(strict=False) if app_root_dir is not None else resolved_state.parent
     )
     norm_root = os.path.normcase(str(resolved_root))
     norm_state = os.path.normcase(str(resolved_state))
@@ -159,13 +157,14 @@ class InstanceLock:
         self._mutex_handle = handle
 
     def _acquire_posix_file_lock(self) -> None:
+        # Only invoked on POSIX platforms; typeshed on Windows omits flock/LOCK_EX/LOCK_NB.
         import fcntl
 
         lock_path = self.identity.meta_path.with_suffix(".lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fh = lock_path.open("a+b")
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
         except BlockingIOError:
             fh.close()
             self._raise_busy()

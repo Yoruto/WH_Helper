@@ -81,9 +81,7 @@ class SymbolEditorDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.adding = initial is None
-        self.original_contract_id = (
-            contract_id or (str(initial.get("contract_id", "")) if initial else "")
-        ).strip()
+        self.original_contract_id = (contract_id or (str(initial.get("contract_id", "")) if initial else "")).strip()
         self._existing_contracts = {c.strip() for c in (existing_contracts or ()) if c and c.strip()}
         self._contract_catalog: tuple[str, ...] = (
             tuple(filter_active_contracts(contract_catalog))
@@ -130,12 +128,12 @@ class SymbolEditorDialog(QDialog):
         heading.setStyleSheet("font-size: 17px; font-weight: bold;")
         root.addWidget(heading)
 
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._scroll_area = QScrollArea()
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll_area.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         body = QWidget()
         content = QVBoxLayout(body)
@@ -167,7 +165,9 @@ class SymbolEditorDialog(QDialog):
             "支持简称/中文/标准代码，如 y2705、豆油2705、DCE.y2705、OI705、IC2703",
         )
 
-        self.contract_hint = QLabel("输入品种简称或中文（如 豆油、y、IC）可从下方联想列表点选，名称与合约规格会自动补全。")
+        self.contract_hint = QLabel(
+            "输入品种简称或中文（如 豆油、y、IC）可从下方联想列表点选，名称与合约规格会自动补全。"
+        )
         self.contract_hint.setWordWrap(True)
         self.contract_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.contract_hint.setStyleSheet("color: #63738a;")
@@ -251,8 +251,8 @@ class SymbolEditorDialog(QDialog):
         _add_field("tick_size", "最小变动价位", init_tick, advanced_form, "识别合约后自动补全，可修改")
         _add_field("multiplier", "合约乘数", init_mult, advanced_form, "识别合约后自动补全，可修改")
 
-        self.scroll.setWidget(body)
-        root.addWidget(self.scroll, 1)
+        self._scroll_area.setWidget(body)
+        root.addWidget(self._scroll_area, 1)
 
         # --- Error label & fixed footer ---
         self.error_label = QLabel()
@@ -350,7 +350,9 @@ class SymbolEditorDialog(QDialog):
         elif cleaned:
             self.contract_hint.setText("未匹配到内置合约，请直接输入带月份的完整代码（例如 DCE.y2705 或 y2705）。")
         else:
-            self.contract_hint.setText("输入品种简称或中文（如 豆油、y、IC）可从下方联想列表点选，名称与合约规格会自动补全。")
+            self.contract_hint.setText(
+                "输入品种简称或中文（如 豆油、y、IC）可从下方联想列表点选，名称与合约规格会自动补全。"
+            )
 
     def _sync_contract(self, *, initial_load: bool = False) -> str | None:
         raw = self.fields["code"].text().strip()
@@ -429,13 +431,14 @@ class SymbolEditorDialog(QDialog):
         self.error_label.show()
         widget = self.fields.get(key, self.fields["code"])
         for idx in range(self.parameter_tabs.count()):
-            if self.parameter_tabs.widget(idx).isAncestorOf(widget):
+            tab_widget = self.parameter_tabs.widget(idx)
+            if tab_widget is not None and tab_widget.isAncestorOf(widget):
                 self.parameter_tabs.setCurrentIndex(idx)
                 break
         self._set_invalid(widget, True)
         widget.setFocus()
         widget.selectAll()
-        self.scroll.ensureWidgetVisible(widget)
+        self._scroll_area.ensureWidgetVisible(widget)
         return False
 
     def _validate_decimal(self, key: str, label: str, *, positive: bool = False) -> str | None:

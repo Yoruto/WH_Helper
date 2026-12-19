@@ -151,7 +151,8 @@ def _discover_wh6_from_shortcuts() -> list[tuple[int, Path]]:
     if os.name != "nt":
         return []
     try:
-        import win32com.client  # type: ignore[import-untyped]
+        import win32com.client
+
         shell = win32com.client.Dispatch("WScript.Shell")
     except Exception:
         return []
@@ -326,21 +327,25 @@ def _enum_visible_windows(pids: list[int]) -> list[tuple[int, str, str]]:
     return wins
 
 
+def _collect_dialog_texts(hwnd: int) -> list[str]:
+    texts: list[str] = []
+
+    def _ccb(ch: int, _: Any) -> bool:
+        txt = read_window_text(ch).strip()
+        if txt:
+            texts.append(txt)
+        return True
+
+    win32gui.EnumChildWindows(hwnd, _ccb, None)
+    return texts
+
+
 def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> None:
     """Dismiss known startup prompts (e.g. crash report) and fail fast on fatal disk errors."""
     for hwnd, cls, title in wins:
         if cls != "#32770" or title != "提示":
             continue
-        texts: list[str] = []
-
-        def _ccb(ch: int, _: Any) -> bool:
-            txt = read_window_text(ch).strip()
-            if txt:
-                texts.append(txt)
-            return True
-
-        win32gui.EnumChildWindows(hwnd, _ccb, None)
-        joined = "\n".join(texts)
+        joined = "\n".join(_collect_dialog_texts(hwnd))
         if "硬盘可用空间不足" in joined:
             raise BridgeError("WH6 提示硬盘可用空间不足，请清理磁盘空间后重试", code="E_WH6_DISK_SPACE")
         if "没有正确退出" in joined:
@@ -357,26 +362,31 @@ def _find_main_window(wins: list[tuple[int, str, str]]) -> int | None:
     return None
 
 
+def _find_login_dialog_controls(hwnd: int) -> dict[tuple[str, int], int]:
+    found: dict[tuple[str, int], int] = {}
+
+    def _ccb(ch: int, _: Any) -> bool:
+        cid = win32gui.GetDlgCtrlID(ch)
+        ccls = win32gui.GetClassName(ch)
+        vis = win32gui.IsWindowVisible(ch)
+        if vis and ccls == "Edit" and cid in (_ACCT_EDIT_ID, _PWD_EDIT_ID, _CAPTCHA_EDIT_ID):
+            found[("Edit", cid)] = ch
+        elif vis and ccls == "Button" and cid == _LOGIN_BTN_ID:
+            found[("Button", cid)] = ch
+        elif vis and ccls == "Static" and cid in (_CAPTCHA_LABEL_ID, _STATUS_LABEL_ID):
+            found[("Static", cid)] = ch
+        return True
+
+    win32gui.EnumChildWindows(hwnd, _ccb, None)
+    return found
+
+
 def _find_trading_login_dialog(wins: list[tuple[int, str, str]]) -> tuple[int | None, dict[tuple[str, int], int]]:
     """Locate the WH6 trading account login dialog (#32770 opened via Ctrl+~)."""
     for hwnd, cls, _ in wins:
         if cls != "#32770":
             continue
-        found: dict[tuple[str, int], int] = {}
-
-        def _ccb(ch: int, _: Any) -> bool:
-            cid = win32gui.GetDlgCtrlID(ch)
-            ccls = win32gui.GetClassName(ch)
-            vis = win32gui.IsWindowVisible(ch)
-            if vis and ccls == "Edit" and cid in (_ACCT_EDIT_ID, _PWD_EDIT_ID, _CAPTCHA_EDIT_ID):
-                found[("Edit", cid)] = ch
-            elif vis and ccls == "Button" and cid == _LOGIN_BTN_ID:
-                found[("Button", cid)] = ch
-            elif vis and ccls == "Static" and cid in (_CAPTCHA_LABEL_ID, _STATUS_LABEL_ID):
-                found[("Static", cid)] = ch
-            return True
-
-        win32gui.EnumChildWindows(hwnd, _ccb, None)
+        found = _find_login_dialog_controls(hwnd)
         if ("Edit", _PWD_EDIT_ID) in found and ("Button", _LOGIN_BTN_ID) in found:
             return hwnd, found
     return None, {}
@@ -446,8 +456,7 @@ def launch_and_login_wh6(
                     "未配置或未找到 WH6 模拟版可执行文件 (mytrader_wh.exe)："
                     "请在 config/runtime.json 的 bridges.wh6.exe_path、"
                     ".local/wh6_credentials.json 的 exe_path 或环境变量 WH6_EXE_PATH 中指定，"
-                    "或先手动启动文华6模拟版。"
-                    + (f" (当前配置: {exe})" if exe is not None else ""),
+                    "或先手动启动文华6模拟版。" + (f" (当前配置: {exe})" if exe is not None else ""),
                     code="E_WH6_EXE_NOT_FOUND",
                 )
             subprocess.Popen([str(exe)], cwd=str(exe.parent))

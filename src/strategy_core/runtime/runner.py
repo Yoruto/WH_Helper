@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import inspect
+from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
@@ -20,6 +21,7 @@ from contracts import (
     OrderIntent,
     OrderStatus,
     PriceType,
+    Side,
     TradingBridge,
     is_terminal_order_status,
 )
@@ -118,17 +120,13 @@ def run_once(
     eff_spec = _effective_spec(spec)
     target_contract = contract_id or resolve_contract_id(eff_spec)
     eff_multiplier = multiplier or str(eff_spec.get("multiplier", "1"))
-    wall_dt = datetime.fromisoformat(
-        frame.get("wall_time") or datetime.now(_BEIJING).isoformat()
-    )
+    wall_dt = datetime.fromisoformat(frame.get("wall_time") or datetime.now(_BEIJING).isoformat())
     session = session_window or resolve_session_window(target_contract, wall_dt, calendar=calendar)
     eff_open = session_open or session.session_open
     eff_close = session_close or session.session_close
     is_night = is_night_session(datetime.fromisoformat(eff_open))
     calendar_unknown = session.from_calendar and session.calendar_status != "COMPLETE"
-    in_break = session.is_break or (
-        not session.from_calendar and is_in_trading_break(target_contract, wall_dt)
-    )
+    in_break = session.is_break or (not session.from_calendar and is_in_trading_break(target_contract, wall_dt))
     can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
 
     _roll_day_if_needed(state, session.trading_day, allow_reset=can_roll_day)
@@ -234,9 +232,8 @@ def run_once(
                 CancelStatus.SEND_POSSIBLE.value,
                 CancelStatus.UNKNOWN.value,
             }
-            can_cancel = (
-                not cancel_uncertain
-                and (risk.cancel_capability == CancelCapability.READY.value or risk.cancel_retry_eligible)
+            can_cancel = not cancel_uncertain and (
+                risk.cancel_capability == CancelCapability.READY.value or risk.cancel_retry_eligible
             )
             if (
                 order_id
@@ -311,7 +308,7 @@ def run_once(
                         cancel_kwargs["check_execution_allowed"] = eff_check_execution_allowed
                     if supports_cancel_boundary_cb:
                         cancel_kwargs["before_cancel_boundary"] = _persist_before_cancel
-                        res = bridge.cancel_order(order_id, **cancel_kwargs)  # type: ignore[call-arg]
+                        res = bridge.cancel_order(order_id, **cancel_kwargs)
                     else:
                         if eff_check_execution_allowed is not None:
                             allowed, deny_reason = eff_check_execution_allowed()
@@ -323,7 +320,7 @@ def run_once(
                                 )
                         if not getattr(bridge, "dry_run", False):
                             _persist_before_cancel()
-                        res = bridge.cancel_order(order_id, **cancel_kwargs)  # type: ignore[call-arg]
+                        res = bridge.cancel_order(order_id, **cancel_kwargs)
                 except BridgeError as exc:
                     is_not_sent = _is_definitely_not_sent_error(exc) and not cancel_boundary_crossed
                     cancel_status = OrderStatus.REJECTED if is_not_sent else OrderStatus.UNKNOWN
@@ -363,10 +360,7 @@ def run_once(
                     )
                     if res.status == OrderStatus.FILLED and partial_qty <= 0:
                         partial_qty = int(
-                            pending.get("original_qty")
-                            or pending.get("quantity")
-                            or pending.get("qty")
-                            or 0
+                            pending.get("original_qty") or pending.get("quantity") or pending.get("qty") or 0
                         )
                     if partial_qty > 0:
                         p_eff = str(pending.get("effect") or "OPEN").upper()
@@ -382,9 +376,7 @@ def run_once(
                             else ("CLOSE_TODAY" if pending.get("native_offset") == "CLOSETODAY" else "CLOSE")
                         )
                         trade_key = f"ord-{order_id or pending.get('client_order_id')}"
-                        already_recorded = any(
-                            f.get("trade_key") == trade_key for f in state.get("fills", [])
-                        )
+                        already_recorded = any(f.get("trade_key") == trade_key for f in state.get("fills", []))
                         open_needs_pos = p_eff == "OPEN" and state.get("position") is None
                         apply_order_fill_to_state(
                             state,
@@ -424,7 +416,9 @@ def run_once(
                             pending.pop("cancel_status", None)
                         else:
                             pending["cancel_status"] = prev_cancel_status
-                        if raw_cancel.get("error_code") == "E_STATE_PERSIST_FAILED" or (res.reason or "").startswith("INTENT_EXPIRED:"):
+                        if raw_cancel.get("error_code") == "E_STATE_PERSIST_FAILED" or (res.reason or "").startswith(
+                            "INTENT_EXPIRED:"
+                        ):
                             _restore_pre_cancel_fields()
                     elif raw_cancel.get("cancel_state") == "CANCEL_REQUESTED" or res.reason == "CANCEL_REQUESTED":
                         pending["cancel_status"] = CancelStatus.CALL_RETURNED.value
@@ -488,7 +482,7 @@ def run_once(
                     state["net_loss"] = decimal_text(Decimal(str(state.get("net_loss") or "0")) - movement)
                     state["stop_streak"] = int(state.get("stop_streak") or 0) + 1 if movement < 0 else 0
             if close_lots > 0:
-                intents, res = _dispatch_close(
+                intents, close_res = _dispatch_close(
                     state=state,
                     contract_id=target_contract,
                     direction=prev_pos["direction"],
@@ -502,14 +496,14 @@ def run_once(
                     all_states=all_states,
                     check_execution_allowed=eff_check_execution_allowed,
                 )
-                if res is not None and (res.raw_details or {}).get("persist_save_error"):
-                    reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
+                if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
+                    reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
                 return {
                     "decision": {"reason": "SCHEDULED_CLOSE", "remaining": 0},
                     "intent": intents[-1] if intents else None,
                     "intents": intents,
                     "warnings": reconcile_warnings,
-                }, res
+                }, close_res
 
         if eff_check_execution_allowed is not None:
             allowed, deny_reason = eff_check_execution_allowed()
@@ -543,11 +537,7 @@ def run_once(
         )
         if selected_exit is not None:
             remaining = selected_exit["remaining"]
-            close_lots = (
-                int(updated_pos["owned"])
-                if remaining == 0
-                else max(0, int(prev_target) - int(remaining))
-            )
+            close_lots = int(updated_pos["owned"]) if remaining == 0 else max(0, int(prev_target) - int(remaining))
             if close_lots > 0:
                 if eff_check_execution_allowed is not None:
                     allowed, deny_reason = eff_check_execution_allowed()
@@ -559,7 +549,7 @@ def run_once(
                                 "warnings": reconcile_warnings,
                             }
                         }, None
-                intents, res = _dispatch_close(
+                intents, close_res = _dispatch_close(
                     state=state,
                     contract_id=target_contract,
                     direction=updated_pos["direction"],
@@ -573,14 +563,14 @@ def run_once(
                     all_states=all_states,
                     check_execution_allowed=eff_check_execution_allowed,
                 )
-                if res is not None and (res.raw_details or {}).get("persist_save_error"):
-                    reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
+                if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
+                    reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
                 return {
                     "decision": selected_exit,
                     "intent": intents[-1] if intents else None,
                     "intents": intents,
                     "warnings": reconcile_warnings,
-                }, res
+                }, close_res
         elif updated_pos.get("exit_target") is not None and int(updated_pos["owned"]) > int(updated_pos["exit_target"]):
             retry_cooldown = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
             last_retry = float(state.get("last_exit_retry_at") or 0.0)
@@ -606,7 +596,7 @@ def run_once(
             if not getattr(bridge, "dry_run", False):
                 state["last_exit_retry_at"] = now_ts
             close_lots = int(updated_pos["owned"]) - int(updated_pos["exit_target"])
-            intents, res = _dispatch_close(
+            intents, close_res = _dispatch_close(
                 state=state,
                 contract_id=target_contract,
                 direction=updated_pos["direction"],
@@ -620,14 +610,14 @@ def run_once(
                 all_states=all_states,
                 check_execution_allowed=eff_check_execution_allowed,
             )
-            if res is not None and (res.raw_details or {}).get("persist_save_error"):
-                reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
+            if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
+                reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
             return {
                 "decision": {"reason": "EXIT_RETRY", "remaining": int(updated_pos["exit_target"])},
                 "intent": intents[-1] if intents else None,
                 "intents": intents,
                 "warnings": reconcile_warnings,
-            }, res
+            }, close_res
         return {
             "decision": {
                 "reason": events[-1]["reason"] if events else "HOLD_PROTECT",
@@ -685,9 +675,7 @@ def run_once(
             }
         }, None
 
-    eff_open_symbols = (
-        open_symbols if open_symbols is not None else len(account.positions or [])
-    )
+    eff_open_symbols = open_symbols if open_symbols is not None else len(account.positions or [])
     if not eff_settings.get("participate_auction", False) and session.is_opening_session:
         open_dt = datetime.fromisoformat(eff_open)
         gap_to_open = (open_dt - wall_dt).total_seconds()
@@ -753,7 +741,7 @@ def run_once(
             state["last_order_direction"] = target["direction"]
             state["target_count"] = int(state.get("target_count", 0)) + 1
 
-        side = "BUY" if target["direction"] == "LONG" else "SELL"
+        side: Side = "BUY" if target["direction"] == "LONG" else "SELL"
         policy_market = _canonical_policy_market(tick)
         price_proposal = select_price(side, policy_market)
 
@@ -817,7 +805,7 @@ class MultiSymbolRunner:
         calendar: TradingCalendar | None = None,
         ctp_front: str = "tcp://182.254.243.31:30011",
         broker_id: str = "9999",
-        state_path: str = ".local/wh6-bridge/state.json",
+        state_path: str | Path = ".local/wh6-bridge/state.json",
         check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     ) -> None:
         self.ctp_front = ctp_front
@@ -960,15 +948,9 @@ class MultiSymbolRunner:
         account: AccountSnapshot,
     ) -> bool:
         """Return True when any symbol holds an unconfirmed OPEN pending order not yet reflected in account."""
-        seen_order_ids = {
-            (o.order_id or "").strip()
-            for o in (account.orders or [])
-            if (o.order_id or "").strip()
-        }
+        seen_order_ids = {(o.order_id or "").strip() for o in (account.orders or []) if (o.order_id or "").strip()}
         seen_client_ids = {
-            (o.client_order_id or "").strip()
-            for o in (account.orders or [])
-            if (o.client_order_id or "").strip()
+            (o.client_order_id or "").strip() for o in (account.orders or []) if (o.client_order_id or "").strip()
         }
         for st in state_by_symbol.values():
             pending = st.get("pending_order")
@@ -1001,20 +983,12 @@ class MultiSymbolRunner:
         contracts are not unconditionally frozen by a single contract's UNKNOWN pending order.
         Returns ``(extra_pending_margin, extra_open_symbols, indeterminate)``.
         """
-        seen_order_ids = {
-            (o.order_id or "").strip()
-            for o in (account.orders or [])
-            if (o.order_id or "").strip()
-        }
+        seen_order_ids = {(o.order_id or "").strip() for o in (account.orders or []) if (o.order_id or "").strip()}
         seen_client_ids = {
-            (o.client_order_id or "").strip()
-            for o in (account.orders or [])
-            if (o.client_order_id or "").strip()
+            (o.client_order_id or "").strip() for o in (account.orders or []) if (o.client_order_id or "").strip()
         }
         open_pos_contracts = {
-            p.contract.strip().upper(): int(p.total_qty)
-            for p in (account.positions or [])
-            if p.total_qty > 0
+            p.contract.strip().upper(): int(p.total_qty) for p in (account.positions or []) if p.total_qty > 0
         }
         extra_margin = Decimal("0")
         extra_symbols: set[str] = set()
@@ -1085,8 +1059,7 @@ class MultiSymbolRunner:
         if not callable(notify_fn):
             return
         has_remaining_unknown = any(
-            self._is_pending_uncertain(st.get("pending_order"))
-            for st in self.state_by_symbol.values()
+            self._is_pending_uncertain(st.get("pending_order")) for st in self.state_by_symbol.values()
         )
         notify_fn(
             resolved_contracts=resolved_contracts,
@@ -1106,10 +1079,7 @@ class MultiSymbolRunner:
             session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
             reconcile_day = st.get("trading_day") or session.trading_day
             warns = reconcile_symbol_state(st, cid, account, trading_day=reconcile_day)
-            if had_pending and (
-                st.get("pending_order") is None
-                or any(w.startswith("PENDING_BOUND:") for w in warns)
-            ):
+            if had_pending and (st.get("pending_order") is None or any(w.startswith("PENDING_BOUND:") for w in warns)):
                 resolved_contracts.append(cid)
             spec = self.symbols_by_contract.get(cid)
             if spec is not None:
@@ -1150,9 +1120,7 @@ class MultiSymbolRunner:
         # Separate clock-driven tasks from tick-driven tasks: every managed contract
         # without a fresh tick in this batch is still checked for scheduled close,
         # exit retry, pending-order timeout cancellation, and periodic pending/UNKNOWN reconciliation.
-        snapped_contracts = {
-            snap.contract_id for snap in snaps if snap.contract_id in self.symbols_by_contract
-        }
+        snapped_contracts = {snap.contract_id for snap in snaps if snap.contract_id in self.symbols_by_contract}
         close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
         ttl_sec = float(eff_settings.get("pending_cancel_seconds", 60.0))
         now_mono = time.monotonic()
@@ -1194,7 +1162,8 @@ class MultiSymbolRunner:
 
         # Prioritize protection/exit/pending symbols before flat symbols that may increase risk
         priority_snaps = [
-            s for s in snaps
+            s
+            for s in snaps
             if s.contract_id in self.symbols_by_contract
             and (
                 self.state_by_symbol[s.contract_id].get("position") is not None
@@ -1202,7 +1171,8 @@ class MultiSymbolRunner:
             )
         ]
         flat_snaps = [
-            s for s in snaps
+            s
+            for s in snaps
             if s.contract_id in self.symbols_by_contract
             and self.state_by_symbol[s.contract_id].get("position") is None
             and self.state_by_symbol[s.contract_id].get("pending_order") is None
@@ -1219,15 +1189,11 @@ class MultiSymbolRunner:
             self._last_snapshots[snap.contract_id] = snap
             agg = self.aggregators[snap.contract_id]
             if snap.last and snap.source_time_utc:
-                dt = datetime.fromisoformat(
-                    snap.source_time_utc.replace("Z", "+00:00")
-                ).astimezone(_BEIJING)
+                dt = datetime.fromisoformat(snap.source_time_utc.replace("Z", "+00:00")).astimezone(_BEIJING)
                 agg.update(float(snap.last), dt)
             st = self.state_by_symbol[snap.contract_id]
             had_uncertain_pending = self._is_pending_uncertain(st.get("pending_order"))
-            is_risk_increasing_candidate = (
-                st.get("position") is None and st.get("pending_order") is None
-            )
+            is_risk_increasing_candidate = st.get("position") is None and st.get("pending_order") is None
             if is_risk_increasing_candidate and account_dirty:
                 account = self.bridge.get_account()
                 open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
@@ -1238,12 +1204,10 @@ class MultiSymbolRunner:
             extra_pending_margin = Decimal("0")
             effective_open_symbols = open_count
             if is_risk_increasing_candidate:
-                extra_pending_margin, extra_open_syms, occ_indeterminate = (
-                    self._compute_unconfirmed_open_occupancy(
-                        self.state_by_symbol,
-                        account,
-                        self.symbols_by_contract,
-                    )
+                extra_pending_margin, extra_open_syms, occ_indeterminate = self._compute_unconfirmed_open_occupancy(
+                    self.state_by_symbol,
+                    account,
+                    self.symbols_by_contract,
                 )
                 effective_open_symbols = open_count + extra_open_syms
                 if occ_indeterminate:
@@ -1354,8 +1318,8 @@ class MultiSymbolRunner:
         except Exception as exc:
             err_msg = f"步骤末尾状态写盘失败: {exc}"
             for ev in events:
-                cid = ev.get("contract_id")
-                if cid in self.state_by_symbol:
+                cid = str(ev.get("contract_id") or "")
+                if cid and cid in self.state_by_symbol:
                     self.state_by_symbol[cid]["persist_error"] = err_msg
                 out = ev.get("outcome")
                 if isinstance(out, dict):

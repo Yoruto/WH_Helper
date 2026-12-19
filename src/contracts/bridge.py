@@ -39,8 +39,8 @@ class TradingBridge(Protocol):
         """Bind or connect to the underlying trading terminal."""
         ...
 
-    def disconnect(self) -> None:
-        """Release resources held by the bridge."""
+    def disconnect(self) -> bool | None:
+        """Release resources held by the bridge (may return False if still busy)."""
         ...
 
     def get_status(self) -> BridgeStatus:

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from PySide6.QtCore import QModelIndex, QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QPaintEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QBoxLayout,
@@ -94,11 +94,7 @@ class WorkspaceNavigation(QTabBar):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.icon_family = next(
-            (
-                family
-                for family in ("Segoe Fluent Icons", "Segoe MDL2 Assets")
-                if family in QFontDatabase.families()
-            ),
+            (family for family in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if family in QFontDatabase.families()),
             None,
         )
 
@@ -164,13 +160,15 @@ class StatusBadge(QStyledItemDelegate):
         "已停用": ("#f1f5f9", "#64748b"),
     }
 
-    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> QSize:
         size = super().sizeHint(option, index)
         if index.data(Qt.ItemDataRole.DisplayRole) in self.colors:
             size.setWidth(size.width() + 14)
         return size
 
-    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+    def paint(
+        self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex
+    ) -> None:
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         colors = self.colors.get(text)
         if not colors or option.fontMetrics.horizontalAdvance(text) + 16 > option.rect.width():
@@ -180,9 +178,7 @@ class StatusBadge(QStyledItemDelegate):
         self.initStyleOption(background, index)
         background.text = ""
         if option.widget is not None:
-            option.widget.style().drawControl(
-                QStyle.ControlElement.CE_ItemViewItem, background, painter, option.widget
-            )
+            option.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, background, painter, option.widget)
         width = option.fontMetrics.horizontalAdvance(text) + 16
         badge = QRectF(option.rect.center().x() - width / 2, option.rect.center().y() - 9.5, width, 19)
         painter.save()
@@ -216,7 +212,9 @@ class MinuteCandles(QWidget):
         bars: Sequence[Sequence[int | str]],
         lines: Mapping[str, str],
     ) -> None:
-        parsed = [(int(r[0]), Decimal(str(r[1])), Decimal(str(r[2])), Decimal(str(r[3])), Decimal(str(r[4]))) for r in bars]
+        parsed = [
+            (int(r[0]), Decimal(str(r[1])), Decimal(str(r[2])), Decimal(str(r[3])), Decimal(str(r[4]))) for r in bars
+        ]
         self._series[code] = parsed
         self._lines[code] = dict(lines)
         if code == self._code:

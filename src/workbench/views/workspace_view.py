@@ -173,7 +173,16 @@ class WorkspaceSectionView(QTabWidget):
         st_card = make_card("策略引擎持仓与日内风控状态 (StateStore)", pos_layout, stretch=1)
         self.strategy_state_table = QTableWidget(0, 8)
         self.strategy_state_table.setHorizontalHeaderLabels(
-            ["合约", "策略持仓", "理论入场价", "止损 / 止盈偏移", "最高浮盈 (peak)", "80%保护 / 半仓", "当日净亏 / 连损", "日停状态"]
+            [
+                "合约",
+                "策略持仓",
+                "理论入场价",
+                "止损 / 止盈偏移",
+                "最高浮盈 (peak)",
+                "80%保护 / 半仓",
+                "当日净亏 / 连损",
+                "日停状态",
+            ]
         )
         configure_table(self.strategy_state_table)
         self.strategy_state_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -210,9 +219,7 @@ class WorkspaceSectionView(QTabWidget):
         self.quick_toggle_btn.setEnabled(not locked)
         self.close_selected_btn.setEnabled(not locked)
         self.close_selected_btn.setToolTip(
-            "策略运行期间已锁定手工平仓，请先停止策略"
-            if locked
-            else "手动以对手价平掉选中持仓 1 手"
+            "策略运行期间已锁定手工平仓，请先停止策略" if locked else "手动以对手价平掉选中持仓 1 手"
         )
 
     def selected_contract_id(self) -> str | None:
@@ -222,7 +229,11 @@ class WorkspaceSectionView(QTabWidget):
         row = self.pos_table.currentRow()
         if row < 0:
             return None
-        return (self.pos_table.item(row, 0).text(), self.pos_table.item(row, 1).text())
+        contract_item = self.pos_table.item(row, 0)
+        direction_item = self.pos_table.item(row, 1)
+        if contract_item is None or direction_item is None:
+            return None
+        return (contract_item.text(), direction_item.text())
 
     def render_symbols(self, rows: Sequence[SymbolRowView]) -> None:
         fill_table_rows(
@@ -234,10 +245,10 @@ class WorkspaceSectionView(QTabWidget):
             self.sym_table.selectRow(0)
 
     def update_symbol_row(self, row: int, last_txt: str, focus_txt: str, pos_txt: str, badge_txt: str) -> None:
-        self.sym_table.item(row, 1).setText(last_txt)
-        self.sym_table.item(row, 2).setText(focus_txt)
-        self.sym_table.item(row, 3).setText(pos_txt)
-        self.sym_table.item(row, 4).setText(badge_txt)
+        for col, text in ((1, last_txt), (2, focus_txt), (3, pos_txt), (4, badge_txt)):
+            item = self.sym_table.item(row, col)
+            if item is not None:
+                item.setText(text)
 
     def render_explanation(self, exp: SelectedExplanationView) -> None:
         self.candle_title_label.setText(exp.candle_title)

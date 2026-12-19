@@ -172,9 +172,7 @@ class StrategyWorkbench(QMainWindow):
         self._runtime_logger: logging.Logger | None = None
         if self._log_file is not None:
             crash_path = (
-                self._log_file.parent / "crash.log"
-                if os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-                else None
+                self._log_file.parent / "crash.log" if os.environ.get("QT_QPA_PLATFORM") != "offscreen" else None
             )
             self._runtime_logger = configure_runtime_logging(
                 self._log_file,
@@ -285,51 +283,96 @@ class StrategyWorkbench(QMainWindow):
 
     # --- Compatibility proxies to child View widgets ---
     @property
-    def bridge_combo(self): return self._header_bar.bridge_combo
+    def bridge_combo(self):
+        return self._header_bar.bridge_combo
+
     @property
-    def start_btn(self): return self._header_bar.start_btn
+    def start_btn(self):
+        return self._header_bar.start_btn
+
     @property
-    def stop_btn(self): return self._header_bar.stop_btn
+    def stop_btn(self):
+        return self._header_bar.stop_btn
+
     @property
-    def bridge_account_btn(self): return self._header_bar.bridge_account_btn
+    def bridge_account_btn(self):
+        return self._header_bar.bridge_account_btn
+
     @property
-    def alert_bar(self): return self._header_bar.alert_bar
+    def alert_bar(self):
+        return self._header_bar.alert_bar
+
     @property
-    def resume_pause_btn(self): return self._header_bar.resume_pause_btn
+    def resume_pause_btn(self):
+        return self._header_bar.resume_pause_btn
+
     @property
-    def funds_label(self): return self._header_bar.funds_label
+    def funds_label(self):
+        return self._header_bar.funds_label
+
     @property
-    def sym_table(self): return self._workspace_view.sym_table
+    def sym_table(self):
+        return self._workspace_view.sym_table
+
     @property
-    def pos_table(self): return self._workspace_view.pos_table
+    def pos_table(self):
+        return self._workspace_view.pos_table
+
     @property
-    def close_selected_btn(self): return self._workspace_view.close_selected_btn
+    def close_selected_btn(self):
+        return self._workspace_view.close_selected_btn
+
     @property
-    def strategy_state_table(self): return self._workspace_view.strategy_state_table
+    def strategy_state_table(self):
+        return self._workspace_view.strategy_state_table
+
     @property
-    def events_table(self): return self._workspace_view.events_table
+    def events_table(self):
+        return self._workspace_view.events_table
+
     @property
-    def decision_fields(self): return self._workspace_view.decision_fields
+    def decision_fields(self):
+        return self._workspace_view.decision_fields
+
     @property
-    def decision_reason(self): return self._workspace_view.decision_reason
+    def decision_reason(self):
+        return self._workspace_view.decision_reason
+
     @property
-    def candles_widget(self): return self._workspace_view.candles_widget
+    def candles_widget(self):
+        return self._workspace_view.candles_widget
+
     @property
-    def ord_table(self): return self._orders_view.ord_table
+    def ord_table(self):
+        return self._orders_view.ord_table
+
     @property
-    def cancel_selected_btn(self): return self._orders_view.cancel_selected_btn
+    def cancel_selected_btn(self):
+        return self._orders_view.cancel_selected_btn
+
     @property
-    def trades_table(self): return self._orders_view.trades_table
+    def trades_table(self):
+        return self._orders_view.trades_table
+
     @property
-    def cfg_sym_table(self): return self._strategy_view.cfg_sym_table
+    def cfg_sym_table(self):
+        return self._strategy_view.cfg_sym_table
+
     @property
-    def strategy_params_panel(self): return self._strategy_view.strategy_params_panel
+    def strategy_params_panel(self):
+        return self._strategy_view.strategy_params_panel
+
     @property
-    def session_table(self): return self._strategy_view.session_table
+    def session_table(self):
+        return self._strategy_view.session_table
+
     @property
-    def log_view(self): return self._diagnostics_view.log_view
+    def log_view(self):
+        return self._diagnostics_view.log_view
+
     @property
-    def diag_table(self): return self._diagnostics_view.diag_table
+    def diag_table(self):
+        return self._diagnostics_view.diag_table
 
     # --- UI assembly ---
     def _build_ui(self, *, default_bridge: str) -> None:
@@ -565,12 +608,11 @@ class StrategyWorkbench(QMainWindow):
 
         status = self._bridge.get_status()
         rows = derive_diagnostics_rows(
-            self.config,
-            status,
-            self._last_feed_status,
+            status=status,
+            report=self._latest_account_report,
+            config=self.config,
             calendar_diagnostic=self._calendar_diagnostic,
-            bridge_name=self._config_service.active_bridge_name,
-            state_file=self._config_service.state_file_path(),
+            last_feed_status=self._last_feed_status,
         )
         try:
             report = export_diagnostics_bundle(
@@ -1005,9 +1047,7 @@ class StrategyWorkbench(QMainWindow):
         self._latest_events.clear()
         self._latest_warnings.clear()
         self._last_logged_warnings.clear()
-        self.append_log(
-            f"切换 Bridge -> {bridge_name} (实单执行 | 状态文件: {self._config_service.state_file_path()})"
-        )
+        self.append_log(f"切换 Bridge -> {bridge_name} (实单执行 | 状态文件: {self._config_service.state_file_path()})")
         self._load_saved_states()
         self._populate_symbols_table()
         self.refresh_account_snapshot()
@@ -1103,9 +1143,7 @@ class StrategyWorkbench(QMainWindow):
             self._latest_snapshot = None
             self._header_bar.render_funds(DISCONNECTED_FUNDS_STRIP)
 
-        log_line, event_tuple = detect_account_state_transition(
-            prev_state, report, banner.account_id_display
-        )
+        log_line, event_tuple = detect_account_state_transition(prev_state, report, banner.account_id_display)
         if log_line:
             self.append_log(log_line)
         if event_tuple is not None:
@@ -1254,16 +1292,13 @@ class StrategyWorkbench(QMainWindow):
         notify_fn = getattr(self._bridge, "notify_core_reconciled", None)
         if callable(notify_fn):
             has_remaining = any(
-                isinstance(st, dict) and isinstance(st.get("pending_order"), dict)
-                for st in states.values()
+                isinstance(st, dict) and isinstance(st.get("pending_order"), dict) for st in states.values()
             )
             notify_fn(resolved_contracts=resolved, has_remaining_unknown=has_remaining)
-        self._rebuild_symbol_tables()
+        self._populate_symbols_table()
         self._refresh_strategy_state_table()
         self._refresh_alert_banner()
-        self.append_log(
-            f"自动核对完成：已解决 {len(resolved)} 个合约 ({', '.join(resolved) if resolved else '无'})"
-        )
+        self.append_log(f"自动核对完成：已解决 {len(resolved)} 个合约 ({', '.join(resolved) if resolved else '无'})")
         return True
 
     def clear_unknown_pending_orders(self, *, interactive: bool | None = None) -> bool:
@@ -1355,9 +1390,7 @@ class StrategyWorkbench(QMainWindow):
             pos = st.get("position")
             triggers = ev.get("trigger_prices") or {}
 
-            self._workspace_view.update_symbol_row(
-                row, *derive_symbol_row_update(spec, ev, engine_running=running)
-            )
+            self._workspace_view.update_symbol_row(row, *derive_symbol_row_update(spec, ev, engine_running=running))
             bars = ev.get("bars") or []
             if bars:
                 self._workspace_view.update_candles(cid, bars, compute_chart_lines(triggers, pos))
@@ -1382,13 +1415,15 @@ class StrategyWorkbench(QMainWindow):
                     warn_text = ", ".join(warns)
                     self.append_log(f"[WARN] [{cid}] 状态协调告警: {warn_text}")
                     if any(
-                        w.startswith((
-                            "UNTRACKED_POS:",
-                            "PENDING_AMBIGUOUS:",
-                            "PENDING_UNCONFIRMED:",
-                            "PENDING_UNKNOWN:",
-                            "STATE_PERSIST_FAILED:",
-                        ))
+                        w.startswith(
+                            (
+                                "UNTRACKED_POS:",
+                                "PENDING_AMBIGUOUS:",
+                                "PENDING_UNCONFIRMED:",
+                                "PENDING_UNKNOWN:",
+                                "STATE_PERSIST_FAILED:",
+                            )
+                        )
                         for w in warns
                     ):
                         self._record_important_event(cid, f"协调告警: {warn_text}")
@@ -1464,9 +1499,7 @@ def launch_workbench(
     auto_start: bool = False,
 ) -> int:
     if QApplication.instance() is None:
-        QApplication.setHighDpiScaleFactorRoundingPolicy(
-            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-        )
+        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication.instance() or QApplication(sys.argv)
 
     cfg_svc = WorkbenchConfigService(
@@ -1502,6 +1535,7 @@ def launch_workbench(
         )
         win.show()
         if auto_start:
+
             def _auto_prepare_and_start() -> None:
                 report = win.check_account_connection(attempt_connect=True, blocking=True)
                 if not report.account_connected and isinstance(win._bridge, LaunchableBridge):

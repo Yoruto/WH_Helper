@@ -3,9 +3,15 @@
 from decimal import Decimal, localcontext
 
 
-def strategy_price(side: str, mode: str, *, opponent: Decimal | None,
-                   tick: Decimal | None, limit: Decimal | None,
-                   reference: Decimal | None) -> Decimal | None:
+def strategy_price(
+    side: str,
+    mode: str,
+    *,
+    opponent: Decimal | None,
+    tick: Decimal | None,
+    limit: Decimal | None,
+    reference: Decimal | None,
+) -> Decimal | None:
     """Calculate the price before the execution adapter checks market facts."""
     sign = Decimal(1) if side == "BUY" else Decimal(-1)
     with localcontext() as context:
@@ -21,6 +27,8 @@ def strategy_price(side: str, mode: str, *, opponent: Decimal | None,
         if mode == "AGGR1":
             return opponent + sign * (tick or Decimal(1))
         if mode == "CAP":
+            if reference is None:
+                return opponent
             return min(opponent, reference) if side == "BUY" else max(opponent, reference)
         return opponent
 

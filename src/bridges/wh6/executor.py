@@ -14,7 +14,7 @@ import win32con
 import win32gui
 
 try:
-    ctypes.WinDLL('user32', use_last_error=True).SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    ctypes.WinDLL("user32", use_last_error=True).SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except (AttributeError, OSError):
     pass
 
@@ -115,7 +115,7 @@ def _send_text(
 ) -> None:
     if pid is not None and account_hwnd is not None:
         if not _ensure_input_focus(pid, account_hwnd, hwnd):
-            raise WH6SafetyError('输入前焦点不在 WH6 目标窗口，已放弃全局键盘输入')
+            raise WH6SafetyError("输入前焦点不在 WH6 目标窗口，已放弃全局键盘输入")
     else:
         _focus_child_by_click(hwnd)
     win32api.keybd_event(win32con.VK_END, 0, win32con.KEYEVENTF_EXTENDEDKEY, 0)
@@ -123,18 +123,18 @@ def _send_text(
     time.sleep(0.02)
     for _ in range(24):
         if pid is not None and not _foreground_belongs_to_pid(pid):
-            raise WH6SafetyError('清空输入过程中焦点移出 WH6 窗口，已中止输入')
+            raise WH6SafetyError("清空输入过程中焦点移出 WH6 窗口，已中止输入")
         win32api.keybd_event(win32con.VK_BACK, 0, 0, 0)
         win32api.keybd_event(win32con.VK_BACK, 0, win32con.KEYEVENTF_KEYUP, 0)
     time.sleep(0.03)
     for ch in text:
         if pid is not None and not _foreground_belongs_to_pid(pid):
-            raise WH6SafetyError('键入文本过程中焦点移出 WH6 窗口，已中止输入')
+            raise WH6SafetyError("键入文本过程中焦点移出 WH6 窗口，已中止输入")
         _send_unicode_char(hwnd, ch)
         time.sleep(0.02)
     if press_enter:
         if pid is not None and not _foreground_belongs_to_pid(pid):
-            raise WH6SafetyError('发送 Enter 前焦点移出 WH6 窗口，已中止输入')
+            raise WH6SafetyError("发送 Enter 前焦点移出 WH6 窗口，已中止输入")
         time.sleep(0.05)
         win32api.keybd_event(win32con.VK_RETURN, 0, 0, 0)
         win32api.keybd_event(win32con.VK_RETURN, 0, win32con.KEYEVENTF_KEYUP, 0)
@@ -226,12 +226,13 @@ def _set_text_fast(
     account_hwnd: int | None = None,
 ) -> str:
     """Set control text using live-verified priority: UIA ValuePattern -> Clipboard -> SendInput."""
+
     def _matches(val: str) -> bool:
         return val.upper() == text.upper() if case_insensitive else val == text
 
     if pid is not None and account_hwnd is not None:
         if not _ensure_input_focus(pid, account_hwnd, hwnd):
-            raise WH6SafetyError('目标输入框焦点校验失败（前景窗口非 WH6），已中止输入')
+            raise WH6SafetyError("目标输入框焦点校验失败（前景窗口非 WH6），已中止输入")
 
     if _set_via_uia_value(hwnd, text, press_enter=press_enter, pid=pid, account_hwnd=account_hwnd):
         time.sleep(0.06)
@@ -279,7 +280,9 @@ class WH6Executor:
             popup_guard=self.popup_guard,
         )
         self.operation_budget_seconds = max(4.0, float(operation_budget_seconds))
-        self.reconcile_reserve_seconds = max(1.0, min(float(reconcile_reserve_seconds), self.operation_budget_seconds * 0.5))
+        self.reconcile_reserve_seconds = max(
+            1.0, min(float(reconcile_reserve_seconds), self.operation_budget_seconds * 0.5)
+        )
         self.max_step_retries = max(0, int(max_step_retries))
         self.max_full_restarts = max(0, int(max_full_restarts))
 
@@ -287,7 +290,7 @@ class WH6Executor:
         spec = self.ui_map.get_control("ACCOUNT_WINDOW", control_name)
         if spec is None:
             return default
-        raw = (spec.fallback_id if use_fallback and spec.fallback_id else spec.automation_id)
+        raw = spec.fallback_id if use_fallback and spec.fallback_id else spec.automation_id
         try:
             return int(raw) if raw else default
         except ValueError:
@@ -359,7 +362,9 @@ class WH6Executor:
         if price_mode == "LIMIT":
             edit_hwnd = _visible_price_edit(acct_hwnd, primary_aid, alt_aid)
         else:
-            edit_hwnd = _find_child_by_aid(acct_hwnd, primary_aid) or _visible_price_edit(acct_hwnd, primary_aid, alt_aid)
+            edit_hwnd = _find_child_by_aid(acct_hwnd, primary_aid) or _visible_price_edit(
+                acct_hwnd, primary_aid, alt_aid
+            )
         if edit_hwnd is None:
             return None
         return _read_control_text(edit_hwnd)
@@ -375,7 +380,7 @@ class WH6Executor:
         edit_aid = self._aid("contract_edit", 1001, use_fallback=True)
         edit_hwnd = _find_child_by_aid(acct_hwnd, edit_aid)
         if edit_hwnd is None:
-            raise WH6SafetyError(f'未找到合约输入框 ({edit_aid})')
+            raise WH6SafetyError(f"未找到合约输入框 ({edit_aid})")
         pre_input = _read_control_text(edit_hwnd)
         pre = read_account_snapshot(
             pid,
@@ -383,10 +388,7 @@ class WH6Executor:
             expected_account=self.expected_account,
         )
         # Strict R03 check: BOTH the input edit box AND actual trading panel must match
-        if (
-            pre_input.upper() == contract.upper()
-            and (pre.current_contract or '').upper() == contract.upper()
-        ):
+        if pre_input.upper() == contract.upper() and (pre.current_contract or "").upper() == contract.upper():
             return pre.current_contract or contract
 
         ensure_english_ime(edit_hwnd)
@@ -417,17 +419,15 @@ class WH6Executor:
                 # Strict verification: edit box text alone does NOT prove the trading panel switched.
                 if panel_readback and panel_readback.upper() == contract.upper():
                     return panel_readback
-        raise WH6SafetyError(
-            f'合约切换校验失败: 期望 {contract}, 输入框={input_readback!r}, 面板={panel_readback!r}'
-        )
+        raise WH6SafetyError(f"合约切换校验失败: 期望 {contract}, 输入框={input_readback!r}, 面板={panel_readback!r}")
 
     def set_lots(self, acct_hwnd: int, lots: int, *, pid: int | None = None) -> None:
         if lots <= 0:
-            raise WH6SafetyError(f'手数必须为正整数: {lots}')
+            raise WH6SafetyError(f"手数必须为正整数: {lots}")
         lots_aid = self._aid("lots_edit", 1976)
         edit_hwnd = _find_child_by_aid(acct_hwnd, lots_aid)
         if edit_hwnd is None:
-            raise WH6SafetyError(f'未找到手数输入框 ({lots_aid})')
+            raise WH6SafetyError(f"未找到手数输入框 ({lots_aid})")
         if _read_control_text(edit_hwnd) == str(lots):
             return
         _set_text_fast(
@@ -440,7 +440,7 @@ class WH6Executor:
         time.sleep(0.08)
         readback = _read_control_text(edit_hwnd)
         if readback != str(lots):
-            raise WH6SafetyError(f'手数回读校验失败: 期望 {lots}, 实际 {readback!r}')
+            raise WH6SafetyError(f"手数回读校验失败: 期望 {lots}, 实际 {readback!r}")
 
     def set_price_mode(
         self,
@@ -452,7 +452,7 @@ class WH6Executor:
     ) -> None:
         label = _PRICE_MODE_LABELS.get(price_mode)
         if label is None:
-            raise WH6SafetyError(f'不支持的出价模式: {price_mode}')
+            raise WH6SafetyError(f"不支持的出价模式: {price_mode}")
         price_aid = self._aid("price_edit", 3524)
         mode_edit = _find_child_by_aid(acct_hwnd, price_aid)
         if mode_edit is not None and win32gui.IsWindowVisible(mode_edit) and _read_control_text(mode_edit) == label:
@@ -460,9 +460,9 @@ class WH6Executor:
         btn_aid = self._aid("price_mode_btn", 2721)
         btn = _find_child_by_aid(acct_hwnd, btn_aid)
         if btn is None:
-            raise WH6SafetyError(f'未找到出价方式按钮 ({btn_aid})')
+            raise WH6SafetyError(f"未找到出价方式按钮 ({btn_aid})")
         if not _ensure_input_focus(pid, acct_hwnd, btn):
-            raise WH6SafetyError('点击出价方式按钮前焦点不在 WH6 窗口')
+            raise WH6SafetyError("点击出价方式按钮前焦点不在 WH6 窗口")
         wait_until = time.monotonic() + 1.5
         if deadline is not None:
             wait_until = min(wait_until, deadline)
@@ -473,29 +473,29 @@ class WH6Executor:
                 break
             time.sleep(0.05)
         if panel_hwnd is None:
-            raise WH6SafetyError('未弹出出价方式选择面板')
+            raise WH6SafetyError("未弹出出价方式选择面板")
         _, buttons = _read_dialog_texts(panel_hwnd)
         target_btn = buttons.get(label)
         if target_btn is None:
             _send_escape_if_focused(pid)
-            raise WH6SafetyError(f'出价面板中未找到 {label!r}')
+            raise WH6SafetyError(f"出价面板中未找到 {label!r}")
         _focus_child_by_click(target_btn)
         time.sleep(0.1)
         if mode_edit is not None and win32gui.IsWindowVisible(mode_edit):
             readback = _read_control_text(mode_edit)
             if readback != label:
-                raise WH6SafetyError(f'出价方式回读校验失败: 期望 {label!r}, 实际 {readback!r}')
+                raise WH6SafetyError(f"出价方式回读校验失败: 期望 {label!r}, 实际 {readback!r}")
 
     def set_limit_price(self, acct_hwnd: int, price: str, *, pid: int | None = None) -> None:
         primary_aid = self._aid("price_edit", 3524)
         alt_aid = self._aid("price_edit_alt", 3431)
         edit_hwnd = _visible_price_edit(acct_hwnd, primary_aid, alt_aid)
         if edit_hwnd is None:
-            raise WH6SafetyError(f'未找到出价输入框 ({alt_aid}/{primary_aid})')
+            raise WH6SafetyError(f"未找到出价输入框 ({alt_aid}/{primary_aid})")
         current = _read_control_text(edit_hwnd)
         if current in _PRICE_MODE_LABELS.values():
             if pid is not None and not _ensure_input_focus(pid, acct_hwnd, edit_hwnd):
-                raise WH6SafetyError('切换限价输入前焦点不在 WH6 窗口')
+                raise WH6SafetyError("切换限价输入前焦点不在 WH6 窗口")
             left, top, right, _ = win32gui.GetWindowRect(edit_hwnd)
             sx, sy = right + 10, top + 6
             win32api.SetCursorPos((sx, sy))
@@ -505,7 +505,7 @@ class WH6Executor:
             edit_hwnd = _visible_price_edit(acct_hwnd, primary_aid, alt_aid) or edit_hwnd
         if _prices_equal(_read_control_text(edit_hwnd), price):
             return
-        readback = ''
+        readback = ""
         for _ in range(2):
             _set_text_fast(
                 edit_hwnd,
@@ -522,7 +522,7 @@ class WH6Executor:
             readback = _read_control_text(edit_hwnd)
             if _prices_equal(readback, price):
                 return
-        raise WH6SafetyError(f'价格回读校验失败: 期望 {price}, 实际 {readback!r}')
+        raise WH6SafetyError(f"价格回读校验失败: 期望 {price}, 实际 {readback!r}")
 
     def reconcile_after_submit(
         self,
@@ -548,9 +548,9 @@ class WH6Executor:
                     btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
                     if btn:
                         dismiss_dialog(dlg, btn)
-                    return f'REJECTED:{dec.reason}'
+                    return f"REJECTED:{dec.reason}"
                 if dec.category == PopupCategory.UNKNOWN:
-                    return f'UNKNOWN_POPUP:{dec.reason}'
+                    return f"UNKNOWN_POPUP:{dec.reason}"
             snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
             if snap.orders is not None:
                 assigned_rows, excess_unassigned = _find_new_matching_rows(
@@ -562,29 +562,29 @@ class WH6Executor:
                 # 1) Unique newly assigned 合同号 matching contract/side/offset/lots
                 if len(assigned_rows) == 1:
                     row = assigned_rows[0]
-                    cno = (row.get('合同号') or '').strip()
-                    st_txt = str(row.get('状态') or '').strip()
+                    cno = (row.get("合同号") or "").strip()
+                    st_txt = str(row.get("状态") or "").strip()
                     if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
-                        return f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
+                        return f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(":")
                     if cno:
                         return f"ORDER:{st_txt or 'UNKNOWN'}:{cno}"
-                    return 'UNKNOWN_NO_ORDER_ID'
+                    return "UNKNOWN_NO_ORDER_ID"
                 if len(assigned_rows) > 1:
-                    return 'UNKNOWN_AMBIGUOUS'
+                    return "UNKNOWN_AMBIGUOUS"
                 # 2) Excess newly added rows without 合同号 (e.g. transient '已发' or immediate '废单')
                 if len(excess_unassigned) == 1:
                     row = excess_unassigned[0]
-                    st_txt = str(row.get('状态') or '').strip()
+                    st_txt = str(row.get("状态") or "").strip()
                     if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
-                        return f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
+                        return f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(":")
                     if st_txt:
                         last_transient_status = st_txt
                 elif len(excess_unassigned) > 1:
-                    return 'UNKNOWN_AMBIGUOUS'
+                    return "UNKNOWN_AMBIGUOUS"
             time.sleep(0.25)
         if last_transient_status:
             return f"UNKNOWN_NO_ORDER_ID:{last_transient_status}"
-        return 'UNKNOWN_TIMEOUT'
+        return "UNKNOWN_TIMEOUT"
 
     @staticmethod
     def _classify_submit_reconcile_result(
@@ -598,8 +598,8 @@ class WH6Executor:
         timeout_reason: str | None = None,
     ) -> ExecutionResult:
         """Unified S07/S08/S09 post-send result classification (FIX-R01)."""
-        raw_reconciled = (reconciled or '').strip()
-        if raw_reconciled.startswith('REJECTED:'):
+        raw_reconciled = (reconciled or "").strip()
+        if raw_reconciled.startswith("REJECTED:"):
             ctx.record_event(
                 OperationStep.S09_RECONCILE,
                 RecoveryAction.PAUSE_OR_RECONCILE,
@@ -618,13 +618,13 @@ class WH6Executor:
                 baseline_order_ids=baseline_ids,
                 diagnostic_events=tuple(ctx.events),
             )
-        if raw_reconciled.startswith('ORDER:'):
-            parts = raw_reconciled.split(':', 2)
-            raw_status = parts[1].strip() if len(parts) >= 2 else ''
-            order_id = parts[2].strip() if len(parts) >= 3 else ''
+        if raw_reconciled.startswith("ORDER:"):
+            parts = raw_reconciled.split(":", 2)
+            raw_status = parts[1].strip() if len(parts) >= 2 else ""
+            order_id = parts[2].strip() if len(parts) >= 3 else ""
             parsed = parse_wh6_order_status(raw_status)
             if parsed == OrderStatus.REJECTED:
-                rej_reason = f'REJECTED:{raw_status}'
+                rej_reason = f"REJECTED:{raw_status}"
                 ctx.record_event(
                     OperationStep.S09_RECONCILE,
                     RecoveryAction.PAUSE_OR_RECONCILE,
@@ -662,7 +662,7 @@ class WH6Executor:
                     baseline_order_ids=baseline_ids,
                     diagnostic_events=tuple(ctx.events),
                 )
-            unk_reason = 'UNKNOWN_NO_ORDER_ID' if not order_id else f'UNKNOWN_STATUS:{raw_status}'
+            unk_reason = "UNKNOWN_NO_ORDER_ID" if not order_id else f"UNKNOWN_STATUS:{raw_status}"
             ctx.record_event(
                 OperationStep.S09_RECONCILE,
                 RecoveryAction.PAUSE_OR_RECONCILE,
@@ -675,19 +675,19 @@ class WH6Executor:
                 unk_reason,
                 texts,
                 contract_rb,
-                'UNKNOWN',
+                "UNKNOWN",
                 definitely_not_sent=False,
                 send_possible=True,
                 baseline_order_ids=baseline_ids,
                 diagnostic_events=tuple(ctx.events),
             )
 
-        if raw_reconciled == 'UNKNOWN_TIMEOUT' and timeout_reason:
+        if raw_reconciled == "UNKNOWN_TIMEOUT" and timeout_reason:
             unk_reason = timeout_reason
-        elif raw_reconciled.startswith('UNKNOWN'):
+        elif raw_reconciled.startswith("UNKNOWN"):
             unk_reason = raw_reconciled
         else:
-            unk_reason = f'UNKNOWN:{raw_reconciled}' if raw_reconciled else 'UNKNOWN'
+            unk_reason = f"UNKNOWN:{raw_reconciled}" if raw_reconciled else "UNKNOWN"
         ctx.record_event(
             OperationStep.S09_RECONCILE,
             RecoveryAction.PAUSE_OR_RECONCILE,
@@ -700,7 +700,7 @@ class WH6Executor:
             unk_reason,
             texts,
             contract_rb,
-            'UNKNOWN',
+            "UNKNOWN",
             definitely_not_sent=False,
             send_possible=True,
             baseline_order_ids=baseline_ids,
@@ -721,9 +721,9 @@ class WH6Executor:
         try:
             snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
         except Exception:
-            return False, 'UNKNOWN'
+            return False, "UNKNOWN"
         if snap_after.orders is None:
-            return False, 'UNKNOWN'
+            return False, "UNKNOWN"
         assigned_rows, excess_unassigned = _find_new_matching_rows(
             snap_after.orders,
             contract=intent.contract,
@@ -734,25 +734,25 @@ class WH6Executor:
             return True, None
         if len(assigned_rows) == 1 and not excess_unassigned:
             row = assigned_rows[0]
-            cno = (row.get('合同号') or '').strip()
-            st_txt = str(row.get('状态') or '').strip()
+            cno = (row.get("合同号") or "").strip()
+            st_txt = str(row.get("状态") or "").strip()
             if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
-                return False, f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
+                return False, f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(":")
             if cno:
                 return False, f"ORDER:{st_txt or 'UNKNOWN'}:{cno}"
-            return False, 'UNKNOWN_NO_ORDER_ID'
+            return False, "UNKNOWN_NO_ORDER_ID"
         if not assigned_rows and len(excess_unassigned) == 1:
             row = excess_unassigned[0]
-            st_txt = str(row.get('状态') or '').strip()
+            st_txt = str(row.get("状态") or "").strip()
             if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
-                return False, f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(':')
-            return False, (f"UNKNOWN_NO_ORDER_ID:{st_txt}" if st_txt else 'UNKNOWN_NO_ORDER_ID')
-        return False, 'UNKNOWN_AMBIGUOUS'
+                return False, f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(":")
+            return False, (f"UNKNOWN_NO_ORDER_ID:{st_txt}" if st_txt else "UNKNOWN_NO_ORDER_ID")
+        return False, "UNKNOWN_AMBIGUOUS"
 
     def _target_button_aid(self, action: str) -> int:
-        if action in {'SELL_CLOSE', 'BUY_CLOSE'}:
+        if action in {"SELL_CLOSE", "BUY_CLOSE"}:
             return self._aid("close_btn", 3520)
-        if action == 'BUY_OPEN':
+        if action == "BUY_OPEN":
             return self._aid("buy_open_btn", 2026)
         return self._aid("sell_open_btn", 2027)
 
@@ -781,7 +781,7 @@ class WH6Executor:
 
         # 1) Contract: BOTH edit box AND trading panel must match
         contract_edit_txt = self._read_contract_edit_text(ctx.account_hwnd)
-        panel_contract = (pre_submit_snap.current_contract or '').strip()
+        panel_contract = (pre_submit_snap.current_contract or "").strip()
         if (
             contract_edit_txt is None
             or contract_edit_txt.upper() != intent.contract.upper()
@@ -825,25 +825,25 @@ class WH6Executor:
                 )
 
         # 4) Action button + position & selected-row verification for close (FIX-R05 / AUD-08)
-        if intent.action in {'SELL_CLOSE', 'BUY_CLOSE'}:
-            target_dir = '多' if intent.action == 'SELL_CLOSE' else '空'
+        if intent.action in {"SELL_CLOSE", "BUY_CLOSE"}:
+            target_dir = "多" if intent.action == "SELL_CLOSE" else "空"
             pos_row = next(
                 (
                     r
                     for r in pre_submit_snap.positions
-                    if (r.get('合约') or '').upper() == intent.contract.upper() and r.get('方向') == target_dir
+                    if (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == target_dir
                 ),
                 None,
             )
             if pos_row is None:
-                raise WH6SafetyError(f'未找到 {intent.contract} {target_dir} 仓，拒绝平仓', send_possible=False)
-            avail_raw = pos_row.get('可用')
+                raise WH6SafetyError(f"未找到 {intent.contract} {target_dir} 仓，拒绝平仓", send_possible=False)
+            avail_raw = pos_row.get("可用")
             if avail_raw is None or not str(avail_raw).strip():
-                avail_raw = pos_row.get('总仓')
+                avail_raw = pos_row.get("总仓")
             avail_qty = parse_wh6_nonneg_int(avail_raw)
             if avail_qty is not None and avail_qty < intent.lots:
                 raise WH6SafetyError(
-                    f'{intent.contract} {target_dir} 可平数量不足 (可用={avail_qty}, 需要={intent.lots})，拒绝平仓',
+                    f"{intent.contract} {target_dir} 可平数量不足 (可用={avail_qty}, 需要={intent.lots})，拒绝平仓",
                     send_possible=False,
                 )
             pos_table_aid = self._aid("positions_table", 2410)
@@ -855,8 +855,8 @@ class WH6Executor:
                     None,
                     "CLOSE_SELECTED_ROW_UNREADABLE",
                 )
-            sel_contract = str(sel_pos.get('合约') or '').strip()
-            sel_dir = str(sel_pos.get('方向') or '').strip()
+            sel_contract = str(sel_pos.get("合约") or "").strip()
+            sel_dir = str(sel_pos.get("方向") or "").strip()
             if sel_contract.upper() != intent.contract.upper() or sel_dir != target_dir:
                 return (
                     OperationStep.S05_ACTION,
@@ -901,7 +901,9 @@ class WH6Executor:
     ) -> tuple[bool, str]:
         """Apply bounded RETRY_STEP / RESTART before S07; returns (can_continue, stop_reason)."""
         if ctx.send_possible:
-            ctx.record_event(failed_step, RecoveryAction.PAUSE_OR_RECONCILE, result=reason, code="POST_BOUNDARY_NO_RETRY")
+            ctx.record_event(
+                failed_step, RecoveryAction.PAUSE_OR_RECONCILE, result=reason, code="POST_BOUNDARY_NO_RETRY"
+            )
             return False, f"POST_BOUNDARY:{reason}"
 
         if time.monotonic() >= ctx.prepare_deadline:
@@ -961,11 +963,11 @@ class WH6Executor:
         client_order_id: str = "",
     ) -> ExecutionResult:
         if intent.action not in _ACTION_EXPECTATIONS:
-            raise WH6SafetyError(f'不支持的交易动作: {intent.action}')
+            raise WH6SafetyError(f"不支持的交易动作: {intent.action}")
         if intent.lots <= 0:
-            raise WH6SafetyError(f'手数必须为正整数: {intent.lots}')
-        if intent.price_mode == 'LIMIT' and not intent.price:
-            raise WH6SafetyError('LIMIT 模式必须提供 price')
+            raise WH6SafetyError(f"手数必须为正整数: {intent.lots}")
+        if intent.price_mode == "LIMIT" and not intent.price:
+            raise WH6SafetyError("LIMIT 模式必须提供 price")
 
         now_mono = time.monotonic()
         ctx = OperationContext(
@@ -986,11 +988,13 @@ class WH6Executor:
             if not ctx.send_possible and check_execution_allowed is not None:
                 allowed, deny_reason = check_execution_allowed()
                 if not allowed:
-                    ctx.record_event(ctx.step, RecoveryAction.PAUSE_OR_RECONCILE, result=deny_reason, code="INTENT_EXPIRED")
+                    ctx.record_event(
+                        ctx.step, RecoveryAction.PAUSE_OR_RECONCILE, result=deny_reason, code="INTENT_EXPIRED"
+                    )
                     return ExecutionResult(
                         False,
                         intent.dry_run,
-                        f'INTENT_EXPIRED:{deny_reason}',
+                        f"INTENT_EXPIRED:{deny_reason}",
                         [],
                         contract_rb,
                         definitely_not_sent=True,
@@ -1004,7 +1008,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         intent.dry_run,
-                        'RECOVERY_BUDGET_EXHAUSTED:S01_PREPARE',
+                        "RECOVERY_BUDGET_EXHAUSTED:S01_PREPARE",
                         [],
                         contract_rb,
                         definitely_not_sent=True,
@@ -1014,7 +1018,7 @@ class WH6Executor:
                 try:
                     pid, acct_hwnd, snap = self._prepare()
                     if snap.positions is None:
-                        raise WH6SafetyError('当前未处于持仓页，无法确认持仓与按钮映射')
+                        raise WH6SafetyError("当前未处于持仓页，无法确认持仓与按钮映射")
                     ctx.pid = pid
                     ctx.account_hwnd = acct_hwnd
                     ctx.account_id = snap.process.masked_account
@@ -1044,9 +1048,9 @@ class WH6Executor:
                 assert ctx.pid is not None and ctx.account_hwnd is not None
                 try:
                     if not _is_window_usable(ctx.account_hwnd):
-                        raise WH6SafetyError('账户窗口句柄失效或已最小化')
+                        raise WH6SafetyError("账户窗口句柄失效或已最小化")
                     cur_edit = self._read_contract_edit_text(ctx.account_hwnd)
-                    cur_panel = (last_snap.current_contract or '') if last_snap is not None else ''
+                    cur_panel = (last_snap.current_contract or "") if last_snap is not None else ""
                     if (
                         cur_edit is not None
                         and cur_edit.upper() == intent.contract.upper()
@@ -1054,7 +1058,13 @@ class WH6Executor:
                     ):
                         contract_rb = cur_panel
                         ctx.verified_fields.add("contract")
-                        ctx.record_event(OperationStep.S02_CONTRACT, RecoveryAction.CONTINUE, expected=intent.contract, actual=contract_rb, result="ALREADY_MATCHED")
+                        ctx.record_event(
+                            OperationStep.S02_CONTRACT,
+                            RecoveryAction.CONTINUE,
+                            expected=intent.contract,
+                            actual=contract_rb,
+                            result="ALREADY_MATCHED",
+                        )
                     else:
                         contract_rb = self.set_contract(
                             ctx.pid,
@@ -1065,7 +1075,13 @@ class WH6Executor:
                         ctx.verified_fields.add("contract")
                         # Switching contract can auto-reset lots/price -> invalidate downstream
                         ctx.verified_fields.difference_update({"quantity", "price", "action"})
-                        ctx.record_event(OperationStep.S02_CONTRACT, RecoveryAction.CONTINUE, expected=intent.contract, actual=contract_rb, result="SET_OK")
+                        ctx.record_event(
+                            OperationStep.S02_CONTRACT,
+                            RecoveryAction.CONTINUE,
+                            expected=intent.contract,
+                            actual=contract_rb,
+                            result="SET_OK",
+                        )
                     ctx.step = OperationStep.S03_QUANTITY
                 except WH6SafetyError as exc:
                     if self._is_non_recoverable_pre_send_error(exc):
@@ -1091,14 +1107,26 @@ class WH6Executor:
                 assert ctx.pid is not None and ctx.account_hwnd is not None
                 try:
                     if not _is_window_usable(ctx.account_hwnd):
-                        raise WH6SafetyError('账户窗口句柄失效或已最小化')
+                        raise WH6SafetyError("账户窗口句柄失效或已最小化")
                     if self._read_lots_edit_text(ctx.account_hwnd) == str(intent.lots):
                         ctx.verified_fields.add("quantity")
-                        ctx.record_event(OperationStep.S03_QUANTITY, RecoveryAction.CONTINUE, expected=intent.lots, actual=intent.lots, result="ALREADY_MATCHED")
+                        ctx.record_event(
+                            OperationStep.S03_QUANTITY,
+                            RecoveryAction.CONTINUE,
+                            expected=intent.lots,
+                            actual=intent.lots,
+                            result="ALREADY_MATCHED",
+                        )
                     else:
                         self.set_lots(ctx.account_hwnd, intent.lots, pid=ctx.pid)
                         ctx.verified_fields.add("quantity")
-                        ctx.record_event(OperationStep.S03_QUANTITY, RecoveryAction.CONTINUE, expected=intent.lots, actual=intent.lots, result="SET_OK")
+                        ctx.record_event(
+                            OperationStep.S03_QUANTITY,
+                            RecoveryAction.CONTINUE,
+                            expected=intent.lots,
+                            actual=intent.lots,
+                            result="SET_OK",
+                        )
                     ctx.step = OperationStep.S04_PRICE
                 except WH6SafetyError as exc:
                     if self._is_non_recoverable_pre_send_error(exc):
@@ -1124,22 +1152,40 @@ class WH6Executor:
                 assert ctx.pid is not None and ctx.account_hwnd is not None
                 try:
                     if not _is_window_usable(ctx.account_hwnd):
-                        raise WH6SafetyError('账户窗口句柄失效或已最小化')
+                        raise WH6SafetyError("账户窗口句柄失效或已最小化")
                     cur_price = self._read_price_edit_text(ctx.account_hwnd, intent.price_mode)
-                    if intent.price_mode == 'LIMIT':
+                    if intent.price_mode == "LIMIT":
                         assert intent.price is not None
                         if _prices_equal(cur_price, intent.price):
                             ctx.verified_fields.add("price")
-                            ctx.record_event(OperationStep.S04_PRICE, RecoveryAction.CONTINUE, expected=intent.price, actual=cur_price, result="ALREADY_MATCHED")
+                            ctx.record_event(
+                                OperationStep.S04_PRICE,
+                                RecoveryAction.CONTINUE,
+                                expected=intent.price,
+                                actual=cur_price,
+                                result="ALREADY_MATCHED",
+                            )
                         else:
                             self.set_limit_price(ctx.account_hwnd, intent.price, pid=ctx.pid)
                             ctx.verified_fields.add("price")
-                            ctx.record_event(OperationStep.S04_PRICE, RecoveryAction.CONTINUE, expected=intent.price, actual=intent.price, result="SET_OK")
+                            ctx.record_event(
+                                OperationStep.S04_PRICE,
+                                RecoveryAction.CONTINUE,
+                                expected=intent.price,
+                                actual=intent.price,
+                                result="SET_OK",
+                            )
                     else:
                         exp_lbl = _PRICE_MODE_LABELS.get(intent.price_mode)
                         if cur_price == exp_lbl:
                             ctx.verified_fields.add("price")
-                            ctx.record_event(OperationStep.S04_PRICE, RecoveryAction.CONTINUE, expected=exp_lbl, actual=cur_price, result="ALREADY_MATCHED")
+                            ctx.record_event(
+                                OperationStep.S04_PRICE,
+                                RecoveryAction.CONTINUE,
+                                expected=exp_lbl,
+                                actual=cur_price,
+                                result="ALREADY_MATCHED",
+                            )
                         else:
                             self.set_price_mode(
                                 ctx.pid,
@@ -1148,7 +1194,13 @@ class WH6Executor:
                                 deadline=ctx.prepare_deadline,
                             )
                             ctx.verified_fields.add("price")
-                            ctx.record_event(OperationStep.S04_PRICE, RecoveryAction.CONTINUE, expected=exp_lbl, actual=exp_lbl, result="SET_OK")
+                            ctx.record_event(
+                                OperationStep.S04_PRICE,
+                                RecoveryAction.CONTINUE,
+                                expected=exp_lbl,
+                                actual=exp_lbl,
+                                result="SET_OK",
+                            )
                     ctx.step = OperationStep.S05_ACTION
                 except WH6SafetyError as exc:
                     if self._is_non_recoverable_pre_send_error(exc):
@@ -1174,37 +1226,45 @@ class WH6Executor:
                 assert ctx.pid is not None and ctx.account_hwnd is not None
                 try:
                     if not _is_window_usable(ctx.account_hwnd):
-                        raise WH6SafetyError('账户窗口句柄失效或已最小化')
-                    if intent.action in {'SELL_CLOSE', 'BUY_CLOSE'}:
+                        raise WH6SafetyError("账户窗口句柄失效或已最小化")
+                    if intent.action in {"SELL_CLOSE", "BUY_CLOSE"}:
                         snap_pos = read_account_snapshot(
                             ctx.pid,
                             account_hwnd=ctx.account_hwnd,
                             expected_account=self.expected_account,
                         )
                         if snap_pos.positions is None:
-                            raise WH6SafetyError('平仓前持仓表不可读')
-                        target_dir = '多' if intent.action == 'SELL_CLOSE' else '空'
+                            raise WH6SafetyError("平仓前持仓表不可读")
+                        target_dir = "多" if intent.action == "SELL_CLOSE" else "空"
                         has_pos = any(
-                            (r.get('合约') or '').upper() == intent.contract.upper() and r.get('方向') == target_dir
+                            (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == target_dir
                             for r in snap_pos.positions
                         )
                         if not has_pos:
-                            raise WH6SafetyError(f'未找到 {intent.contract} {target_dir} 仓，拒绝平仓')
+                            raise WH6SafetyError(f"未找到 {intent.contract} {target_dir} 仓，拒绝平仓")
                         pos_table_aid = self._aid("positions_table", 2410)
                         if not _select_list_row(
                             ctx.pid,
                             ctx.account_hwnd,
                             pos_table_aid,
-                            lambda r: (r.get('合约') or '').upper() == intent.contract.upper() and r.get('方向') == target_dir,
+                            lambda r, _td=target_dir: (
+                                (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == _td
+                            ),
                         ):
-                            raise WH6SafetyError(f'无法在持仓表中选中 {intent.contract} {target_dir} 行')
+                            raise WH6SafetyError(f"无法在持仓表中选中 {intent.contract} {target_dir} 行")
                     button_aid = self._target_button_aid(intent.action)
                     found_btn = _find_child_by_aid(ctx.account_hwnd, button_aid)
                     if found_btn is None:
-                        raise WH6SafetyError(f'未找到交易按钮 ({button_aid})')
+                        raise WH6SafetyError(f"未找到交易按钮 ({button_aid})")
                     btn_hwnd = found_btn
                     ctx.verified_fields.add("action")
-                    ctx.record_event(OperationStep.S05_ACTION, RecoveryAction.CONTINUE, expected=intent.action, actual=str(button_aid), result="READY")
+                    ctx.record_event(
+                        OperationStep.S05_ACTION,
+                        RecoveryAction.CONTINUE,
+                        expected=intent.action,
+                        actual=str(button_aid),
+                        result="READY",
+                    )
                     ctx.step = OperationStep.S06_VERIFY
                 except WH6SafetyError as exc:
                     if self._is_non_recoverable_pre_send_error(exc):
@@ -1257,11 +1317,16 @@ class WH6Executor:
                 if check_execution_allowed is not None:
                     allowed, deny_reason = check_execution_allowed()
                     if not allowed:
-                        ctx.record_event(OperationStep.S06_VERIFY, RecoveryAction.PAUSE_OR_RECONCILE, result=deny_reason, code="INTENT_EXPIRED")
+                        ctx.record_event(
+                            OperationStep.S06_VERIFY,
+                            RecoveryAction.PAUSE_OR_RECONCILE,
+                            result=deny_reason,
+                            code="INTENT_EXPIRED",
+                        )
                         return ExecutionResult(
                             False,
                             intent.dry_run,
-                            f'INTENT_EXPIRED:{deny_reason}',
+                            f"INTENT_EXPIRED:{deny_reason}",
                             [],
                             contract_rb,
                             definitely_not_sent=True,
@@ -1280,7 +1345,7 @@ class WH6Executor:
                     return ExecutionResult(
                         True,
                         True,
-                        'DRY_RUN_VERIFIED',
+                        "DRY_RUN_VERIFIED",
                         [],
                         contract_rb,
                         definitely_not_sent=True,
@@ -1332,11 +1397,16 @@ class WH6Executor:
                                     ctx.pid, ctx.account_hwnd, intent, baseline
                                 )
                                 if no_new:
-                                    ctx.record_event(OperationStep.S07_CONFIRM, RecoveryAction.PAUSE_OR_RECONCILE, result=dec.reason, code="PRE_SEND_REJECTED")
+                                    ctx.record_event(
+                                        OperationStep.S07_CONFIRM,
+                                        RecoveryAction.PAUSE_OR_RECONCILE,
+                                        result=dec.reason,
+                                        code="PRE_SEND_REJECTED",
+                                    )
                                     return ExecutionResult(
                                         False,
                                         False,
-                                        f'PRE_SEND_REJECTED:{dec.reason}',
+                                        f"PRE_SEND_REJECTED:{dec.reason}",
                                         list(dlg.body_texts),
                                         contract_rb,
                                         definitely_not_sent=True,
@@ -1346,11 +1416,11 @@ class WH6Executor:
                                     )
                                 return self._classify_submit_reconcile_result(
                                     ctx,
-                                    found_status or 'UNKNOWN',
+                                    found_status or "UNKNOWN",
                                     texts=list(dlg.body_texts),
                                     contract_rb=contract_rb,
                                     baseline_ids=baseline_ids,
-                                    success_reason='CONFIRMED_NO_DIALOG',
+                                    success_reason="CONFIRMED_NO_DIALOG",
                                 )
                             if dec.category == PopupCategory.UNKNOWN:
                                 ctx.record_event(
@@ -1361,11 +1431,11 @@ class WH6Executor:
                                 )
                                 return self._classify_submit_reconcile_result(
                                     ctx,
-                                    f'UNKNOWN_POPUP:{dec.reason}',
+                                    f"UNKNOWN_POPUP:{dec.reason}",
                                     texts=list(dlg.body_texts),
                                     contract_rb=contract_rb,
                                     baseline_ids=baseline_ids,
-                                    success_reason='CONFIRMED_NO_DIALOG',
+                                    success_reason="CONFIRMED_NO_DIALOG",
                                 )
                         if dialog_hwnd is not None:
                             break
@@ -1390,8 +1460,8 @@ class WH6Executor:
                         texts=[],
                         contract_rb=contract_rb,
                         baseline_ids=baseline_ids,
-                        success_reason='CONFIRMED_NO_DIALOG',
-                        timeout_reason='UNKNOWN_NO_CONFIRM_DIALOG',
+                        success_reason="CONFIRMED_NO_DIALOG",
+                        timeout_reason="UNKNOWN_NO_CONFIRM_DIALOG",
                     )
 
                 time.sleep(0.15)
@@ -1402,8 +1472,8 @@ class WH6Executor:
                 if verified:
                     verify_simulation_process(ctx.pid, expected_account=self.expected_account)
 
-                cancel_hwnd = buttons.get('取消')
-                confirm_hwnd = buttons.get('确定')
+                cancel_hwnd = buttons.get("取消")
+                confirm_hwnd = buttons.get("确定")
                 if not verified or confirm_hwnd is None:
                     if cancel_hwnd:
                         _click_hwnd(cancel_hwnd)
@@ -1416,7 +1486,7 @@ class WH6Executor:
                             dialog_closed = True
                             break
                         time.sleep(0.05)
-                    reason = f'DIALOG_MISMATCH:{verify_detail}' if not verified else 'NO_CONFIRM_BTN'
+                    reason = f"DIALOG_MISMATCH:{verify_detail}" if not verified else "NO_CONFIRM_BTN"
                     no_new, found_status = self._check_no_new_order_after_cancel(
                         ctx.pid, ctx.account_hwnd, intent, baseline
                     )
@@ -1440,8 +1510,10 @@ class WH6Executor:
                             baseline_order_ids=baseline_ids,
                             diagnostic_events=tuple(ctx.events),
                         )
-                    if dialog_closed and found_status and (
-                        found_status.startswith('ORDER:') or found_status.startswith('REJECTED:')
+                    if (
+                        dialog_closed
+                        and found_status
+                        and (found_status.startswith("ORDER:") or found_status.startswith("REJECTED:"))
                     ):
                         return self._classify_submit_reconcile_result(
                             ctx,
@@ -1449,16 +1521,21 @@ class WH6Executor:
                             texts=texts,
                             contract_rb=contract_rb,
                             baseline_ids=baseline_ids,
-                            success_reason='CONFIRMED_AFTER_CANCEL_CHECK',
+                            success_reason="CONFIRMED_AFTER_CANCEL_CHECK",
                         )
-                    ctx.record_event(OperationStep.S07_CONFIRM, RecoveryAction.PAUSE_OR_RECONCILE, result=found_status or reason, code="CANCEL_UNVERIFIED")
+                    ctx.record_event(
+                        OperationStep.S07_CONFIRM,
+                        RecoveryAction.PAUSE_OR_RECONCILE,
+                        result=found_status or reason,
+                        code="CANCEL_UNVERIFIED",
+                    )
                     return ExecutionResult(
                         False,
                         False,
-                        found_status or f'UNKNOWN_CANCEL_UNVERIFIED:{reason}',
+                        found_status or f"UNKNOWN_CANCEL_UNVERIFIED:{reason}",
                         texts,
                         contract_rb,
-                        'UNKNOWN',
+                        "UNKNOWN",
                         definitely_not_sent=False,
                         send_possible=True,
                         baseline_order_ids=baseline_ids,
@@ -1488,12 +1565,12 @@ class WH6Executor:
                     texts=texts,
                     contract_rb=contract_rb,
                     baseline_ids=baseline_ids,
-                    success_reason='CONFIRMED',
+                    success_reason="CONFIRMED",
                 )
             except WH6SafetyError as exc:
                 raise WH6SafetyError(str(exc), send_possible=True) from exc
             except Exception as exc:
-                raise WH6SafetyError(f'越过发送边界后执行异常: {exc}', send_possible=True) from exc
+                raise WH6SafetyError(f"越过发送边界后执行异常: {exc}", send_possible=True) from exc
 
     def cancel_order(
         self,
@@ -1527,7 +1604,7 @@ class WH6Executor:
     ) -> ExecutionResult:
         """Poll WH6 orders table to confirm terminal cancel/fill state instead of trusting dialog click."""
         deadline = time.monotonic() + timeout
-        last_status = ''
+        last_status = ""
         last_filled: int | None = None
         saw_target_row = False
         target_no = contract_no.strip()
@@ -1543,7 +1620,7 @@ class WH6Executor:
                         return ExecutionResult(
                             False,
                             dry_run,
-                            f'CANCEL_REJECTED:{dec.reason}',
+                            f"CANCEL_REJECTED:{dec.reason}",
                             list(texts) + list(dlg.body_texts),
                             reconciled_status=last_status or None,
                             filled_quantity=last_filled,
@@ -1553,7 +1630,7 @@ class WH6Executor:
                         return ExecutionResult(
                             False,
                             dry_run,
-                            f'UNKNOWN_POPUP:{dec.reason}',
+                            f"UNKNOWN_POPUP:{dec.reason}",
                             list(texts) + list(dlg.body_texts),
                             reconciled_status=last_status or None,
                             filled_quantity=last_filled,
@@ -1564,12 +1641,12 @@ class WH6Executor:
             snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
             if snap_after.orders is not None:
                 row_after = next(
-                    (r for r in snap_after.orders if (r.get('合同号') or '').strip() == target_no),
+                    (r for r in snap_after.orders if (r.get("合同号") or "").strip() == target_no),
                     None,
                 )
                 if row_after is not None:
                     saw_target_row = True
-                status_after = str((row_after or {}).get('状态') or '').strip()
+                status_after = str((row_after or {}).get("状态") or "").strip()
                 filled_qty = self._parse_row_filled_qty(row_after)
                 if status_after:
                     last_status = status_after
@@ -1581,7 +1658,7 @@ class WH6Executor:
                     return ExecutionResult(
                         True,
                         dry_run,
-                        'CANCELED',
+                        "CANCELED",
                         texts,
                         reconciled_status=status_after,
                         filled_quantity=last_filled,
@@ -1591,7 +1668,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         dry_run,
-                        f'FILLED:{status_after}',
+                        f"FILLED:{status_after}",
                         texts,
                         reconciled_status=status_after,
                         filled_quantity=last_filled,
@@ -1601,7 +1678,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         dry_run,
-                        f'CANCEL_REJECTED:{status_after}',
+                        f"CANCEL_REJECTED:{status_after}",
                         texts,
                         reconciled_status=status_after,
                         filled_quantity=last_filled,
@@ -1613,7 +1690,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         dry_run,
-                        'UNKNOWN_CANCEL_ROW_UNREADABLE',
+                        "UNKNOWN_CANCEL_ROW_UNREADABLE",
                         texts,
                         reconciled_status=None,
                         filled_quantity=last_filled,
@@ -1623,7 +1700,7 @@ class WH6Executor:
                 return ExecutionResult(
                     False,
                     dry_run,
-                    'CANCEL_REQUESTED',
+                    "CANCEL_REQUESTED",
                     texts,
                     reconciled_status=last_status or None,
                     filled_quantity=last_filled,
@@ -1646,7 +1723,7 @@ class WH6Executor:
                 return ExecutionResult(
                     False,
                     dry_run,
-                    f'INTENT_EXPIRED:{deny_reason}',
+                    f"INTENT_EXPIRED:{deny_reason}",
                     [],
                     definitely_not_sent=True,
                     send_possible=False,
@@ -1657,18 +1734,18 @@ class WH6Executor:
 
         # Check current actual order status FIRST: if already terminal, return real state without clicking (R14)
         pre_row = next(
-            (r for r in (snap_pre.orders or []) if (r.get('合同号') or '').strip() == target_no),
+            (r for r in (snap_pre.orders or []) if (r.get("合同号") or "").strip() == target_no),
             None,
         )
         if pre_row is not None:
-            pre_status_txt = str(pre_row.get('状态') or '').strip()
+            pre_status_txt = str(pre_row.get("状态") or "").strip()
             pre_filled = self._parse_row_filled_qty(pre_row)
             pre_parsed = parse_wh6_order_status(pre_status_txt)
             if pre_parsed == OrderStatus.CANCELED:
                 return ExecutionResult(
                     True,
                     dry_run,
-                    'CANCELED',
+                    "CANCELED",
                     [],
                     reconciled_status=pre_status_txt,
                     filled_quantity=pre_filled,
@@ -1678,7 +1755,7 @@ class WH6Executor:
                 return ExecutionResult(
                     False,
                     dry_run,
-                    f'FILLED:{pre_status_txt}',
+                    f"FILLED:{pre_status_txt}",
                     [],
                     reconciled_status=pre_status_txt,
                     filled_quantity=pre_filled,
@@ -1688,7 +1765,7 @@ class WH6Executor:
                 return ExecutionResult(
                     False,
                     dry_run,
-                    f'CANCEL_REJECTED:{pre_status_txt}',
+                    f"CANCEL_REJECTED:{pre_status_txt}",
                     [],
                     reconciled_status=pre_status_txt,
                     filled_quantity=pre_filled,
@@ -1706,7 +1783,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         dry_run,
-                        f'INTENT_EXPIRED:{deny_reason}',
+                        f"INTENT_EXPIRED:{deny_reason}",
                         [],
                         definitely_not_sent=True,
                         send_possible=False,
@@ -1715,12 +1792,12 @@ class WH6Executor:
                 pid,
                 acct_hwnd,
                 ord_table_aid,
-                lambda r: (r.get('合同号') or '').strip() == target_no,
+                lambda r: (r.get("合同号") or "").strip() == target_no,
             ):
                 return ExecutionResult(
                     False,
                     dry_run,
-                    f'未在委托表中找到合同号 {contract_no}',
+                    f"未在委托表中找到合同号 {contract_no}",
                     [],
                     definitely_not_sent=True,
                     send_possible=False,
@@ -1730,7 +1807,7 @@ class WH6Executor:
                 # FIX-R02: unreadable selection MUST NOT pass as verified -> retry then abort safely
                 last_sel_reason = "选中行不可读"
                 continue
-            sel_no = str(sel_row.get('合同号') or '').strip()
+            sel_no = str(sel_row.get("合同号") or "").strip()
             if sel_no == target_no:
                 selected_verified = True
                 break
@@ -1739,7 +1816,7 @@ class WH6Executor:
             return ExecutionResult(
                 False,
                 dry_run,
-                f'撤单目标行复核失败（期望 {target_no}，实际 {last_sel_reason}），已中止撤单',
+                f"撤单目标行复核失败（期望 {target_no}，实际 {last_sel_reason}），已中止撤单",
                 [],
                 definitely_not_sent=True,
                 send_possible=False,
@@ -1748,7 +1825,7 @@ class WH6Executor:
         cancel_aid = self._aid("cancel_btn", 1994)
         btn_hwnd = _find_child_by_aid(acct_hwnd, cancel_aid)
         if btn_hwnd is None:
-            raise WH6SafetyError(f'未找到撤单按钮 ({cancel_aid})', send_possible=False)
+            raise WH6SafetyError(f"未找到撤单按钮 ({cancel_aid})", send_possible=False)
 
         # Re-verify execution permission immediately before crossing cancel send boundary (FIX-R03)
         if check_execution_allowed is not None:
@@ -1757,7 +1834,7 @@ class WH6Executor:
                 return ExecutionResult(
                     False,
                     dry_run,
-                    f'INTENT_EXPIRED:{deny_reason}',
+                    f"INTENT_EXPIRED:{deny_reason}",
                     [],
                     definitely_not_sent=True,
                     send_possible=False,
@@ -1768,7 +1845,7 @@ class WH6Executor:
             return ExecutionResult(
                 True,
                 True,
-                'DRY_RUN_VERIFIED',
+                "DRY_RUN_VERIFIED",
                 [],
                 definitely_not_sent=True,
                 send_possible=False,
@@ -1798,20 +1875,36 @@ class WH6Executor:
                                 dismiss_dialog(dlg, btn)
                             snap_alert = read_account_snapshot(pid, account_hwnd=acct_hwnd)
                             row_alert = next(
-                                (r for r in (snap_alert.orders or []) if (r.get('合同号') or '').strip() == target_no),
+                                (r for r in (snap_alert.orders or []) if (r.get("合同号") or "").strip() == target_no),
                                 None,
                             )
-                            st_alert = str((row_alert or {}).get('状态') or '').strip()
+                            st_alert = str((row_alert or {}).get("状态") or "").strip()
                             fq_alert = self._parse_row_filled_qty(row_alert)
                             p_alert = parse_wh6_order_status(st_alert)
                             if p_alert == OrderStatus.CANCELED:
-                                return ExecutionResult(True, False, 'CANCELED', list(dlg.body_texts), reconciled_status=st_alert, filled_quantity=fq_alert, send_possible=True)
+                                return ExecutionResult(
+                                    True,
+                                    False,
+                                    "CANCELED",
+                                    list(dlg.body_texts),
+                                    reconciled_status=st_alert,
+                                    filled_quantity=fq_alert,
+                                    send_possible=True,
+                                )
                             if p_alert == OrderStatus.FILLED:
-                                return ExecutionResult(False, False, f'FILLED:{st_alert}', list(dlg.body_texts), reconciled_status=st_alert, filled_quantity=fq_alert, send_possible=True)
+                                return ExecutionResult(
+                                    False,
+                                    False,
+                                    f"FILLED:{st_alert}",
+                                    list(dlg.body_texts),
+                                    reconciled_status=st_alert,
+                                    filled_quantity=fq_alert,
+                                    send_possible=True,
+                                )
                             return ExecutionResult(
                                 False,
                                 False,
-                                f'CANCEL_REJECTED:{dec.reason}',
+                                f"CANCEL_REJECTED:{dec.reason}",
                                 list(dlg.body_texts),
                                 reconciled_status=st_alert or None,
                                 filled_quantity=fq_alert,
@@ -1821,7 +1914,7 @@ class WH6Executor:
                             return ExecutionResult(
                                 False,
                                 False,
-                                f'UNKNOWN_POPUP:{dec.reason}',
+                                f"UNKNOWN_POPUP:{dec.reason}",
                                 list(dlg.body_texts),
                                 reconciled_status=None,
                                 definitely_not_sent=False,
@@ -1837,24 +1930,24 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         False,
-                        'UNKNOWN_ORDERS_UNREADABLE',
+                        "UNKNOWN_ORDERS_UNREADABLE",
                         [],
                         reconciled_status=None,
                         definitely_not_sent=False,
                         send_possible=True,
                     )
                 row_after = next(
-                    (r for r in snap_after.orders if (r.get('合同号') or '').strip() == target_no),
+                    (r for r in snap_after.orders if (r.get("合同号") or "").strip() == target_no),
                     None,
                 )
-                status_after = str((row_after or {}).get('状态') or '').strip()
+                status_after = str((row_after or {}).get("状态") or "").strip()
                 filled_qty = self._parse_row_filled_qty(row_after)
                 parsed_status = parse_wh6_order_status(status_after)
                 if parsed_status == OrderStatus.CANCELED:
                     return ExecutionResult(
                         True,
                         False,
-                        'CANCELED',
+                        "CANCELED",
                         [],
                         reconciled_status=status_after,
                         filled_quantity=filled_qty,
@@ -1864,7 +1957,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         False,
-                        f'FILLED:{status_after}',
+                        f"FILLED:{status_after}",
                         [],
                         reconciled_status=status_after,
                         filled_quantity=filled_qty,
@@ -1874,7 +1967,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         False,
-                        f'CANCEL_REJECTED:{status_after}',
+                        f"CANCEL_REJECTED:{status_after}",
                         [],
                         reconciled_status=status_after,
                         filled_quantity=filled_qty,
@@ -1883,7 +1976,7 @@ class WH6Executor:
                 return ExecutionResult(
                     False,
                     False,
-                    'UNKNOWN',
+                    "UNKNOWN",
                     [],
                     reconciled_status=status_after or None,
                     filled_quantity=filled_qty,
@@ -1894,8 +1987,8 @@ class WH6Executor:
             time.sleep(0.15)
             texts, buttons = _read_dialog_texts(dialog_hwnd)
             cancel_ok, cancel_detail = verify_cancel_confirm_dialog(texts, target_no)
-            cancel_hwnd = buttons.get('取消')
-            confirm_hwnd = buttons.get('确定')
+            cancel_hwnd = buttons.get("取消")
+            confirm_hwnd = buttons.get("确定")
             if not cancel_ok or confirm_hwnd is None:
                 if cancel_hwnd:
                     _click_hwnd(cancel_hwnd)
@@ -1909,27 +2002,28 @@ class WH6Executor:
                         dialog_closed = True
                         break
                     time.sleep(0.05)
-                reason = f'CANCEL_DIALOG_MISMATCH:{cancel_detail}' if not cancel_ok else 'NO_CONFIRM_BTN'
+                reason = f"CANCEL_DIALOG_MISMATCH:{cancel_detail}" if not cancel_ok else "NO_CONFIRM_BTN"
+                dialog_snap_after: AccountSnapshot | None = None
                 try:
-                    snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
+                    dialog_snap_after = read_account_snapshot(pid, account_hwnd=acct_hwnd)
                 except Exception:
-                    snap_after = None
+                    dialog_snap_after = None
                 row_after = (
                     next(
-                        (r for r in (snap_after.orders or []) if (r.get('合同号') or '').strip() == target_no),
+                        (r for r in (dialog_snap_after.orders or []) if (r.get("合同号") or "").strip() == target_no),
                         None,
                     )
-                    if snap_after is not None and snap_after.orders is not None
+                    if dialog_snap_after is not None and dialog_snap_after.orders is not None
                     else None
                 )
-                status_after = str((row_after or {}).get('状态') or '').strip()
+                status_after = str((row_after or {}).get("状态") or "").strip()
                 filled_qty = self._parse_row_filled_qty(row_after)
                 parsed_after = parse_wh6_order_status(status_after)
                 if parsed_after == OrderStatus.CANCELED:
                     return ExecutionResult(
                         True,
                         False,
-                        'CANCELED',
+                        "CANCELED",
                         texts,
                         reconciled_status=status_after,
                         filled_quantity=filled_qty,
@@ -1940,7 +2034,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         False,
-                        f'FILLED:{status_after}',
+                        f"FILLED:{status_after}",
                         texts,
                         reconciled_status=status_after,
                         filled_quantity=filled_qty,
@@ -1951,7 +2045,7 @@ class WH6Executor:
                     return ExecutionResult(
                         False,
                         False,
-                        f'CANCEL_REJECTED:{status_after}',
+                        f"CANCEL_REJECTED:{status_after}",
                         texts,
                         reconciled_status=status_after,
                         filled_quantity=filled_qty,
@@ -1978,7 +2072,7 @@ class WH6Executor:
                 return ExecutionResult(
                     False,
                     False,
-                    f'UNKNOWN_CANCEL_UNVERIFIED:{reason}',
+                    f"UNKNOWN_CANCEL_UNVERIFIED:{reason}",
                     texts,
                     reconciled_status=status_after or None,
                     filled_quantity=filled_qty,
@@ -1997,4 +2091,4 @@ class WH6Executor:
         except WH6SafetyError as exc:
             raise WH6SafetyError(str(exc), send_possible=True) from exc
         except Exception as exc:
-            raise WH6SafetyError(f'撤单越界后执行异常: {exc}', send_possible=True) from exc
+            raise WH6SafetyError(f"撤单越界后执行异常: {exc}", send_possible=True) from exc

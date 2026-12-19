@@ -206,11 +206,7 @@ def derive_feed_banner(feed_status: Mapping[str, Any]) -> FeedBannerState:
     """Derive top-bar market feed status pill display state."""
     state = str(feed_status.get("state", "UNKNOWN"))
     recv = (feed_status.get("mailbox") or {}).get("received_count", 0)
-    dot_state = (
-        "ok"
-        if state in {"CONNECTED", "SUBSCRIBED", "RUNNING"}
-        else ("idle" if state == "STOPPED" else "warn")
-    )
+    dot_state = "ok" if state in {"CONNECTED", "SUBSCRIBED", "RUNNING"} else ("idle" if state == "STOPPED" else "warn")
     return FeedBannerState(text=f"行情: {state} (ticks={recv})", dot_state=dot_state)
 
 
@@ -310,7 +306,15 @@ def derive_alert_banner(
 
     for cid, warns in (warnings_by_contract or {}).items():
         for w in warns:
-            if w.startswith(("UNTRACKED_POS:", "PENDING_AMBIGUOUS:", "PENDING_UNCONFIRMED:", "PENDING_UNKNOWN:", "STATE_PERSIST_FAILED:")):
+            if w.startswith(
+                (
+                    "UNTRACKED_POS:",
+                    "PENDING_AMBIGUOUS:",
+                    "PENDING_UNCONFIRMED:",
+                    "PENDING_UNKNOWN:",
+                    "STATE_PERSIST_FAILED:",
+                )
+            ):
                 untracked_warnings.append(f"{cid}({w})")
 
     # 2. DEGRADED (部分功能受限): localized UNKNOWN pending or untracked warnings
@@ -424,7 +428,7 @@ class SymbolRowView:
 @dataclass(frozen=True)
 class ConfigSymbolRowView:
     contract_id: str
-    cells: tuple[str, str, str, str, str, str, str, str, str, str]
+    cells: tuple[str, str, str, str, str, str, str, str, str, str, str]
 
 
 @dataclass(frozen=True)
@@ -686,11 +690,7 @@ def derive_strategy_state_rows(
             peak_txt = "--"
             prot_txt = "--"
         loss_txt = f"{st.get('net_loss', '0')} / 连损{st.get('stop_streak', 0)}"
-        stop_txt = (
-            f"停开 ({st.get('day_stop_reason') or '触发日停'})"
-            if st.get("day_stop")
-            else "正常"
-        )
+        stop_txt = f"停开 ({st.get('day_stop_reason') or '触发日停'})" if st.get("day_stop") else "正常"
         rows.append((cid, pos_txt, theory_txt, sl_tp_txt, peak_txt, prot_txt, loss_txt, stop_txt))
     return rows
 

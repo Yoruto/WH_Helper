@@ -52,9 +52,7 @@ class OrdersSectionView(QTabWidget):
         trd_layout.setContentsMargins(0, 8, 0, 0)
         trd_card = make_card("实际成交记录 (Bridge)", trd_layout, stretch=1)
         self.trades_table = QTableWidget(0, 7)
-        self.trades_table.setHorizontalHeaderLabels(
-            ["成交时间", "合约", "买卖", "开平", "成交价", "手数", "成交号"]
-        )
+        self.trades_table.setHorizontalHeaderLabels(["成交时间", "合约", "买卖", "开平", "成交价", "手数", "成交号"])
         configure_table(self.trades_table)
         self.trades_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         trd_card.addWidget(self.trades_table, 1)
@@ -63,16 +61,15 @@ class OrdersSectionView(QTabWidget):
     def set_editing_locked(self, locked: bool) -> None:
         self.cancel_selected_btn.setEnabled(not locked)
         self.cancel_selected_btn.setToolTip(
-            "策略运行期间已锁定手工撤单，请先停止策略"
-            if locked
-            else "撤销当前选中的委托记录"
+            "策略运行期间已锁定手工撤单，请先停止策略" if locked else "撤销当前选中的委托记录"
         )
 
     def selected_order_id(self) -> str | None:
         row = self.ord_table.currentRow()
         if row < 0:
             return None
-        return self.ord_table.item(row, 7).text()
+        item = self.ord_table.item(row, 7)
+        return item.text() if item is not None else None
 
     def render_orders(self, rows: Sequence[Sequence[str]]) -> None:
         fill_table_rows(self.ord_table, rows)
