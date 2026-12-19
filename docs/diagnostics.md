@@ -1,0 +1,40 @@
+# 诊断、探测工具与排障指南
+
+---
+
+## 1. 常用诊断入口与工具
+
+| 工具 / 文件 | 用途 |
+| --- | --- |
+| `.local/workbench_runtime.log` | 工作台、策略循环、Bridge 恢复与异常日志 |
+| [tools/wh6_inspector/README.md](../tools/wh6_inspector/README.md) | WH6 只读 Win32 / UIA 控件树探测与连续监控工具（输出至 `.local/wh6-inspector/<timestamp>/`） |
+| [scripts/probe_wh6_fast_input.py](../scripts/probe_wh6_fast_input.py) | 快速输入控件定位探测 |
+| `WH_Helper.exe --verify-runtime` | 核验打包资源、依赖、配置及 CTP ASCII flow 目录 |
+| `WH_Helper.exe --smoke-test` | 离线加载冒烟自检 |
+
+---
+
+## 2. 常见故障排查链路
+
+### 2.1 出现 `UNKNOWN` 未确认委托告警
+1. 不要手动编辑或删除 `.local/wh6-bridge/state.json`，也不要盲目重发同一笔意图。
+2. 查看告警涉及的具体合约与 `client_id`：系统会自动周期查询 `get_orders/get_trades/get_positions` 并尝试协调。
+3. 若单合约存在 `UNKNOWN`，其他无关合约在条件满足时应继续正常执行；可在工作台点击「立即核对 / 处理未确认委托」触发一次立即查询。
+4. 若持续无法匹配，检查 WH6 模拟端实际委托与成交列表、账户连接状态以及 `.local/workbench_runtime.log`。
+
+### 2.2 只读查询超时或界面暂不可读
+- 只读超时**不会**产生交易 `UNKNOWN`，Watchdog 与 RecoveryManager 会自动恢复窗口与重试查询。
+- 检查文华 6 模拟端是否被最小化/关闭、是否弹出未知阻断弹窗、或是否出现登录失效。
+
+### 2.3 反复出现“通知”类弹窗
+- 使用 [tools/wh6_inspector/](../tools/wh6_inspector/README.md) 采集弹窗脱敏正文、按钮与控件类名。
+- 确认属非交易通知/公告后，在 [wh6_ui_map.json](../src/bridges/wh6/ui_tree/wh6_ui_map.json) / [popup_guard.py](../src/bridges/wh6/ui_tree/popup_guard.py) 添加精确 `SAFE_DISMISS` 规则；**严禁**按标题“通知”无条件点击“确定”。
+
+### 2.4 CTP 行情无更新或 Worker 断开
+- 先区分休市/非活跃合约与真正断线。
+- 检查 `config/runtime.json` 中 `ctp_front` 与 `broker_id` 是否可达。
+- 若含中文/空格路径，确认 `--verify-runtime` 中 `ascii_flow` 检查通过（`ctp_worker.py` 自动创建 ASCII flow 目录）。
+
+### 2.5 账户身份不匹配或无法登录
+- 核对 `.local/wh6_credentials.json` 与 `config/runtime.json` 中 `bridges.wh6.expected_account` 是否与当前打开的文华 6 模拟账户一致。
+- 若触发验证码或服务端认证要求，由用户在 WH6 模拟端手动完成认证，程序不会绕过。

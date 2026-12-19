@@ -2,8 +2,9 @@
 
 > **首要交付目标与规范优先级（V01-AUTO-RECOVERY）**：V0.1 首要目标为**用户明确启动策略后的无人值守连续运行、自动连接与心跳、自动数据查询及常见故障自动恢复**。详见 [自动运行能力重建方案](automatic-runtime-recovery.md)；当历史文档中的全局隔离、强制人工解除暂停或统一启动门禁要求与该方案冲突时，以 [automatic-runtime-recovery.md](automatic-runtime-recovery.md) 为准。
 
-状态：待实现及验收；本目录定义 v0.1 最低交付要求，不代表当前版本已经通过。
-代码审查基线：[fe1636f](https://github.com/Yoruto/WH_Helper/commit/fe1636f61bb4c77f659d23a9f49a11eb6dcb6ddf)（2026-12-18，含 `8ea8dd0` 工作台分层重构）。
+状态：核心能力与自动运行重建已在提交 `6d48e96`（2026-12-19）落地，待完成完整日盘/夜盘模拟端浸泡与发布验收。
+代码基线：`6d48e96`（基于早期审查基线 [fe1636f](https://github.com/Yoruto/WH_Helper/commit/fe1636f61bb4c77f659d23a9f49a11eb6dcb6ddf) 演进）。
+全局权威文档导航见 [docs/HANDOVER.md](../HANDOVER.md) 与 [AGENTS.md](../../AGENTS.md)。
 目标：个人使用的 Windows 文华6模拟交易工作台，可脱离开发环境运行。按奥卡姆剃刀原则，优先完善现有链路，不扩张产品范围。
 
 ## 1. 使用场景与范围

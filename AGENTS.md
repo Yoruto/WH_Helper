@@ -1,0 +1,96 @@
+# WH_Helper 开发规范
+
+WH_Helper 是独立的 Windows 文华财经 6（WH6）模拟交易工作台项目。策略语义参考 OnlineTrader（基线 SHA 见 [release/build_portable.py](release/build_portable.py) 中 `ONLINE_TRADER_REF_SHA`），严禁将开发机私有路径、`.local/` 凭据或实盘账户配置提交到仓库或打入便携包。
+
+> [!IMPORTANT]
+> **当前最高优先级行为合同**：在用户明确启动策略后的无人值守连续运行、自动连接与心跳、自动数据查询及常见故障自动恢复，以 [docs/v0.1/automatic-runtime-recovery.md](docs/v0.1/automatic-runtime-recovery.md)（已于提交 `6d48e96` 落地）为准。
+
+---
+
+## 1. 运行路径
+
+- **默认生产路径（WH6 模拟版）**：源码 `python -X utf8 scripts/run_wh6_workbench.py` 或便携版双击 `WH_Helper.exe`。默认读取 `config/runtime.json`，连接 CTP 只读行情（`--ctp-worker` 子进程）与文华财经 6 模拟终端（`bridges/wh6/`）。
+- **离线诊断路径（Mock）**：显式传入 `--bridge mock`，使用 `bridges/mock/` 与独立隔离的状态文件（`.local/mock-bridge/state.json`），严禁与 `wh6` 状态文件混用。
+- **CLI 与探测脚本**：`scripts/run_wh6_sim.py` 与 `scripts/probe_wh6_fast_input.py` 仅用于命令行调试与控件探测。
+
+---
+
+## 2. 按任务定位文档与源码
+
+| 任务类型 | 必读文档 | 说明 |
+| --- | --- | --- |
+| 项目交接与全局上手 | [HANDOVER.md](docs/HANDOVER.md) | 启动入口、任务导航、未决事项与版本核实 |
+| 架构与模块边界 | [architecture.md](docs/architecture.md) | 分层结构、模块入口与禁止越权边界 |
+| 运行时、恢复与执行 | [runtime.md](docs/runtime.md) · [automatic-runtime-recovery.md](docs/v0.1/automatic-runtime-recovery.md) | 心跳/重连、三类超时、`UNKNOWN` 自动协调、非阻塞策略 |
+| WH6 UI 自恢复与控件 | [bridge-recovery.md](docs/v0.1/bridge-recovery.md) · [wh6-operation-manual.md](docs/wh6-operation-manual.md) · [wh6-ui-tree.md](docs/wh6-ui-tree.md) | 分步恢复、发送边界、PopupGuard 与现场控件 |
+| DSV 策略规则与参数 | [strategy.md](docs/strategy.md) | 规则模块、参数基准、交易时段与 OnlineTrader 对齐 |
+| PySide6 工作台与合约编辑 | [workbench.md](docs/workbench.md) | Shell/Service/View 分层、`view_state`、`symbol_io` |
+| 配置、路径、凭证与状态 | [storage.md](docs/storage.md) | App Root 锚定、拆分配置、单写者 `StateStore` |
+| 测试与验收 | [testing.md](docs/testing.md) · [review-release-checklist.md](docs/v0.1/review-release-checklist.md) | 编译检查、回归矩阵、差分测试与实机验收 |
+| 打包与交付 | [delivery.md](docs/delivery.md) | 便携打包、Inno Setup 安装器、审计与自检 |
+| 诊断与排障 | [diagnostics.md](docs/diagnostics.md) · [tools/wh6_inspector/README.md](tools/wh6_inspector/README.md) | 日志、控件探测、弹窗采样与故障排查链路 |
+
+> [!IMPORTANT]
+> 若发现文档合同与当前源码冲突，立即标记 `CONFLICT / NEEDS_REVIEW`，不得静默采用旧结论或通过改文档掩盖源码缺陷。
+
+---
+
+## 3. 交易业务与安全红线
+
+1. **仅限 WH6 模拟版**：`WH_Helper` 只支持文华财经 6（WH6）模拟版终端，强制校验模拟身份与已绑定模拟账号；严禁接入实盘账户或绕过验证码/服务端认证。
+2. **用户启动授权与连接准备分离**：启动工作台默认不开启策略交易；用户主动停止或关闭软件后，心跳可维持只读状态，但不得自动重新授权报撤单。
+3. **单终端串行 UI 操作与只读行情隔离**：
+   - 同一 WH6 终端在任一时刻最多执行一个可能操作交易 UI 的动作；超时不是旧操作已结束的证据。
+   - CTP 行情子进程（`--ctp-worker`，`src/strategy_core/market/ctp_worker.py`）仅创建 `MdApi`，严禁创建 `TraderApi`、严禁下单或访问交易状态。
+4. **三类操作超时分级与 `UNKNOWN` 铁律**：
+   - 只读查询超时：标记暂不可用并恢复读取，**严禁生成交易 `UNKNOWN`**，也不得清除已有未知责任。
+   - 明确尚未越过发送边界：有限重试/回退或放弃本次意图，不生成 `UNKNOWN`。
+   - 已越过或无法确定是否越过发送边界：持久化保留本次 `pending_order` 责任并持续自动查询协调，**严禁盲目重放原意图**。
+   - 空表、单次查询不到或超时不构成“明确未发送”的证据；局部合约 `UNKNOWN` 不得无条件冻结其他可安全执行的合约。
+5. **`StateStore` 单写者与 Bridge 状态隔离**：`strategy_core` 为策略状态唯一写入者，通过原子写回持久化 `.local/wh6-bridge/state.json`；`mock` 与 `wh6` 状态路径必须隔离；工作台视图与人工入口不得直接覆写 `state.json`。
+6. **自动恢复优先（非阻塞原则）**：可自动查询的数据由程序主动查询，可恢复的故障（读取失败、窗口最小化、普通已验证通知弹窗、网络波动等）不得升级为永久人工暂停；只有身份不符、认证失效或确实无法确认的阻断才提示人工介入。
+7. **隐私与路径安全**：`.local/` 下的个人凭证（`wh6_credentials.json`、`wh6_credentials_release.json`）、状态文件和日志严禁提交到 Git、严禁打印明文、严禁随便携包分发；配置中禁止写入开发机硬编码路径。
+
+---
+
+## 4. 用户授权范围
+
+以下操作均须本次会话用户的明确授权：
+- 连接真实/模拟交易终端并执行报撤单；
+- 改动或删除现有 `.local/` 状态文件以“跳过”未知订单；
+- 构建发布包、安装器或对外发布 Release。
+
+---
+
+## 5. 测试与交付约束
+
+### 5.1 日常静态检查
+
+```powershell
+$env:PYTHONPATH = "src"
+python -X utf8 -m compileall -q src scripts tools tests
+python -X utf8 -c "import contracts, strategy_core, bridges.mock, bridges.wh6, workbench; print('OK')"
+```
+
+### 5.2 离线回归与独立验收
+
+完整测试矩阵见 [docs/testing.md](docs/testing.md)。离线单测、Mock 仿真与 WH6 模拟盘实机验收必须分别报告，严禁将离线通过混写为实机或最终制品通过。
+
+### 5.3 交付与审计
+
+便携包构建必须经由 `release/build_portable.py`，自动执行以下审计：
+- 不含 `.local`、`wh6_credentials.json`、`state.json`、`workbench_runtime.log`；
+- `config/` 五个标准配置文件齐全且无开发机硬编码路径；
+- `_internal/bridges/wh6/ui_tree/wh6_ui_map.json` 与 `_internal/build_info.json` 齐全；
+- 生成 ZIP 与 `.sha256` 校验文件。
+
+---
+
+## 6. 编码与架构规范
+
+1. **Python 版本与依赖**：要求 Python ≥ 3.11；核心 `contracts` 与 `strategy_core`（除 `ctp_worker`/`ctp_adapter` 行情依赖外）保持最小依赖。
+2. **工作台分层守卫**（由 `tests/workbench/test_architecture_boundaries.py` 强制校验）：
+   - `view_state.py`、`reasons.py`、`services/models.py`、`services/config_service.py`、`services/params_schema.py`、`services/account_service.py` 及 `services/symbol_io.py` 严禁导入 `PySide6`。
+   - `views/*.py` 保持纯渲染，严禁导入 `bridges`、`contracts`、`strategy_core.state`、`workbench.services`。
+3. **语义明确**：严禁混淆 `None`（不可读/未知）、`[]`（已读且为空）、`0` 与 `False`；路径拼接统一通过 `contracts.paths.resolve_app_path()` 锚定到 `app_root()`，不得依赖进程当前工作目录（CWD）。
+4. **文档更新要求**：仅当代码修改改变了其他开发者需要遵守的架构合同、业务规则，或改变了用户需要了解的使用/测试/交付方式时，同步更新对应的 `docs/*.md`。

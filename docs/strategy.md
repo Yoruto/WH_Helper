@@ -1,0 +1,57 @@
+# DSV 策略规则与对齐基准
+
+`WH_Helper` 的策略核心位于 `src/strategy_core/`，终端无关，语义以参考 OnlineTrader 基线为准（SHA 记录于 [release/build_portable.py](../release/build_portable.py) 的 `ONLINE_TRADER_REF_SHA`：`dde3f10148a11b7e8507a871ce0e46f686e1149d`）。
+
+---
+
+## 1. 模块布局
+
+| 模块 | 职责 |
+| --- | --- |
+| [strategy_core/dsv/entry_rules.py](../src/strategy_core/dsv/entry_rules.py) | 开仓信号评估、首分钟跳空/滞回、开盘/收盘前禁开、几何过滤等 |
+| [strategy_core/dsv/sizing_rules.py](../src/strategy_core/dsv/sizing_rules.py) | 风险预算、保证金上限、单笔风险比例、最小一手回退与最大手数 |
+| [strategy_core/dsv/price_rules.py](../src/strategy_core/dsv/price_rules.py) | 被动/主动入场价、滑点比率、涨跌停回退 |
+| [strategy_core/dsv/protection_rules.py](../src/strategy_core/dsv/protection_rules.py) | 保护触发（`protect_80`）、半仓平仓（`half_close` / `half_stage2` / `half_pullback_close`）、移动止盈（`trailing`） |
+| [strategy_core/dsv/transition.py](../src/strategy_core/dsv/transition.py) | 策略状态机迁移 |
+| [strategy_core/dsv/business_statistics.py](../src/strategy_core/dsv/business_statistics.py) | 日内业务统计与净亏损止损计数 |
+| [strategy_core/execution/order_risk.py](../src/strategy_core/execution/order_risk.py) | 风险度、每日委托上限、最大同时持仓品种数 |
+| [strategy_core/execution/close_routes.py](../src/strategy_core/execution/close_routes.py) | 平今/平昨与交易所分桶平仓路由 |
+| [strategy_core/scheduling/calendar.py](../src/strategy_core/scheduling/calendar.py) | 交易日与交割到期日计算 |
+| [strategy_core/scheduling/sessions.py](../src/strategy_core/scheduling/sessions.py) | 日盘 / 夜盘交易时段与收盘强平窗口 |
+| [strategy_core/runtime/bars.py](../src/strategy_core/runtime/bars.py) | 行情 Tick 到分钟 K 线聚合 |
+| [strategy_core/runtime/runner.py](../src/strategy_core/runtime/runner.py) | `MultiSymbolRunner` 多合约调度、行情评估、状态同步与定时撤单/退出 |
+
+---
+
+## 2. 全局策略参数（`config/trade.json`）
+
+工作台「保存参数」将以下参数原子写回 `config/trade.json`（与 [config/trade.json](../config/trade.json) 保持一致，字段校验由 [params_schema.py](../src/workbench/services/params_schema.py) 负责）：
+
+| 分组 | 主要参数 |
+| --- | --- |
+| 执行模式 | `aggressive_mode`、`passive_entry_first`、`limit_fallback_ratio`、`entry_slip_ratio`、`pending_cancel_seconds` |
+| 风险与仓位 | `max_risk_ratio`、`total_margin_cap`、`risk_per_trade_ratio`、`max_volume`、`min_one_lot_fallback`、`max_daily_orders`、`max_net_loss_stops`、`max_symbols_enabled`、`max_symbols_on` |
+| 时段与行情门禁 | `participate_auction`、`no_open_after_open`、`no_open_after_open_minutes`、`no_open_before_close_minutes`、`close_before_seconds`、`max_quote_age_seconds`、`min_days_to_expiry` |
+| 过滤与防追单 | `geometry_filter_enabled`、`first_minute_jump_block_enabled`、`first_minute_hysteresis_enabled`、`stop_cooldown_enabled`、`require_trigger_update`、`no_chase_after_act`、`no_chase_tolerance`、`chase_base_now`、`chase_slip_ratio`、`chase_window_minutes`、`open_jump_block_ratio`、`open_gap_max_ratio` |
+| 保护与平仓 | `protect_80_enabled`、`protect_80_ratio`、`protect_keep_ratio`、`half_close_enabled`、`half_stage2`、`half_stage2_trigger_ratio`、`half_pullback_close`、`trailing_activate_ratio`、`trailing_pullback_ratio` |
+
+---
+
+## 3. 合约级参数（`config/symbols.json` / `symbols_night.json`）
+
+每条监控合约包含：`name`（品种名）、`contract_id`（如 `SHFE.rb2705`）、`open_offset`、`stop_offset`、`profit_offset`、`order_volume`、`half_close_ratio`、`hysteresis_points`、`code_new`（候选换月合约）、`tick_size`、`multiplier`、`wh6_code`、`enabled`。
+
+可通过工作台合约编辑器或 CSV/XLSX 批量导入导出维护（详见 [workbench.md](workbench.md)）。
+
+---
+
+## 4. 一致性验证与夜盘修复
+
+- **OnlineTrader 对齐测试**：
+  - [tests/strategy_core/test_online_trader_parity.py](../tests/strategy_core/test_online_trader_parity.py)
+  - [tests/strategy_core/test_onlinetrader_fakedata_parity.py](../tests/strategy_core/test_onlinetrader_fakedata_parity.py)
+- **策略核心单测**：[tests/strategy_core/test_strategy_core.py](../tests/strategy_core/test_strategy_core.py)
+- **夜盘修复回归**：[tests/strategy_core/test_night_session_bugfixes.py](../tests/strategy_core/test_night_session_bugfixes.py)（覆盖跨午夜时段、交易日归属、夜盘浸泡发现的边界问题）。
+
+> [!NOTE]
+> 修复 Bridge 或 UI 恢复异常时不得改变策略参数含义或既有 DSV 规则语义。任何策略规则变更均须同步核对 OnlineTrader 对齐测试。
