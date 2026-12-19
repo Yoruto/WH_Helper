@@ -1,6 +1,12 @@
 # v0.1 运行时与交易执行合同
 
-返回 [开发规范](README.md) · [架构](architecture.md) · [Bridge 恢复](bridge-recovery.md)。
+返回 [开发规范](README.md) · [架构](architecture.md) · [Bridge 恢复](bridge-recovery.md) · [自动运行能力重建方案](automatic-runtime-recovery.md)。
+
+> **自动运行修订（V01-AUTO-RECOVERY）**：
+> 1. 启动策略允许进入“自动准备/自动恢复中”，不再要求账户所有字段一次性就绪才能启动引擎（账号不匹配与明确人工认证阻断除外）。
+> 2. Core 时钟任务在无新 Tick 时持续对活动委托与 UNKNOWN 委托执行自动查询协调；已唯一绑定的活动委托立即退出 UNKNOWN；部分成交按累计增量幂等应用；禁止仅因空表或超时清空 UNKNOWN。
+> 3. 取消单一合约 UNKNOWN 无条件冻结全部其他合约开仓的布尔门禁，改为按最大可能剩余占用计入既有风控；无关合约及满足前提的止损/止盈/撤单保护持续运行。
+> 4. Core 完成协调后自动通知 Bridge 解除对应恢复标记，无需人工点击解除暂停或编辑 `state.json`。
 
 ## 1. 启动与停止
 

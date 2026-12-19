@@ -1,5 +1,7 @@
 # WH_Helper v0.1 开发规范与发布计划
 
+> **首要交付目标与规范优先级（V01-AUTO-RECOVERY）**：V0.1 首要目标为**用户明确启动策略后的无人值守连续运行、自动连接与心跳、自动数据查询及常见故障自动恢复**。详见 [自动运行能力重建方案](automatic-runtime-recovery.md)；当历史文档中的全局隔离、强制人工解除暂停或统一启动门禁要求与该方案冲突时，以 [automatic-runtime-recovery.md](automatic-runtime-recovery.md) 为准。
+
 状态：待实现及验收；本目录定义 v0.1 最低交付要求，不代表当前版本已经通过。
 代码审查基线：[fe1636f](https://github.com/Yoruto/WH_Helper/commit/fe1636f61bb4c77f659d23a9f49a11eb6dcb6ddf)（2026-12-18，含 `8ea8dd0` 工作台分层重构）。
 目标：个人使用的 Windows 文华6模拟交易工作台，可脱离开发环境运行。按奥卡姆剃刀原则，优先完善现有链路，不扩张产品范围。

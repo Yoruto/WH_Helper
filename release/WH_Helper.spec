@@ -41,6 +41,7 @@ hiddenimports = [
     "win32con",
     "win32gui",
     "win32process",
+    "win32com.client",
     "pywintypes",
     "comtypes",
     "comtypes.client",

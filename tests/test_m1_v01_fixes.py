@@ -601,6 +601,8 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
                         **base.details,
                         "watchdog": {
                             "paused": self.paused,
+                            "requires_manual": self.paused,
+                            "auth_blocked": self.paused,
                             "reconcile_required": self.reconcile_required,
                             "in_flight_uncertain": self.in_flight_uncertain,
                             "paused_reason": self.paused_reason if self.paused else None,
@@ -616,6 +618,7 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
                         trading_ready=False,
                         account_id=self.account_id,
                         message=self.paused_reason,
+                        details={"auth_blocked": True},
                     )
                 return super().check_account_connection(snapshot=snapshot)
 
@@ -669,14 +672,15 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
                 self.assertFalse(win.cancel_selected_btn.isEnabled())
 
                 # 4) UNTRACKED_POS warning surfaces in alert_bar
+                first_cid = win.config["symbols"][0]["contract_id"]
                 win._on_tick_events(
                     [
                         {
-                            "contract_id": "CFFEX.IF2701",
+                            "contract_id": first_cid,
                             "last": "4000",
                             "outcome": {
                                 "decision": {"reason": "HOLD_PROTECT"},
-                                "warnings": ["UNTRACKED_POS:CFFEX.IF2701:1"],
+                                "warnings": [f"UNTRACKED_POS:{first_cid}:1"],
                             },
                             "exec_result": None,
                         }
@@ -876,11 +880,11 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
         self.assertEqual(events[0]["outcome"]["decision"]["reason"], "STOP_LOSS")
         # 2) Account refreshed before flat symbol entry (initial + after au2702 close + after rb2701 open >= 3)
         self.assertGreaterEqual(bridge.get_account_calls, 3)
-        # 3) First flat symbol rb2701 submitted OPEN, second flat symbol y2701 deferred due to unconfirmed occupancy
+        # 3) First flat symbol rb2701 submitted OPEN; under D08 worst-case occupancy is bounded so unrelated y2701 is NOT globally frozen
         by_cid = {ev["contract_id"]: ev for ev in events}
         self.assertEqual(by_cid["SHFE.rb2701"]["outcome"]["decision"]["reason"], "NORMAL_ENTRY")
-        self.assertEqual(by_cid["DCE.y2701"]["outcome"]["decision"]["reason"], "PENDING_OCCUPANCY_UNCONFIRMED")
-        self.assertIsNone(by_cid["DCE.y2701"]["exec_result"])
+        self.assertEqual(by_cid["DCE.y2701"]["outcome"]["decision"]["reason"], "NORMAL_ENTRY")
+        self.assertIsNotNone(by_cid["DCE.y2701"]["exec_result"])
 
     def test_ctp_open_price_and_expiry_date_inputs_and_wh6_close_collapse(self) -> None:
         # 1) CTP OpenPrice end-to-end propagation -> morning gap check works without MORNING_OPEN_PRICE_UNAVAILABLE

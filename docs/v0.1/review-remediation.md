@@ -1,5 +1,7 @@
 # v0.1 发布前复审整改与验收
 
+> **规范修订说明（V01-AUTO-RECOVERY）**：根据 [自动运行能力重建方案](automatic-runtime-recovery.md)，撤销本文中“无差别全局隔离（所有 UNKNOWN/超时一律全局暂停 Bridge）”、“自动核对成功后仍强制人工点击解除暂停”及“所有账户字段一次性完整才允许启动引擎”的要求；保留发送边界前持久化、防重复报单、正确账户校验及真实交易事实核对等必要安全约束。
+
 状态：待实现、待回归、待现场验收（本文不是修复完成报告）。
 审查基线：[c0db8f8](https://github.com/Yoruto/WH_Helper/commit/c0db8f8ff9a7c120c6a10d2bb813e719ecb632c0)，2026-12-18。
 关联：[开发规范](README.md)、[运行时](runtime.md)、[Bridge 恢复](bridge-recovery.md)、[原验收矩阵](delivery-testing.md)。

@@ -12,6 +12,7 @@ from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -47,6 +48,7 @@ from workbench.services import (
     evaluate_start_gate,
 )
 from workbench.services.engine_controller import WorkbenchEngineController
+from workbench.services.symbol_io import SymbolIoError, load_symbols_file, save_symbols_file
 from workbench.styles import STYLE
 from workbench.view_state import (
     DISCONNECTED_FUNDS_STRIP,
@@ -163,8 +165,19 @@ class StrategyWorkbench(QMainWindow):
             else (bridge_name or self.config.get("bridge", "wh6"))
         )
         self._config_service.active_bridge_name = str(resolved_bridge_name).strip().lower()
+        auto_wh6_path: Path | None = None
+        if not self._custom_bridge and self._config_service.active_bridge_name == "wh6":
+            try:
+                prev_exe = str(((self.config.get("bridges") or {}).get("wh6") or {}).get("exe_path") or "").strip()
+                found_exe = self._config_service.auto_configure_wh6_exe_path(bridge=self._bridge)
+                if found_exe is not None and str(found_exe) != prev_exe:
+                    auto_wh6_path = found_exe
+            except Exception:
+                pass
         self._build_ui(default_bridge=resolved_bridge_name)
         self._apply_initial_geometry()
+        if auto_wh6_path is not None:
+            self.append_log(f"[初始化] 已自动发现文华6模拟版路径并写入配置: {auto_wh6_path}")
         self._load_saved_states()
         self._populate_symbols_table()
         self._refresh_session_table()
@@ -313,6 +326,7 @@ class StrategyWorkbench(QMainWindow):
         self._header_bar.refresh_account_requested.connect(self.refresh_account_snapshot)
         self._header_bar.diagnostics_requested.connect(lambda: self._show_section(3, 1))
         self._header_bar.resume_pause_requested.connect(lambda: self.reconcile_and_resume_pause())
+        self._header_bar.clear_unknown_orders_requested.connect(lambda: self.trigger_immediate_reconcile())
         shell.addWidget(self._header_bar)
 
         QShortcut(QKeySequence("F5"), panel, self.start_btn.click)
@@ -341,6 +355,10 @@ class StrategyWorkbench(QMainWindow):
         self._strategy_view.edit_symbol_requested.connect(self._prompt_edit_symbol)
         self._strategy_view.toggle_symbol_requested.connect(self._toggle_selected_cfg_symbol)
         self._strategy_view.remove_symbol_requested.connect(self._remove_selected_symbol)
+        self._strategy_view.import_symbols_requested.connect(self._prompt_import_symbols)
+        self._strategy_view.export_symbols_requested.connect(self._prompt_export_symbols)
+        self._strategy_view.clear_symbols_requested.connect(self._prompt_clear_symbols)
+        self._strategy_view.rollover_symbol_requested.connect(self._prompt_rollover_symbol)
         self._strategy_view.cfg_symbol_selected.connect(self._on_cfg_symbol_selected)
         self._strategy_view.trade_params_saved.connect(self._on_trade_params_saved)
         self._strategy_view.refresh_sessions_requested.connect(self._refresh_session_table)
@@ -563,6 +581,7 @@ class StrategyWorkbench(QMainWindow):
             contract_id,
             updated_spec,
             engine_running=self._engine_ctrl.is_running(),
+            latest_snapshot=self._latest_snapshot,
             bridge=self._bridge,
         )
         if res.log_line:
@@ -646,7 +665,8 @@ class StrategyWorkbench(QMainWindow):
         if self._engine_ctrl.is_running():
             QMessageBox.warning(self, "已锁定", "策略运行期间锁定合约增删，请先停止策略")
             return
-        spec = open_symbol_dialog(self)
+        existing_cids = [resolve_contract_id(s) for s in self.config.get("symbols", [])]
+        spec = open_symbol_dialog(self, existing_contracts=existing_cids)
         if spec is None:
             return
         if not self.add_symbol(spec):
@@ -663,9 +683,162 @@ class StrategyWorkbench(QMainWindow):
         existing = self._config_service.find_symbol(cid)
         if existing is None:
             return
-        updated = open_symbol_dialog(self, initial=existing, contract_id=cid)
+        existing_cids = [resolve_contract_id(s) for s in self.config.get("symbols", [])]
+        updated = open_symbol_dialog(
+            self,
+            initial=existing,
+            contract_id=cid,
+            existing_contracts=existing_cids,
+        )
         if updated is not None:
-            self.edit_symbol(cid, updated)
+            res = self._config_service.edit_symbol(
+                cid,
+                updated,
+                engine_running=self._engine_ctrl.is_running(),
+                latest_snapshot=self._latest_snapshot,
+                bridge=self._bridge,
+            )
+            if res.log_line:
+                self.append_log(res.log_line)
+            if not res.ok:
+                QMessageBox.warning(self, res.title or "编辑失败", res.message or "无法保存合约修改")
+                return
+            self._populate_symbols_table()
+            self._refresh_strategy_state_table()
+            self._refresh_session_table()
+
+    def _prompt_import_symbols(self, mode: str) -> None:
+        if self._engine_ctrl.is_running():
+            QMessageBox.warning(self, "已锁定", "策略运行期间锁定合约导入，请先停止策略")
+            return
+        title = "导入合约清单（替换）" if mode == "replace" else "导入合约清单（合并）"
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            title,
+            "",
+            "合约清单 (*.xlsx *.csv);;Excel (*.xlsx);;CSV (*.csv)",
+        )
+        if not path:
+            return
+        try:
+            imported = load_symbols_file(path, self.config.get("symbols", []), mode=mode)
+        except SymbolIoError as exc:
+            QMessageBox.warning(self, "导入失败", exc.message)
+            return
+        if mode == "replace":
+            answer = QMessageBox.question(
+                self,
+                "确认替换合约清单",
+                f"将用文件中的 {len(imported)} 个合约替换当前监控列表（有持仓或挂单的旧合约会自动保留并设为停用）。是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        res = self._config_service.import_symbols(
+            imported,
+            mode=mode,
+            engine_running=self._engine_ctrl.is_running(),
+            latest_snapshot=self._latest_snapshot,
+            bridge=self._bridge,
+        )
+        if res.log_line:
+            self.append_log(res.log_line)
+        if not res.ok:
+            QMessageBox.warning(self, res.title or "导入失败", res.message)
+            return
+        self._populate_symbols_table()
+        self._refresh_strategy_state_table()
+        self._refresh_session_table()
+        QMessageBox.information(self, res.title or "导入成功", res.message)
+
+    def _prompt_export_symbols(self, fmt: str) -> None:
+        default_name = "WH_Helper_symbols.xlsx" if fmt == "xlsx" else "WH_Helper_symbols.csv"
+        filt = "Excel (*.xlsx)" if fmt == "xlsx" else "CSV (*.csv)"
+        path, _ = QFileDialog.getSaveFileName(self, "导出合约清单", default_name, filt)
+        if not path:
+            return
+        try:
+            saved = save_symbols_file(self.config.get("symbols", []), path)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", f"导出合约清单失败：{exc}")
+            return
+        self.append_log(f"已导出合约清单至: {saved}")
+        QMessageBox.information(self, "导出成功", f"已导出 {len(self.config.get('symbols', []))} 个合约至：\n{saved}")
+
+    def _prompt_clear_symbols(self) -> None:
+        if self._engine_ctrl.is_running():
+            QMessageBox.warning(self, "已锁定", "策略运行期间锁定清空列表，请先停止策略")
+            return
+        if not self.config.get("symbols"):
+            QMessageBox.information(self, "提示", "当前监控列表已为空。")
+            return
+        answer = QMessageBox.question(
+            self,
+            "确认清空列表",
+            "确定要清空全部监控合约吗？\n（存在未平持仓或未终结委托的合约会自动保留并设为停用，不会丢失风控保护。）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        res = self._config_service.clear_symbols(
+            engine_running=self._engine_ctrl.is_running(),
+            latest_snapshot=self._latest_snapshot,
+            bridge=self._bridge,
+        )
+        if res.log_line:
+            self.append_log(res.log_line)
+        self._populate_symbols_table()
+        self._refresh_strategy_state_table()
+        self._refresh_session_table()
+        QMessageBox.information(self, res.title or "清空列表", res.message)
+
+    def _prompt_rollover_symbol(self) -> None:
+        if self._engine_ctrl.is_running():
+            QMessageBox.warning(self, "已锁定", "策略运行期间锁定换月操作，请先停止策略")
+            return
+        cid = self._strategy_view.selected_contract_id()
+        if not cid:
+            QMessageBox.information(self, "换月预览", "请先在合约参数表中选中一个品种。")
+            return
+        existing = self._config_service.find_symbol(cid)
+        if existing is None:
+            return
+        target = str(existing.get("code_new") or "").strip()
+        if not target or target == cid:
+            QMessageBox.information(
+                self,
+                "换月预览",
+                "当前合约尚未填写「候选换月合约」。\n请先双击该行打开编辑弹窗，在「进阶参数与规格」中填写候选换月合约后再试。",
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "换月预览",
+            f"确认将 {existing.get('name', cid)} 从 {cid} 换月为 {target}？\n"
+            f"换月后将保留原偏移参数并同步更新 WH6 合约代码为 {target.split('.', 1)[-1]}。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        res = self._config_service.rollover_symbol(
+            cid,
+            target,
+            engine_running=self._engine_ctrl.is_running(),
+            latest_snapshot=self._latest_snapshot,
+            bridge=self._bridge,
+        )
+        if res.log_line:
+            self.append_log(res.log_line)
+        if not res.ok:
+            QMessageBox.warning(self, res.title or "换月失败", res.message)
+            return
+        self._populate_symbols_table()
+        self._refresh_strategy_state_table()
+        self._refresh_session_table()
+        QMessageBox.information(self, res.title or "换月完成", res.message)
 
     # --- Bridge, account & engine orchestration ---
     def _restore_bridge_combo(self, bridge_name: str) -> None:
@@ -719,7 +892,66 @@ class StrategyWorkbench(QMainWindow):
         self._present_action_result(res)
         return res.data if res.ok else None
 
+    def _prompt_wh6_credentials_dialog(self, cred_path: Path) -> bool:
+        """Prompt first-time user to enter WH6 simulation credentials and save locally."""
+        import json
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("配置文华6模拟账号")
+        dlg.setMinimumWidth(420)
+        layout = QVBoxLayout(dlg)
+
+        tip = QLabel(
+            "首次使用「一键启动终端」需要配置您的文华6模拟账号与密码。\n"
+            f"凭证仅保存在本机：{cred_path}\n"
+            "（若您已手动打开并登录文华6模拟版，可直接点击「取消」后点右上角「检测账户」）"
+        )
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+
+        form = QFormLayout()
+        acct_edit = QLineEdit(dlg)
+        acct_edit.setPlaceholderText("请输入文华6模拟账号")
+        pwd_edit = QLineEdit(dlg)
+        pwd_edit.setPlaceholderText("请输入登录密码")
+        pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("模拟账号：", acct_edit)
+        form.addRow("登录密码：", pwd_edit)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=dlg,
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("保存并启动终端")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+
+        acct = acct_edit.text().strip()
+        pwd = pwd_edit.text()
+        if not acct or not pwd:
+            QMessageBox.warning(self, "输入不完整", "模拟账号和登录密码均不能为空。")
+            return False
+
+        cred_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"wh6_account": acct, "wh6_password": pwd}
+        cred_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.append_log(f"已保存本机 WH6 模拟凭证配置: {cred_path}")
+        return True
+
     def launch_terminal(self, *, refresh: bool = True) -> BridgeStatus | None:
+        cred_file_attr = getattr(self._bridge, "credentials_file", None)
+        if cred_file_attr and self._is_interactive_ui(None):
+            cred_path = Path(str(cred_file_attr))
+            if not cred_path.exists():
+                if not self._prompt_wh6_credentials_dialog(cred_path):
+                    return None
         res = self._account_service.launch_terminal()
         self._present_action_result(res)
         if not res.ok:
@@ -856,6 +1088,61 @@ class StrategyWorkbench(QMainWindow):
             self.refresh_account_snapshot(blocking=True)
             self._refresh_diagnostics()
         return res.ok
+
+    def trigger_immediate_reconcile(self) -> bool:
+        """Trigger immediate automatic Core reconciliation without directly mutating state.json from UI."""
+        if self._engine_ctrl.is_running():
+            ok = self._engine_ctrl.request_reconcile()
+            if ok:
+                self.append_log("已请求策略内核立即执行一次账户与未确认委托自动核对")
+                self._record_important_event("核对", "已触发 Core 立即自动核对")
+            return ok
+
+        # Engine stopped: fetch fresh account snapshot and run Core reconcile_symbol_state() read-verified path
+        self.refresh_account_snapshot(blocking=True)
+        snap = self._latest_snapshot
+        if snap is None or snap.positions is None or snap.orders is None:
+            self.append_log("[WARN] 当前账户快照不可读，无法完成核对；稍后将自动重试")
+            return False
+
+        from strategy_core.state import StateStore, reconcile_symbol_state
+
+        store = StateStore(self._config_service.state_file_path())
+        states = store.load()
+        changed = False
+        resolved: list[str] = []
+        for cid, st in states.items():
+            if not isinstance(st, dict) or st.get("pending_order") is None:
+                continue
+            had_pending = True
+            warns = reconcile_symbol_state(st, cid, snap, trading_day=st.get("trading_day"))
+            if had_pending and (st.get("pending_order") is None or any(w.startswith("PENDING_BOUND:") for w in warns)):
+                resolved.append(cid)
+                changed = True
+            if warns:
+                self._latest_warnings[cid] = list(warns)
+        if changed:
+            store.save(states)
+            self._saved_states = states
+        notify_fn = getattr(self._bridge, "notify_core_reconciled", None)
+        if callable(notify_fn):
+            has_remaining = any(
+                isinstance(st, dict) and isinstance(st.get("pending_order"), dict)
+                for st in states.values()
+            )
+            notify_fn(resolved_contracts=resolved, has_remaining_unknown=has_remaining)
+        self._rebuild_symbol_tables()
+        self._refresh_strategy_state_table()
+        self._refresh_alert_banner()
+        self.append_log(
+            f"自动核对完成：已解决 {len(resolved)} 个合约 ({', '.join(resolved) if resolved else '无'})"
+        )
+        return True
+
+    def clear_unknown_pending_orders(self, *, interactive: bool | None = None) -> bool:
+        """Deprecated direct UI clear entry; delegates to evidence-based automatic Core reconciliation."""
+        del interactive
+        return self.trigger_immediate_reconcile()
 
     def _on_deferred_close_failed(self, message: str) -> None:
         self._record_important_event("系统", message)

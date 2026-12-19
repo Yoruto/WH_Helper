@@ -40,6 +40,7 @@ class WH6Watchdog:
         self._thread: threading.Thread | None = None
         self._op_lock = threading.Lock()
         self._op_name: str | None = None
+        self._op_category: str = "READ"
         self._op_started_at: float | None = None
         self._op_timed_out: bool = False
         try:
@@ -55,16 +56,41 @@ class WH6Watchdog:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def mark_operation_start(self, op_name: str) -> None:
+    @property
+    def current_operation_category(self) -> str:
+        with self._op_lock:
+            return self._op_category
+
+    @staticmethod
+    def _infer_op_category(op_name: str) -> str:
+        name = (op_name or "").strip().lower()
+        if name.startswith(("get_", "read_", "check_", "probe_", "inspect_")):
+            return "READ"
+        if name.startswith(("sync_watchlist", "watchlist")):
+            return "WRITE_PRE_SEND"
+        if name.startswith(("submit_order", "cancel_order")):
+            return "WRITE_SEND"
+        return "READ"
+
+    def mark_operation_start(self, op_name: str, *, category: str | None = None) -> None:
+        resolved = category or self._infer_op_category(op_name)
         with self._op_lock:
             self._op_name = op_name
+            self._op_category = resolved
             self._op_started_at = time.monotonic()
             self._op_timed_out = False
+
+    def mark_operation_stage(self, category: str) -> None:
+        """Update active operation stage (e.g. WRITE_PRE_SEND -> WRITE_SEND at send boundary)."""
+        with self._op_lock:
+            if self._op_name is not None:
+                self._op_category = category
 
     def mark_operation_end(self) -> bool:
         with self._op_lock:
             was_timed_out = self._op_timed_out
             self._op_name = None
+            self._op_category = "READ"
             self._op_started_at = None
             self._op_timed_out = False
             return was_timed_out
@@ -124,35 +150,50 @@ class WH6Watchdog:
             return "OPERATION_TIMEOUT"
 
     def probe_once(self) -> str:
-        """Perform one lightweight check; skip normal in-flight ops and isolate real timeouts."""
+        """Perform one lightweight check; never short-circuit on generic paused flags."""
         if not self.config.enabled:
             return "DISABLED"
-        if self.recovery.state.paused:
-            return "PAUSED"
 
-        timed_out_op: tuple[str, float] | None = None
+        timed_out_op: tuple[str, float, str] | None = None
         with self._op_lock:
             if self._op_name is not None and self._op_started_at is not None:
                 elapsed = time.monotonic() - self._op_started_at
                 if elapsed > self.config.operation_timeout_seconds:
                     self._op_timed_out = True
-                    timed_out_op = (self._op_name, elapsed)
+                    timed_out_op = (self._op_name, elapsed, self._op_category)
                 else:
                     # Normal operation in progress within timeout budget; Executor owns its dialogs.
                     return "OP_IN_PROGRESS_SKIPPED"
 
         if timed_out_op is not None:
-            op_name, elapsed = timed_out_op
-            msg = f"WH6 操作超时警告: {op_name} 已持续 {elapsed:.1f}s"
-            self.recovery.state.healthy = False
+            op_name, elapsed, op_category = timed_out_op
+            msg = f"WH6 操作超时警告: {op_name} ({op_category}) 已持续 {elapsed:.1f}s"
             self.recovery.state.last_action = "OPERATION_TIMEOUT"
             self.recovery.state.last_error = msg
             self.recovery.state.record_alert(msg)
+            if op_category == "READ":
+                self.recovery.state.read_degraded = True
+            else:
+                self.recovery.state.healthy = False
             if self._on_operation_timeout is not None:
                 res = self._on_operation_timeout(op_name, elapsed)
                 if res:
                     return res
             return "OPERATION_TIMEOUT"
+
+        # If manual authentication / account identity resolution is required,
+        # keep read-only health monitoring active so recovery resumes once resolved.
+        if self.recovery.state.auth_blocked:
+            try:
+                proc = self._verify(self.recovery.pid)
+                dialogs = self._collect_dialogs(proc.pid)
+                if not dialogs:
+                    # Blocker resolved externally -> clear auth_blocked and continue.
+                    self.recovery.clear_auth_blocker()
+                    return self._invoke_serialized_recovery()
+            except WH6SafetyError:
+                pass
+            return "MANUAL_AUTH_REQUIRED"
 
         try:
             proc = self._verify(self.recovery.pid)
@@ -166,7 +207,11 @@ class WH6Watchdog:
         if dialogs:
             return self._invoke_serialized_recovery()
 
+        if self.recovery.state.auto_recovering or self.recovery.state.snapshot_pending:
+            return self._invoke_serialized_recovery()
+
         self.recovery.state.healthy = True
+        self.recovery.state.read_degraded = False
         return "HEALTHY"
 
     def _loop(self) -> None:

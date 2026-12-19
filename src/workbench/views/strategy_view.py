@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QTableWidget,
     QTabWidget,
@@ -29,6 +30,10 @@ class StrategySectionView(QTabWidget):
     edit_symbol_requested = Signal()
     toggle_symbol_requested = Signal()
     remove_symbol_requested = Signal()
+    import_symbols_requested = Signal(str)  # "replace" | "merge"
+    export_symbols_requested = Signal(str)  # "xlsx" | "csv"
+    clear_symbols_requested = Signal()
+    rollover_symbol_requested = Signal()
     cfg_symbol_selected = Signal(int)
     trade_params_saved = Signal(dict)
     refresh_sessions_requested = Signal()
@@ -42,36 +47,75 @@ class StrategySectionView(QTabWidget):
         sym_layout = QVBoxLayout(sym_page)
         sym_layout.setContentsMargins(0, 8, 0, 0)
 
-        cfg_card = make_card("监控合约与偏移参数", sym_layout, stretch=1)
-        self.cfg_sym_table = QTableWidget(0, 10)
+        cfg_card = make_card("监控合约与偏移参数（双击行可直接编辑）", sym_layout, stretch=1)
+        self.cfg_sym_table = QTableWidget(0, 11)
         self.cfg_sym_table.setHorizontalHeaderLabels(
-            ["品种", "标准合约", "WH6代码", "开关", "手数", "开仓偏移", "止损偏移", "止盈偏移", "几何上限", "半仓比例"]
+            [
+                "品种",
+                "标准合约",
+                "WH6代码",
+                "候选换月",
+                "开关",
+                "手数",
+                "开仓偏移",
+                "止损偏移",
+                "止盈偏移",
+                "几何上限",
+                "半仓比例",
+            ]
         )
         configure_table(self.cfg_sym_table)
         self.cfg_sym_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.cfg_sym_table.currentCellChanged.connect(
             lambda row, *_a: self.cfg_symbol_selected.emit(row)
         )
+        self.cfg_sym_table.itemDoubleClicked.connect(
+            lambda _item: self.edit_symbol_requested.emit()
+        )
         cfg_card.addWidget(self.cfg_sym_table, 1)
 
-        self.symbol_preview_label = QLabel("选中合约后显示几何过滤上限与单手止损/止盈风险估算")
+        self.symbol_preview_label = QLabel("选中合约后显示几何过滤上限与单手止损/止盈风险估算；双击任意行可直接编辑。")
         self.symbol_preview_label.setObjectName("workspaceNote")
         cfg_card.addWidget(self.symbol_preview_label)
 
         sym_btn_row = QHBoxLayout()
+        sym_btn_row.setSpacing(6)
         self.add_symbol_btn = QPushButton("添加合约")
-        self.edit_symbol_btn = QPushButton("编辑偏移与手数")
+        self.edit_symbol_btn = QPushButton("编辑合约参数")
         self.toggle_symbol_btn = QPushButton("启用/停用")
-        self.remove_symbol_btn = QPushButton("删除合约")
+        self.remove_symbol_btn = QPushButton("删除选中")
+
+        self.import_symbols_btn = QPushButton("导入合约清单")
+        import_menu = QMenu(self.import_symbols_btn)
+        import_menu.addAction("替换清单 (CSV/Excel)…", lambda: self.import_symbols_requested.emit("replace"))
+        import_menu.addAction("合并到清单 (CSV/Excel)…", lambda: self.import_symbols_requested.emit("merge"))
+        self.import_symbols_btn.setMenu(import_menu)
+
+        self.export_symbols_btn = QPushButton("导出清单")
+        export_menu = QMenu(self.export_symbols_btn)
+        export_menu.addAction("导出为 Excel (.xlsx)…", lambda: self.export_symbols_requested.emit("xlsx"))
+        export_menu.addAction("导出为 CSV (.csv)…", lambda: self.export_symbols_requested.emit("csv"))
+        self.export_symbols_btn.setMenu(export_menu)
+
+        self.clear_symbols_btn = QPushButton("清空列表")
+        self.rollover_symbol_btn = QPushButton("换月预览")
+
         self.add_symbol_btn.clicked.connect(lambda _c=False: self.add_symbol_requested.emit())
         self.edit_symbol_btn.clicked.connect(lambda _c=False: self.edit_symbol_requested.emit())
         self.toggle_symbol_btn.clicked.connect(lambda _c=False: self.toggle_symbol_requested.emit())
         self.remove_symbol_btn.clicked.connect(lambda _c=False: self.remove_symbol_requested.emit())
-        sym_btn_row.addStretch(1)
+        self.clear_symbols_btn.clicked.connect(lambda _c=False: self.clear_symbols_requested.emit())
+        self.rollover_symbol_btn.clicked.connect(lambda _c=False: self.rollover_symbol_requested.emit())
+
         sym_btn_row.addWidget(self.add_symbol_btn)
         sym_btn_row.addWidget(self.edit_symbol_btn)
         sym_btn_row.addWidget(self.toggle_symbol_btn)
         sym_btn_row.addWidget(self.remove_symbol_btn)
+        sym_btn_row.addStretch(1)
+        sym_btn_row.addWidget(self.import_symbols_btn)
+        sym_btn_row.addWidget(self.export_symbols_btn)
+        sym_btn_row.addWidget(self.clear_symbols_btn)
+        sym_btn_row.addWidget(self.rollover_symbol_btn)
         cfg_card.addLayout(sym_btn_row)
         self.addTab(sym_page, "监控合约")
 
@@ -114,6 +158,9 @@ class StrategySectionView(QTabWidget):
         self.edit_symbol_btn.setEnabled(enabled)
         self.toggle_symbol_btn.setEnabled(enabled)
         self.remove_symbol_btn.setEnabled(enabled)
+        self.import_symbols_btn.setEnabled(enabled)
+        self.clear_symbols_btn.setEnabled(enabled)
+        self.rollover_symbol_btn.setEnabled(enabled)
 
     def render_config_symbols(self, rows: Sequence[ConfigSymbolRowView]) -> None:
         fill_table_rows(

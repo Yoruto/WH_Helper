@@ -230,7 +230,19 @@ def reconcile_symbol_state(
             warnings.append(f"UNTRACKED_POS:{contract_id}:{len(matching_pos)}")
 
     pending = symbol_state.get("pending_order")
-    if pending is not None and account.orders is not None:
+    if pending is not None and bool(pending.get("definitely_not_sent")):
+        cid = str(pending.get("client_order_id") or pending.get("child_order_id") or contract_id).strip()
+        symbol_state["pending_order"] = None
+        warnings.append(f"PENDING_CLEARED_NOT_SENT:{cid}")
+        pending = None
+
+    if pending is not None and account.orders is None:
+        warnings.append(f"ORDERS_UNAVAILABLE:{contract_id}")
+    elif pending is not None and account.orders is not None:
+        was_uncertain = (
+            str(pending.get("status") or "").upper() == "UNKNOWN"
+            or str(pending.get("send_state") or "").upper() in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}
+        )
         oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
         cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
         order = None
@@ -291,7 +303,15 @@ def reconcile_symbol_state(
             pending["order_id"] = order.order_id
             pending["native_id"] = order.order_id
             pending["status"] = order.status.value
-            observed_filled = max(int(pending.get("filled_qty") or 0), int(order.filled_quantity or 0))
+            trade_filled = 0
+            if account.trades:
+                trade_filled = sum(
+                    int(t.quantity or 0)
+                    for t in account.trades
+                    if (t.order_id or "").strip() and (t.order_id or "").strip() == (order.order_id or "").strip()
+                )
+            prev_filled = int(pending.get("filled_qty") or 0)
+            observed_filled = max(prev_filled, int(order.filled_quantity or 0), trade_filled)
             pending["filled_qty"] = observed_filled
             pending["reported_fill_qty"] = observed_filled
             pending["broker_state"] = _map_order_status_to_broker_state(order.status)
@@ -301,13 +321,15 @@ def reconcile_symbol_state(
                 effective_filled = observed_filled
                 if order.status == OrderStatus.FILLED and effective_filled <= 0:
                     effective_filled = _pending_original_qty(pending)
-                if effective_filled > 0 and trading_day:
+                already_applied = int(pending.get("applied_fill_qty") or 0)
+                delta_to_apply = max(0, effective_filled - already_applied)
+                if delta_to_apply > 0 and trading_day:
                     cur_pos = symbol_state.get("position")
                     cur_owned = int(cur_pos.get("owned", 0)) if cur_pos is not None else 0
                     reduce_needs_sync = (
                         order.offset != "OPEN"
                         and cur_pos is not None
-                        and cur_owned >= effective_filled
+                        and cur_owned >= delta_to_apply
                         and cur_owned == prev_pos_owned
                     )
                     restored_cycle = False
@@ -323,12 +345,13 @@ def reconcile_symbol_state(
                         contract_id=contract_id,
                         side=order.side,
                         offset=order.offset,
-                        filled_qty=effective_filled,
+                        filled_qty=delta_to_apply,
                         trading_day=trading_day,
-                        trade_key=f"ord-{order.order_id or cid}",
+                        trade_key=f"ord-{order.order_id or cid}" if already_applied == 0 else f"ord-{order.order_id or cid}-final-{effective_filled}",
                         target_meta=pending.get("target"),
                         update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos) or reduce_needs_sync,
                     )
+                    pending["applied_fill_qty"] = effective_filled
                     if restored_cycle and symbol_state.get("position") is None:
                         symbol_state["position_cycle_id"] = None
                     if (
@@ -348,5 +371,25 @@ def reconcile_symbol_state(
                 warnings.append(f"PENDING_TERMINAL:{order.order_id}:{order.status.value}")
             elif order.status == OrderStatus.UNKNOWN:
                 warnings.append(f"PENDING_UNKNOWN:{order.order_id}")
+            else:
+                # Active order reliably bound: immediately exit UNKNOWN and protect any partial fill.
+                if was_uncertain:
+                    warnings.append(f"PENDING_BOUND:{order.order_id}:{order.status.value}")
+                already_applied = int(pending.get("applied_fill_qty") or 0)
+                delta_fill = max(0, observed_filled - already_applied)
+                if order.status == OrderStatus.PARTIAL and delta_fill > 0 and trading_day:
+                    cur_pos = symbol_state.get("position")
+                    apply_order_fill_to_state(
+                        symbol_state,
+                        contract_id=contract_id,
+                        side=order.side,
+                        offset=order.offset,
+                        filled_qty=delta_fill,
+                        trading_day=trading_day,
+                        trade_key=f"ord-{order.order_id or cid}" if already_applied == 0 else f"ord-{order.order_id or cid}-partial-{observed_filled}",
+                        target_meta=pending.get("target"),
+                        update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos),
+                    )
+                    pending["applied_fill_qty"] = observed_filled
 
     return warnings

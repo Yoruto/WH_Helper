@@ -6,7 +6,8 @@ from decimal import Decimal, InvalidOperation
 import inspect
 import json
 from pathlib import Path
-from typing import Any, Callable, Mapping
+import time
+from typing import Any, Callable, Mapping, Sequence
 
 from bridges.wh6.executor import (
     ExecutionResult as WH6ExecutionResult,
@@ -245,6 +246,8 @@ class WH6Bridge:
         self._process: WH6ProcessInfo | None = None
         self._executor: WH6Executor | None = None
         self._last_account_report: AccountConnectionReport | None = None
+        self._last_snapshot: AccountSnapshot | None = None
+        self._last_snapshot_mono: float = 0.0
         self._watchlist_cache: list[str] = []
         self._ui_lock = WH6_UI_LOCK
         self._auto_start_watchdog = auto_start_watchdog
@@ -283,30 +286,65 @@ class WH6Bridge:
     def stop_watchdog(self, timeout: float = 2.0) -> bool:
         return self._watchdog.stop(timeout=timeout)
 
+    def notify_core_reconciled(
+        self,
+        *,
+        resolved_contracts: Sequence[str] = (),
+        has_remaining_unknown: bool = False,
+        note: str = "",
+    ) -> None:
+        """Synchronize Core automatic reconciliation results back to Bridge recovery flags."""
+        st = self._recovery.state
+        if not has_remaining_unknown:
+            st.reconcile_required = False
+            st.in_flight_uncertain = False
+            if not st.auth_blocked:
+                st.paused = False
+                st.requires_manual = False
+                st.paused_reason = None
+                if st.last_action in {
+                    "SEND_UNCERTAIN_RECONCILING",
+                    "OPERATION_TIMEOUT_RECONCILING",
+                    "SUBMIT_UNKNOWN_RECONCILING",
+                    "CANCEL_UNKNOWN_RECONCILING",
+                    "SEND_UNCERTAIN_ISOLATED",
+                    "OPERATION_TIMEOUT_ISOLATED",
+                }:
+                    st.last_action = "CORE_RECONCILED"
+            if resolved_contracts or note:
+                detail = f" ({', '.join(resolved_contracts)}{' ' + note if note else ''})".strip()
+                st.record_alert(f"Core 已自动完成委托核对并解除恢复标记 {detail}".strip())
+        else:
+            st.reconcile_required = True
+            st.in_flight_uncertain = True
+
     def confirm_reconciled(
         self,
         *,
         snapshot: AccountSnapshot | None = None,
         note: str = "",
+        core_verified: bool = True,
     ) -> AccountSnapshot:
-        """Explicitly confirm post-uncertainty account/order reconciliation before resuming."""
+        """Confirm post-uncertainty reconciliation after Core/operator verification."""
         snap = snapshot if snapshot is not None else self.get_account()
         if snap.positions is None or snap.orders is None:
             raise BridgeError(
                 "账户持仓或委托表不可读，无法确认已协调完成",
                 code="E_RECONCILE_UNREADABLE",
             )
+        if not core_verified:
+            raise BridgeError(
+                "Core 尚未完成未确认委托协调，仅读取表格不足以清除恢复标记",
+                code="E_CORE_RECONCILE_PENDING",
+            )
         with self._ui_lock:
-            self._recovery.state.reconcile_required = False
-            self._recovery.state.in_flight_uncertain = False
-            detail = f" ({note})" if note else ""
-            self._recovery.state.record_alert(f"已确认账户/持仓/委托核对完成{detail}")
+            self.notify_core_reconciled(has_remaining_unknown=False, note=note)
         return snap
 
     def reset_recovery_pause(self) -> None:
         if self._recovery.state.reconcile_required or self._recovery.state.in_flight_uncertain:
             raise BridgeError(
-                "超时隔离或存在未确认委托，须先读取并显式确认协调完成，再解除暂停",
+                "存在未确认委托，请等待或触发自动核对完成后再解除",
                 code="E_RECONCILE_REQUIRED",
             )
         self._recovery.reset_pause()
@@ -319,6 +357,10 @@ class WH6Bridge:
             "healthy": st.healthy,
             "paused": st.paused,
             "requires_manual": st.requires_manual,
+            "auth_blocked": st.auth_blocked,
+            "auto_recovering": st.auto_recovering,
+            "snapshot_pending": st.snapshot_pending,
+            "read_degraded": st.read_degraded,
             "reconcile_required": st.reconcile_required,
             "in_flight_uncertain": st.in_flight_uncertain,
             "paused_reason": st.paused_reason,
@@ -386,29 +428,47 @@ class WH6Bridge:
                 code="E_WH6_LOCK_TIMEOUT",
             )
 
-    def _isolate_send_uncertain(
+    def _mark_send_uncertain(
         self,
         reason: str,
         *,
-        action: str = "SEND_UNCERTAIN_ISOLATED",
+        action: str = "SEND_UNCERTAIN_RECONCILING",
     ) -> None:
-        """Consistently pause and require manual reconciliation after uncertain send/cancel boundaries."""
+        """Record uncertain send/cancel boundary for Core auto-reconciliation without global manual pause."""
         st = self._recovery.state
-        st.healthy = False
-        st.paused = True
-        st.requires_manual = True
         st.reconcile_required = True
         st.in_flight_uncertain = True
-        st.paused_reason = reason
+        st.auto_recovering = True
         st.last_error = reason
         st.last_action = action
         st.record_alert(reason)
 
+    def _isolate_send_uncertain(
+        self,
+        reason: str,
+        *,
+        action: str = "SEND_UNCERTAIN_RECONCILING",
+    ) -> None:
+        """Backward-compatible wrapper delegating to non-blocking Core reconciliation marker."""
+        self._mark_send_uncertain(reason, action=action)
+
     def _handle_operation_timeout(self, op_name: str, elapsed: float) -> str:
-        """Isolate bridge when a UI operation hangs holding WH6_UI_LOCK so callers fail fast."""
-        reason = f"WH6 操作超时隔离 ({op_name}, {elapsed:.1f}s)，已暂停新委托等待协调与恢复"
-        self._isolate_send_uncertain(reason, action="OPERATION_TIMEOUT_ISOLATED")
-        return "OPERATION_TIMEOUT_ISOLATED"
+        """Classify operation timeout by operation category: READ never creates trading UNKNOWN."""
+        category = self._watchdog.current_operation_category
+        if not category:
+            category = WH6Watchdog._infer_op_category(op_name)
+        st = self._recovery.state
+        if category in {"READ", "WRITE_PRE_SEND"}:
+            reason = f"WH6 只读/准备操作超时 ({op_name}, {elapsed:.1f}s)，等待旧调用结束后自动重试"
+            st.read_degraded = True
+            st.auto_recovering = True
+            st.last_error = reason
+            st.last_action = "READ_TIMEOUT_DEGRADED"
+            st.record_alert(reason)
+            return "READ_TIMEOUT_DEGRADED"
+        reason = f"WH6 交易操作越界超时 ({op_name}, {elapsed:.1f}s)，已转入 Core 自动核对"
+        self._mark_send_uncertain(reason, action="OPERATION_TIMEOUT_RECONCILING")
+        return "OPERATION_TIMEOUT_RECONCILING"
 
     def to_wh6_contract(self, contract: str) -> str:
         mapped = self._contract_map.get(contract.upper())
@@ -531,12 +591,17 @@ class WH6Bridge:
             "simulation_verified": probe.simulation_verified,
             "account_matched": probe.account_matched,
             "paused": st.paused,
+            "requires_manual": st.requires_manual,
+            "auth_blocked": st.auth_blocked,
+            "auto_recovering": st.auto_recovering,
+            "read_degraded": st.read_degraded,
+            "snapshot_pending": st.snapshot_pending,
             "reconcile_required": st.reconcile_required,
             "in_flight_uncertain": st.in_flight_uncertain,
             "bound_account": self._bound_account,
         }
 
-        if st.paused:
+        if st.auth_blocked or (st.paused and st.requires_manual):
             report = AccountConnectionReport(
                 state=AccountConnectionState.UNHEALTHY,
                 account_connected=bool(probe.account_logged_in and probe.account_matched),
@@ -777,8 +842,21 @@ class WH6Bridge:
         self._process = snap.process
         return snap
 
-    def try_get_account(self, *, timeout: float = 0.05) -> AccountSnapshot | None:
-        """Non-blocking/bounded-wait account snapshot read for UI refresh timers."""
+    def get_cached_account(self, *, max_age_seconds: float = 2.0) -> AccountSnapshot | None:
+        """Return recent cached AccountSnapshot if within max_age_seconds; never use stale cache for execution."""
+        snap = self._last_snapshot
+        if snap is None:
+            return None
+        age = time.monotonic() - self._last_snapshot_mono
+        if age <= max_age_seconds:
+            return snap
+        return None
+
+    def try_get_account(self, *, timeout: float = 0.05, max_cache_age: float = 1.5) -> AccountSnapshot | None:
+        """Non-blocking/bounded-wait account snapshot read for UI refresh timers, reusing fresh cache."""
+        cached = self.get_cached_account(max_age_seconds=max_cache_age)
+        if cached is not None:
+            return cached
         if not self._ui_lock.acquire(timeout=timeout):
             return None
         try:
@@ -789,34 +867,80 @@ class WH6Bridge:
     def get_account(self) -> AccountSnapshot:
         self._acquire_ui_lock_bounded("get_account")
         try:
-            self._watchdog.mark_operation_start("get_account")
+            self._watchdog.mark_operation_start("get_account", category="READ")
             try:
                 raw = self._read_raw_account()
             finally:
                 self._watchdog.mark_operation_end()
+            captured_mono = time.monotonic()
+            equity = _to_decimal(raw.funds.get("equity"))
+            available = _to_decimal(raw.funds.get("available"))
+            risk_ratio = _to_decimal(raw.funds.get("risk_ratio"))
+            positions = normalize_wh6_positions(raw.positions, reverse_map=self._reverse_map)
+            orders = normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map)
+            trades = normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map)
+
+            # Derive occupied margin & frozen margin from real WH6 equity/available and 2410 保证金 column.
+            # Never fabricate 0 when equity or available is unreadable (None stays None).
+            margin: Decimal | None = None
+            frozen_margin: Decimal | None = None
+            if equity is not None and available is not None:
+                total_occupied = max(Decimal("0"), equity - available)
+                pos_margin = Decimal("0")
+                pos_margin_seen = False
+                if raw.positions is not None:
+                    for row in raw.positions:
+                        pm = _to_decimal(row.get("保证金") or row.get("占用保证金"))
+                        if pm is not None:
+                            pos_margin += max(Decimal("0"), pm)
+                            pos_margin_seen = True
+                if pos_margin_seen:
+                    margin = pos_margin
+                    frozen_margin = max(Decimal("0"), total_occupied - pos_margin)
+                else:
+                    margin = total_occupied
+                    frozen_margin = Decimal("0")
+
+            extra: dict[str, Any] = {
+                "source": "wh6_reader",
+                "captured_mono": captured_mono,
+                "stale": False,
+                "pid": raw.process.pid,
+                "wh6_version": raw.process.wh6_version,
+                "account_id": raw.process.masked_account,
+                "account_window_open": raw.account_hwnd is not None,
+                "account_window_minimized": raw.account_window_minimized,
+                "positions_complete": positions is not None and bool(getattr(raw, "positions_complete", True)),
+                "orders_complete": orders is not None and bool(getattr(raw, "orders_complete", True)),
+                "trades_complete": trades is not None and bool(getattr(raw, "trades_complete", True)),
+            }
             snap = AccountSnapshot(
                 captured_at=raw.captured_at,
-                equity=_to_decimal(raw.funds.get("equity")),
-                available=_to_decimal(raw.funds.get("available")),
-                risk_ratio=_to_decimal(raw.funds.get("risk_ratio")),
+                equity=equity,
+                available=available,
+                risk_ratio=risk_ratio,
+                margin=margin,
+                frozen_margin=frozen_margin,
                 current_contract=(
                     self.to_canonical_contract(raw.current_contract)
                     if raw.current_contract
                     else None
                 ),
-                positions=normalize_wh6_positions(raw.positions, reverse_map=self._reverse_map),
-                orders=normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map),
-                trades=normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map),
-                extra={
-                    "pid": raw.process.pid,
-                    "wh6_version": raw.process.wh6_version,
-                    "account_id": raw.process.masked_account,
-                    "account_window_open": raw.account_hwnd is not None,
-                    "account_window_minimized": raw.account_window_minimized,
-                },
+                positions=positions,
+                orders=orders,
+                trades=trades,
+                extra=extra,
             )
+            self._last_snapshot = snap
+            self._last_snapshot_mono = captured_mono
+            st = self._recovery.state
+            st.read_degraded = False
+            if positions is not None and orders is not None:
+                st.snapshot_pending = False
+                if not st.auth_blocked and not st.reconcile_required:
+                    st.auto_recovering = False
             # Merely reading lists does NOT clear reconcile_required / in_flight_uncertain;
-            # callers/operators must explicitly invoke confirm_reconciled() after verifying outcomes.
+            # Core automatic reconciliation invokes notify_core_reconciled() after verifying outcomes.
             return snap
         finally:
             self._ui_lock.release()
@@ -830,6 +954,15 @@ class WH6Bridge:
     def get_trades(self) -> list[Trade]:
         return self.get_account().trades or []
 
+    def _check_manual_auth_gate(self) -> None:
+        st = self._recovery.state
+        if st.auth_blocked or (st.paused and st.requires_manual):
+            raise BridgeError(
+                st.paused_reason or "WH6 需要人工认证或账号确认，暂不可执行交易",
+                code="E_WH6_PAUSED",
+                send_possible=False,
+            )
+
     def submit_order(
         self,
         intent: OrderIntent,
@@ -837,18 +970,10 @@ class WH6Bridge:
         before_send_boundary: Callable[[dict[str, Any]], None] | None = None,
         check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     ) -> ExecutionResult:
-        if self._recovery.state.paused:
-            raise BridgeError(
-                self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
-                code="E_WH6_PAUSED",
-            )
+        self._check_manual_auth_gate()
         self._acquire_ui_lock_bounded(f"submit_order:{intent.contract}")
         try:
-            if self._recovery.state.paused:
-                raise BridgeError(
-                    self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
-                    code="E_WH6_PAUSED",
-                )
+            self._check_manual_auth_gate()
             executor = self._ensure_connected()
             wh6_contract = self.to_wh6_contract(intent.contract)
             action = intent_to_wh6_action(intent.side, intent.offset)
@@ -860,24 +985,37 @@ class WH6Bridge:
                 price=intent.price,
                 dry_run=self.dry_run,
             )
-            self._watchdog.mark_operation_start(f"submit_order:{intent.contract}")
+            send_boundary_crossed = False
+
+            def _wrapped_before_send_boundary(baseline: dict[str, Any]) -> None:
+                nonlocal send_boundary_crossed
+                if before_send_boundary is not None:
+                    before_send_boundary(baseline)
+                send_boundary_crossed = True
+                self._watchdog.mark_operation_stage("WRITE_SEND")
+
+            self._watchdog.mark_operation_start(f"submit_order:{intent.contract}", category="WRITE_PRE_SEND")
             was_timed_out = False
             try:
                 sig = inspect.signature(executor.submit_order)
                 kwargs: dict[str, Any] = {}
                 if "before_send_boundary" in sig.parameters:
-                    kwargs["before_send_boundary"] = before_send_boundary
-                elif before_send_boundary is not None and not self.dry_run:
-                    before_send_boundary({"known_ids": [], "unassigned_counts": {}})
+                    kwargs["before_send_boundary"] = _wrapped_before_send_boundary
+                else:
+                    if before_send_boundary is not None and not self.dry_run:
+                        before_send_boundary({"known_ids": [], "unassigned_counts": {}})
+                    send_boundary_crossed = not self.dry_run
+                    if send_boundary_crossed:
+                        self._watchdog.mark_operation_stage("WRITE_SEND")
                 if "check_execution_allowed" in sig.parameters and check_execution_allowed is not None:
                     kwargs["check_execution_allowed"] = check_execution_allowed
                 if "client_order_id" in sig.parameters and intent.client_order_id:
                     kwargs["client_order_id"] = intent.client_order_id
                 res: WH6ExecutionResult = executor.submit_order(wh6_intent, **kwargs)
             except WH6SafetyError as exc:
-                if getattr(exc, "send_possible", False):
-                    self._isolate_send_uncertain(
-                        f"越过发送边界后异常，须核对委托状态: {exc}",
+                if getattr(exc, "send_possible", False) or send_boundary_crossed:
+                    self._mark_send_uncertain(
+                        f"越过发送边界后异常，已转入自动核对: {exc}",
                         action="SUBMIT_BOUNDARY_EXCEPTION",
                     )
                     raise BridgeError(
@@ -890,17 +1028,17 @@ class WH6Bridge:
             finally:
                 was_timed_out = self._watchdog.mark_operation_end()
 
-            if was_timed_out:
-                self._isolate_send_uncertain(
-                    f"下单操作超时返回 ({intent.contract})，须人工核对委托状态",
-                    action="OPERATION_TIMEOUT_ISOLATED",
-                )
-
             status = self._map_execution_status(res)
-            if status == OrderStatus.UNKNOWN:
-                self._isolate_send_uncertain(
-                    f"下单结果不确定 ({intent.contract}: {res.reason or 'UNKNOWN'})，已暂停新委托等待核对",
-                    action="SUBMIT_UNKNOWN_ISOLATED",
+            send_possible = bool(getattr(res, "send_possible", False)) or send_boundary_crossed
+            if was_timed_out and send_possible and not getattr(res, "definitely_not_sent", False):
+                self._mark_send_uncertain(
+                    f"下单越界超时返回 ({intent.contract})，已转入 Core 自动核对",
+                    action="OPERATION_TIMEOUT_RECONCILING",
+                )
+            elif status == OrderStatus.UNKNOWN and not getattr(res, "definitely_not_sent", False):
+                self._mark_send_uncertain(
+                    f"下单结果待确认 ({intent.contract}: {res.reason or 'UNKNOWN'})，已转入 Core 自动核对",
+                    action="SUBMIT_UNKNOWN_RECONCILING",
                 )
 
             order_id: str | None = None
@@ -915,7 +1053,7 @@ class WH6Bridge:
                 "contract_readback": res.contract_readback,
                 "reconciled_status": res.reconciled_status,
                 "definitely_not_sent": bool(getattr(res, "definitely_not_sent", False)),
-                "send_possible": bool(getattr(res, "send_possible", False)),
+                "send_possible": send_possible,
                 "baseline_order_ids": list(getattr(res, "baseline_order_ids", ()) or ()),
                 "recovery_events": list(getattr(res, "diagnostic_events", ()) or ()),
             }
@@ -942,20 +1080,21 @@ class WH6Bridge:
         before_cancel_boundary: Callable[[], None] | None = None,
         check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     ) -> ExecutionResult:
-        if self._recovery.state.paused:
-            raise BridgeError(
-                self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
-                code="E_WH6_PAUSED",
-            )
+        self._check_manual_auth_gate()
         self._acquire_ui_lock_bounded(f"cancel_order:{order_id}")
         try:
-            if self._recovery.state.paused:
-                raise BridgeError(
-                    self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
-                    code="E_WH6_PAUSED",
-                )
+            self._check_manual_auth_gate()
             executor = self._ensure_connected()
-            self._watchdog.mark_operation_start(f"cancel_order:{order_id}")
+            cancel_boundary_crossed = False
+
+            def _wrapped_before_cancel_boundary() -> None:
+                nonlocal cancel_boundary_crossed
+                if before_cancel_boundary is not None:
+                    before_cancel_boundary()
+                cancel_boundary_crossed = True
+                self._watchdog.mark_operation_stage("WRITE_SEND")
+
+            self._watchdog.mark_operation_start(f"cancel_order:{order_id}", category="WRITE_PRE_SEND")
             was_timed_out = False
             try:
                 sig = inspect.signature(executor.cancel_order)
@@ -968,15 +1107,18 @@ class WH6Bridge:
                     if not allowed:
                         raise WH6SafetyError(f"INTENT_EXPIRED:{deny_reason}", send_possible=False)
                 if "before_cancel_boundary" in sig.parameters:
-                    if before_cancel_boundary is not None:
-                        kwargs["before_cancel_boundary"] = before_cancel_boundary
-                elif before_cancel_boundary is not None and not self.dry_run:
-                    before_cancel_boundary()
+                    kwargs["before_cancel_boundary"] = _wrapped_before_cancel_boundary
+                else:
+                    if before_cancel_boundary is not None and not self.dry_run:
+                        before_cancel_boundary()
+                    cancel_boundary_crossed = not self.dry_run
+                    if cancel_boundary_crossed:
+                        self._watchdog.mark_operation_stage("WRITE_SEND")
                 res = executor.cancel_order(order_id, **kwargs)
             except WH6SafetyError as exc:
-                if getattr(exc, "send_possible", False):
-                    self._isolate_send_uncertain(
-                        f"撤单越过发送边界后异常，须核对委托状态 ({order_id}): {exc}",
+                if getattr(exc, "send_possible", False) or cancel_boundary_crossed:
+                    self._mark_send_uncertain(
+                        f"撤单越过发送边界后异常，已转入自动核对 ({order_id}): {exc}",
                         action="CANCEL_BOUNDARY_EXCEPTION",
                     )
                     raise BridgeError(
@@ -988,24 +1130,22 @@ class WH6Bridge:
             finally:
                 was_timed_out = self._watchdog.mark_operation_end()
 
-            if was_timed_out:
-                self._isolate_send_uncertain(
-                    f"撤单操作超时返回 ({order_id})，须人工核对委托状态",
-                    action="OPERATION_TIMEOUT_ISOLATED",
-                )
-
             status, cancel_state = self._map_cancel_status(res)
             definitely_not_sent = bool(getattr(res, "definitely_not_sent", False))
-            # FIX-R02: Truly uncertain cancel outcomes isolate consistently;
-            # normal in-flight CANCEL_REQUESTED, explicit terminal states, and provably definitely_not_sent do NOT pause.
-            if (
+            send_possible = bool(getattr(res, "send_possible", False)) or cancel_boundary_crossed
+            if was_timed_out and send_possible and not definitely_not_sent:
+                self._mark_send_uncertain(
+                    f"撤单越界超时返回 ({order_id})，已转入 Core 自动核对",
+                    action="OPERATION_TIMEOUT_RECONCILING",
+                )
+            elif (
                 cancel_state == "UNKNOWN"
                 and not definitely_not_sent
                 and status not in {OrderStatus.CANCELED, OrderStatus.FILLED, OrderStatus.REJECTED, OrderStatus.DRY_RUN}
             ):
-                self._isolate_send_uncertain(
-                    f"撤单结果不确定 ({order_id}: {res.reason or 'UNKNOWN'})，已暂停等待人工核对",
-                    action="CANCEL_UNKNOWN_ISOLATED",
+                self._mark_send_uncertain(
+                    f"撤单结果待确认 ({order_id}: {res.reason or 'UNKNOWN'})，已转入 Core 自动核对",
+                    action="CANCEL_UNKNOWN_RECONCILING",
                 )
 
             raw_details: dict[str, Any] = {
@@ -1016,7 +1156,7 @@ class WH6Bridge:
                 "filled_quantity": res.filled_quantity,
                 "cancel_state": cancel_state,
                 "definitely_not_sent": definitely_not_sent,
-                "send_possible": bool(getattr(res, "send_possible", False)),
+                "send_possible": send_possible,
             }
             if was_timed_out:
                 raw_details["timed_out_during_execution"] = True
@@ -1039,21 +1179,12 @@ class WH6Bridge:
             self._ui_lock.release()
 
     def sync_watchlist(self, contracts: list[str]) -> WatchlistSyncResult:
-        if self._recovery.state.paused:
-            raise BridgeError(
-                self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
-                code="E_WH6_PAUSED",
-            )
+        self._check_manual_auth_gate()
         self._acquire_ui_lock_bounded("sync_watchlist")
         try:
-            if self._recovery.state.paused:
-                raise BridgeError(
-                    self._recovery.state.paused_reason or "WH6 处于异常暂停状态，请先排查后恢复",
-                    code="E_WH6_PAUSED",
-                )
+            self._check_manual_auth_gate()
             self._ensure_connected()
-            self._watchdog.mark_operation_start("sync_watchlist")
-            was_timed_out = False
+            self._watchdog.mark_operation_start("sync_watchlist", category="WRITE_PRE_SEND")
             try:
                 res = sync_wh6_watchlist(
                     contracts,
@@ -1063,12 +1194,7 @@ class WH6Bridge:
             except WH6SafetyError as exc:
                 raise BridgeError(str(exc), code="E_WH6_SAFETY") from exc
             finally:
-                was_timed_out = self._watchdog.mark_operation_end()
-            if was_timed_out:
-                self._isolate_send_uncertain(
-                    "同步自选合约操作超时返回，已暂停等待确认",
-                    action="OPERATION_TIMEOUT_ISOLATED",
-                )
+                self._watchdog.mark_operation_end()
             for c in res.added:
                 if c not in self._watchlist_cache:
                     self._watchlist_cache.append(c)

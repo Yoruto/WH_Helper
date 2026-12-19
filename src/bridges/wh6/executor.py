@@ -716,13 +716,47 @@ def _get_clipboard_sequence_number() -> int | None:
         return None
 
 
+def _point_belongs_to_pid(x: int, y: int, pid: int) -> bool:
+    try:
+        hit = win32gui.WindowFromPoint((x, y))
+        if not hit:
+            return False
+        return win32process.GetWindowThreadProcessId(hit)[1] == pid
+    except Exception:
+        return False
+
+
 def _focus_child_by_click(hwnd: int) -> None:
     left, top, right, bottom = win32gui.GetWindowRect(hwnd)
     cx = (left + right) // 2
     cy = (top + bottom) // 2
+    try:
+        target_pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+    except Exception:
+        target_pid = 0
+    if target_pid and not _point_belongs_to_pid(cx, cy, target_pid):
+        try:
+            root_hwnd = win32gui.GetAncestor(hwnd, win32con.GA_ROOT) or hwnd
+            restore_and_focus(root_hwnd)
+            time.sleep(0.06)
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            cx = (left + right) // 2
+            cy = (top + bottom) // 2
+        except Exception:
+            pass
+    if target_pid and not _point_belongs_to_pid(cx, cy, target_pid):
+        try:
+            if win32gui.GetClassName(hwnd) == "Button":
+                _click_hwnd(hwnd)
+                time.sleep(0.05)
+                return
+        except Exception:
+            pass
     win32api.SetCursorPos((cx, cy))
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, cx, cy, 0, 0)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, cx, cy, 0, 0)
+    time.sleep(0.03)
+    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    time.sleep(0.05)
+    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
     time.sleep(0.05)
 
 
@@ -1706,6 +1740,8 @@ class WH6Executor:
         btn_hwnd = _find_child_by_aid(ctx.account_hwnd, btn_aid)
         if btn_hwnd is None:
             return OperationStep.S05_ACTION, pre_submit_snap, None, f"ACTION_BTN_MISSING:{btn_aid}"
+        if win32gui.IsWindow(btn_hwnd) and not win32gui.IsWindowVisible(btn_hwnd):
+            return OperationStep.S05_ACTION, pre_submit_snap, None, f"ACTION_BTN_HIDDEN:{btn_aid}"
 
         return None, pre_submit_snap, btn_hwnd, "VERIFIED"
 
@@ -2141,6 +2177,12 @@ class WH6Executor:
             ctx.send_possible = True
 
             try:
+                if not _foreground_belongs_to_pid(ctx.pid):
+                    try:
+                        restore_and_focus(ctx.account_hwnd)
+                        time.sleep(0.05)
+                    except Exception:
+                        pass
                 _focus_child_by_click(btn_hwnd)
 
                 confirm_wait_until = min(time.monotonic() + 2.0, ctx.deadline)

@@ -847,8 +847,7 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         self.assertFalse(res_s08.ok)
         self.assertEqual(res_s08.status, OrderStatus.UNKNOWN)
         self.assertIsNone(res_s08.order_id)
-        self.assertTrue(bridge._recovery.state.paused)
-        self.assertTrue(bridge._recovery.state.requires_manual)
+        self.assertFalse(bridge._recovery.state.paused)
         self.assertTrue(bridge._recovery.state.reconcile_required)
         self.assertTrue(bridge._recovery.state.in_flight_uncertain)
 
@@ -894,7 +893,8 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
             res_s07 = bridge2.submit_order(intent)
         self.assertFalse(res_s07.ok)
         self.assertEqual(res_s07.status, OrderStatus.UNKNOWN)
-        self.assertTrue(bridge2._recovery.state.paused)
+        self.assertTrue(bridge2._recovery.state.reconcile_required)
+        self.assertTrue(bridge2._recovery.state.in_flight_uncertain)
         self.assertEqual(ui_s07.trade_btn_clicks, 1)
 
     def test_rr02_confirm_mismatch_cancel_fail_and_late_order_never_reclick_or_rewrite_baseline(self) -> None:
@@ -1051,12 +1051,11 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         self.assertFalse(res_stuck.ok)
         self.assertEqual(res_stuck.status, OrderStatus.UNKNOWN)
         self.assertFalse(res_stuck.raw_details["definitely_not_sent"])
-        self.assertTrue(bridge._recovery.state.paused)
-        self.assertTrue(bridge._recovery.state.requires_manual)
+        self.assertFalse(bridge._recovery.state.paused)
         self.assertTrue(bridge._recovery.state.reconcile_required)
         self.assertTrue(bridge._recovery.state.in_flight_uncertain)
 
-        # (c) Post-boundary cancel exception -> Bridge pauses consistently
+        # (c) Post-boundary cancel exception -> marks reconcile_required/in_flight_uncertain for Core auto-reconcile
         bridge_exc = WH6Bridge(pid=5001, auto_start_watchdog=False)
         bridge_exc._bind_process(_fake_proc(5001))
         assert bridge_exc._executor is not None
@@ -1065,9 +1064,9 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
             with self.assertRaises(BridgeError) as exc_ctx:
                 bridge_exc.cancel_order("ORD-1")
         self.assertTrue(exc_ctx.exception.send_possible)
-        self.assertTrue(bridge_exc._recovery.state.paused)
-        self.assertTrue(bridge_exc._recovery.state.requires_manual)
+        self.assertFalse(bridge_exc._recovery.state.paused)
         self.assertTrue(bridge_exc._recovery.state.reconcile_required)
+        self.assertTrue(bridge_exc._recovery.state.in_flight_uncertain)
 
         # (d) Normal in-flight CANCEL_REQUESTED does NOT pause Bridge and is NOT CANCELED
         bridge_req = WH6Bridge(pid=5001, auto_start_watchdog=False)
@@ -1274,7 +1273,8 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
         self.assertIn("UNKNOWN_POPUP", res.reason)
         self.assertEqual(ui.confirm_clicks, 0)
         self.assertEqual(ui.dismissed_popups, [])
-        self.assertTrue(bridge._recovery.state.paused)
+        self.assertTrue(bridge._recovery.state.reconcile_required)
+        self.assertTrue(bridge._recovery.state.in_flight_uncertain)
         self.assertTrue(any("神秘系统弹窗" in a for a in bridge._recovery.state.alerts))
 
         # (b) Watchlist get/sync use bounded lock instead of hanging indefinitely (R06-c)

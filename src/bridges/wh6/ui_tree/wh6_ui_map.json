@@ -106,9 +106,16 @@
     {
       "name": "safe_update_or_tip",
       "category": "SAFE_DISMISS",
-      "title_keywords": ["升级", "版本更新", "提示", "公告", "温馨提示", "新功能"],
+      "title_keywords": ["升级", "版本更新", "提示", "公告", "温馨提示", "新功能", "通知"],
       "body_keywords": ["不再提示", "今日不再弹出", "最新版本", "公告", "没有更早"],
       "dismiss_buttons": ["关闭", "取消", "我知道了", "跳过", "确定"]
+    },
+    {
+      "name": "safe_cancel_already_terminal",
+      "category": "SAFE_DISMISS",
+      "title_keywords": [],
+      "body_keywords": ["不能进行撤单操作", "无法撤单", "已全部成交", "不可撤"],
+      "dismiss_buttons": ["关闭", "确定"]
     },
     {
       "name": "critical_trading_alert",

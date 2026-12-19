@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 from typing import Any
@@ -15,6 +16,11 @@ import win32api
 import win32con
 import win32gui
 import win32process
+
+try:
+    import winreg
+except ImportError:  # pragma: no cover
+    winreg = None  # type: ignore[assignment]
 
 from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, read_window_text, verify_simulation_process
 from bridges.wh6.window import restore_and_focus
@@ -50,6 +56,202 @@ def load_wh6_credentials(path: str | Path) -> WH6Credentials:
     return WH6Credentials(wh6_account=acct, wh6_password=pwd)
 
 
+_SIM_HINTS = ("模拟", "sim", "demo", "test")
+_LIVE_ONLY_HINTS = ("实盘",)
+
+
+def _is_sim_hint(text: str) -> bool:
+    low = text.lower()
+    return any(tok in low for tok in _SIM_HINTS)
+
+
+def _is_live_only_hint(text: str) -> bool:
+    low = text.lower()
+    return any(tok in low for tok in _LIVE_ONLY_HINTS) and not _is_sim_hint(low)
+
+
+def _extract_exe_from_registry_value(raw_val: str) -> Path | None:
+    text = (raw_val or "").strip()
+    if not text:
+        return None
+    # Strip trailing icon index like ",0" and surrounding quotes
+    text = re.sub(r",\s*-?\d+\s*$", "", text).strip().strip('"').strip("'")
+    p = Path(text)
+    if p.is_file() and p.name.lower() == "mytrader_wh.exe":
+        return p
+    if p.is_dir():
+        cand = p / "mytrader_wh.exe"
+        if cand.is_file():
+            return cand
+    if p.parent.is_dir():
+        cand = p.parent / "mytrader_wh.exe"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _discover_wh6_from_registry() -> list[tuple[int, Path]]:
+    """Scan Windows Uninstall registry keys for installed WH6 terminals (simulation prioritized)."""
+    if winreg is None:
+        return []
+    found: list[tuple[int, Path]] = []
+    roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    for hive, subkey in roots:
+        try:
+            key = winreg.OpenKey(hive, subkey)
+        except OSError:
+            continue
+        try:
+            idx = 0
+            while True:
+                try:
+                    child_name = winreg.EnumKey(key, idx)
+                except OSError:
+                    break
+                idx += 1
+                try:
+                    ckey = winreg.OpenKey(key, child_name)
+                except OSError:
+                    continue
+                try:
+                    vals: dict[str, str] = {}
+                    for field in ("DisplayName", "InstallLocation", "DisplayIcon", "UninstallString"):
+                        try:
+                            val, _ = winreg.QueryValueEx(ckey, field)
+                            if isinstance(val, str) and val.strip():
+                                vals[field] = val.strip()
+                        except OSError:
+                            continue
+                    display = vals.get("DisplayName", "")
+                    joined = " ".join(vals.values()).lower()
+                    if not any(k in joined for k in ("mytrader_wh", "wh6", "文华", "赢顺")):
+                        continue
+                    for field in ("DisplayIcon", "InstallLocation", "UninstallString"):
+                        cand = _extract_exe_from_registry_value(vals.get(field, ""))
+                        if cand is not None:
+                            meta = f"{display} {cand}"
+                            if _is_live_only_hint(meta):
+                                continue
+                            score = 100 if _is_sim_hint(meta) else 50
+                            found.append((score, cand.resolve()))
+                            break
+                finally:
+                    winreg.CloseKey(ckey)
+        finally:
+            winreg.CloseKey(key)
+    return found
+
+
+def _discover_wh6_from_shortcuts() -> list[tuple[int, Path]]:
+    """Scan Desktop and Start Menu .lnk shortcuts targeting mytrader_wh.exe."""
+    if os.name != "nt":
+        return []
+    try:
+        import win32com.client  # type: ignore[import-untyped]
+        shell = win32com.client.Dispatch("WScript.Shell")
+    except Exception:
+        return []
+    candidate_dirs = [
+        Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+        Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop",
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+    ]
+    found: list[tuple[int, Path]] = []
+    for base in candidate_dirs:
+        if not str(base).strip() or not base.is_dir():
+            continue
+        try:
+            lnk_files = list(base.rglob("*.lnk"))
+        except OSError:
+            continue
+        for lnk in lnk_files:
+            name_low = lnk.name.lower()
+            if not any(k in name_low for k in ("wh6", "文华", "赢顺", "mytrader")):
+                continue
+            try:
+                target = str(shell.CreateShortcut(str(lnk)).TargetPath or "").strip()
+            except Exception:
+                continue
+            cand = _extract_exe_from_registry_value(target)
+            if cand is None:
+                continue
+            meta = f"{lnk.name} {cand}"
+            if _is_live_only_hint(meta):
+                continue
+            score = 90 if _is_sim_hint(meta) else 45
+            found.append((score, cand.resolve()))
+    return found
+
+
+def _discover_wh6_from_common_dirs() -> list[tuple[int, Path]]:
+    """Fast shallow scan of fixed Windows drives for common WH6 installation folders."""
+    if os.name != "nt":
+        return []
+    found: list[tuple[int, Path]] = []
+    drives: list[Path] = []
+    try:
+        for part in psutil.disk_partitions(all=False):
+            if "fixed" in (part.opts or "").lower() or part.fstype:
+                mp = Path(part.mountpoint)
+                if mp.is_dir() and mp not in drives:
+                    drives.append(mp)
+    except Exception:
+        drives = [Path(f"{d}:\\") for d in ("C", "D", "E", "F") if Path(f"{d}:\\").is_dir()]
+
+    search_roots: list[Path] = []
+    for drv in drives:
+        search_roots.append(drv)
+        for sub in ("Program Files", "Program Files (x86)", "Futures", "Software", "Soft"):
+            p = drv / sub
+            if p.is_dir():
+                search_roots.append(p)
+
+    for root in search_roots:
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            name_low = entry.name.lower()
+            if not any(k in name_low for k in ("wh6", "文华", "赢顺", "wenhua")):
+                continue
+            cand = entry / "mytrader_wh.exe"
+            if cand.is_file():
+                meta = str(cand)
+                if _is_live_only_hint(meta):
+                    continue
+                score = 80 if _is_sim_hint(meta) else 40
+                found.append((score, cand.resolve()))
+    return found
+
+
+def discover_wh6_exe_paths() -> list[Path]:
+    """Auto-discover installed WH6 simulation ``mytrader_wh.exe`` paths on the local Windows machine.
+
+    Returns deduplicated existing paths sorted by confidence (simulation-labeled paths first).
+    """
+    scored: list[tuple[int, Path]] = []
+    scored.extend(_discover_wh6_from_registry())
+    scored.extend(_discover_wh6_from_shortcuts())
+    scored.extend(_discover_wh6_from_common_dirs())
+    scored.sort(key=lambda item: (-item[0], str(item[1]).lower()))
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for _score, path in scored:
+        key = str(path).lower()
+        if key not in seen and path.is_file():
+            seen.add(key)
+            deduped.append(path)
+    return deduped
+
+
 def resolve_wh6_exe_path(
     exe_path: str | Path | None = None,
     *,
@@ -62,9 +264,12 @@ def resolve_wh6_exe_path(
     2. ``WH6_EXE_PATH`` environment variable.
     3. Optional ``exe_path`` field inside the local credentials file (``.local/wh6_credentials.json``).
     4. Executable path of an already running ``mytrader_wh.exe`` process.
+    5. Local Windows auto-discovery (Uninstall registry, Start Menu/Desktop shortcuts, common drive folders).
     """
     if exe_path is not None and str(exe_path).strip():
-        return Path(str(exe_path).strip())
+        cand = Path(str(exe_path).strip())
+        if cand.is_file():
+            return cand
     env_exe = os.environ.get("WH6_EXE_PATH", "").strip()
     if env_exe:
         return Path(env_exe)
@@ -84,6 +289,11 @@ def resolve_wh6_exe_path(
                 return Path(str(proc.info["exe"]))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
+    discovered = discover_wh6_exe_paths()
+    if discovered:
+        return discovered[0]
+    if exe_path is not None and str(exe_path).strip():
+        return Path(str(exe_path).strip())
     return None
 
 

@@ -1,6 +1,8 @@
 # v0.1 复审回归与发布清单
 
-返回 [复审整改](review-remediation.md) · [原发布验收](delivery-testing.md)。
+返回 [复审整改](review-remediation.md) · [原发布验收](delivery-testing.md) · [自动运行能力重建方案](automatic-runtime-recovery.md)。
+
+> **发布条件升级（V01-AUTO-RECOVERY）**：除定向回归外，V0.1 发布必须满足连续无人值守运行门槛（两小时模拟盘冒烟 + 完整日盘 + 完整夜盘实机证据、可恢复故障自动自愈无人工干预、与 17 日基准 `3dd304ab` 正常路径耗时无显著退化、与 OnlineTrader 同输入策略一致）。
 
 状态：全部待执行。本文只增补缺陷回归，不替代原 R01～R19 和发布门槛，不代表测试通过。
 

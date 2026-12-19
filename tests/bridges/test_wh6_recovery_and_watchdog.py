@@ -112,7 +112,7 @@ class WH6RecoveryAndWatchdogTests(unittest.TestCase):
         self.assertEqual(mgr.recover_step(), "HEALTHY")
         self.assertEqual(dismissed, [(501, "关闭")])
 
-        # Unknown popup retries up to max_retries then pauses
+        # Unknown popup stays observable in UNKNOWN_POPUP without permanently pausing watchdog
         dialogs[:] = [
             DialogObservation(
                 hwnd=601,
@@ -124,8 +124,12 @@ class WH6RecoveryAndWatchdogTests(unittest.TestCase):
         ]
         self.assertEqual(mgr.recover_step(), "UNKNOWN_POPUP")
         self.assertFalse(mgr.state.paused)
-        self.assertEqual(mgr.recover_step(), "PAUSED")
-        self.assertTrue(mgr.state.paused)
+        self.assertEqual(mgr.recover_step(), "UNKNOWN_POPUP")
+        self.assertTrue(mgr.state.auto_recovering)
+        # Once popup disappears, watchdog automatically returns to HEALTHY
+        dialogs.clear()
+        self.assertEqual(mgr.recover_step(), "HEALTHY")
+        self.assertFalse(mgr.state.auto_recovering)
 
     def test_watchdog_probe_runs_recovery_serially_and_detects_op_timeout(self) -> None:
         serialized_calls = 0

@@ -510,7 +510,7 @@ def _record_order_outcome(
         else None
     )
 
-    if err_code != "E_STATE_PERSIST_FAILED":
+    if err_code != "E_STATE_PERSIST_FAILED" and not bool(raw.get("definitely_not_sent")):
         _increment_daily_order_count(state, trading_day)
 
     if res.ok and res.status == OrderStatus.FILLED:
@@ -1625,9 +1625,9 @@ def run_once(
         policy_market = _canonical_policy_market(tick)
         price_proposal = select_price(side, policy_market)
 
-        use_limit = bool(price_proposal.get("allowed")) and (
-            eff_settings.get("passive_entry_first") or not eff_settings.get("aggressive_mode")
-        )
+        # Prefer explicit LIMIT at CTP live opponent price whenever available;
+        # avoids WH6 terminal "盘面没有对手价！" rejects when switching contracts quickly.
+        use_limit = bool(price_proposal.get("allowed"))
         price_type: PriceType = "LIMIT" if use_limit else "OPPONENT"
         price = price_proposal.get("price") if price_type == "LIMIT" else None
 
@@ -1701,6 +1701,8 @@ class MultiSymbolRunner:
         for cid in self.symbols_by_contract:
             self.state_by_symbol.setdefault(cid, default_symbol_state())
         self._last_snapshots: dict[str, MarketQuote] = {}
+        self._last_pending_reconcile_mono: float = 0.0
+        self._pending_reconcile_interval: float = 2.0
         self._settings_lock = threading.Lock()
         self._pending_settings: dict[str, Any] | None = None
         self.client: MarketFeed = market_feed or create_ctp_market_client(
@@ -1729,7 +1731,11 @@ class MultiSymbolRunner:
         ]
 
     def start(self) -> None:
-        self.bridge.connect()
+        try:
+            self.bridge.connect()
+        except BridgeError as exc:
+            if exc.code == "E_WH6_ACCOUNT_MISMATCH":
+                raise
         self.client.start(self._active_contracts())
 
     @staticmethod
@@ -1851,6 +1857,151 @@ class MultiSymbolRunner:
                 return True
         return False
 
+    @staticmethod
+    def _compute_unconfirmed_open_occupancy(
+        state_by_symbol: dict[str, dict[str, Any]],
+        account: AccountSnapshot,
+        symbols_by_contract: dict[str, dict[str, Any]],
+    ) -> tuple[Decimal, int, bool]:
+        """Compute worst-case remaining margin & symbol occupancy for unconfirmed OPEN pendings.
+
+        Deduplicates against orders and positions already reflected in ``account`` so unrelated
+        contracts are not unconditionally frozen by a single contract's UNKNOWN pending order.
+        Returns ``(extra_pending_margin, extra_open_symbols, indeterminate)``.
+        """
+        seen_order_ids = {
+            (o.order_id or "").strip()
+            for o in (account.orders or [])
+            if (o.order_id or "").strip()
+        }
+        seen_client_ids = {
+            (o.client_order_id or "").strip()
+            for o in (account.orders or [])
+            if (o.client_order_id or "").strip()
+        }
+        open_pos_contracts = {
+            p.contract.strip().upper(): int(p.total_qty)
+            for p in (account.positions or [])
+            if p.total_qty > 0
+        }
+        extra_margin = Decimal("0")
+        extra_symbols: set[str] = set()
+        indeterminate = False
+
+        for contract_id, st in state_by_symbol.items():
+            pending = st.get("pending_order")
+            if not isinstance(pending, dict):
+                continue
+            if str(pending.get("effect") or "").upper() != "OPEN":
+                continue
+            risk = order_risk(pending)
+            if risk.execution_resolved:
+                continue
+            oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
+            cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
+            already_in_orders = (bool(oid) and oid in seen_order_ids) or (bool(cid) and cid in seen_client_ids)
+            if already_in_orders:
+                continue
+            orig_qty = int(pending.get("original_qty") or pending.get("quantity") or pending.get("qty") or 0)
+            filled_qty = int(pending.get("filled_qty") or 0)
+            norm_cid = contract_id.strip().upper()
+            pos_qty = open_pos_contracts.get(norm_cid, 0)
+            # Worst-case remaining open qty not yet reflected in account positions
+            remaining_qty = max(0, orig_qty - max(filled_qty, pos_qty))
+            if remaining_qty <= 0:
+                continue
+            if norm_cid not in open_pos_contracts:
+                extra_symbols.add(norm_cid)
+            spec = symbols_by_contract.get(contract_id) or {}
+            mpl_raw = spec.get("margin_per_lot") or pending.get("margin_per_lot")
+            if mpl_raw is not None:
+                try:
+                    mpl = Decimal(str(mpl_raw))
+                    if mpl > 0:
+                        extra_margin += mpl * remaining_qty
+                        continue
+                except Exception:
+                    pass
+            # Conservative fallback estimate using contract multiplier * price * 15%
+            mult_raw = spec.get("multiplier")
+            target_meta = pending.get("target") or {}
+            ref_price_raw = pending.get("limit_price") or target_meta.get("theory")
+            if mult_raw is not None and ref_price_raw is not None:
+                try:
+                    mult = Decimal(str(mult_raw))
+                    ref_p = Decimal(str(ref_price_raw))
+                    if mult > 0 and ref_p > 0:
+                        extra_margin += ref_p * mult * Decimal("0.15") * remaining_qty
+                        continue
+                except Exception:
+                    pass
+            indeterminate = True
+
+        return extra_margin, len(extra_symbols), indeterminate
+
+    @staticmethod
+    def _is_pending_uncertain(pending: Any) -> bool:
+        if not isinstance(pending, dict):
+            return False
+        if order_risk(pending).send_uncertain:
+            return True
+        return str(pending.get("cancel_status") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+
+    def _sync_bridge_reconciliation_state(self, resolved_contracts: list[str]) -> None:
+        """Notify Bridge when Core has resolved uncertain pending orders so channel flags auto-clear."""
+        notify_fn = getattr(self.bridge, "notify_core_reconciled", None)
+        if not callable(notify_fn):
+            return
+        has_remaining_unknown = any(
+            self._is_pending_uncertain(st.get("pending_order"))
+            for st in self.state_by_symbol.values()
+        )
+        notify_fn(
+            resolved_contracts=resolved_contracts,
+            has_remaining_unknown=has_remaining_unknown,
+        )
+
+    def reconcile_now(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Immediately query account snapshot and reconcile all symbols with pending orders or positions."""
+        wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+        account = self.bridge.get_account()
+        resolved_contracts: list[str] = []
+        events: list[dict[str, Any]] = []
+        for cid, st in self.state_by_symbol.items():
+            if st.get("pending_order") is None and st.get("position") is None:
+                continue
+            had_pending = st.get("pending_order") is not None
+            session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+            reconcile_day = st.get("trading_day") or session.trading_day
+            warns = reconcile_symbol_state(st, cid, account, trading_day=reconcile_day)
+            if had_pending and (
+                st.get("pending_order") is None
+                or any(w.startswith("PENDING_BOUND:") for w in warns)
+            ):
+                resolved_contracts.append(cid)
+            spec = self.symbols_by_contract.get(cid)
+            if spec is not None:
+                agg = self.aggregators[cid]
+                last_snap = self._last_snapshots.get(cid)
+                events.append(
+                    {
+                        "contract_id": cid,
+                        "last": last_snap.last if last_snap is not None else None,
+                        "outcome": {
+                            "decision": {"action": "HOLD", "reason": "RECONCILE_NOW"},
+                            "warnings": warns,
+                        },
+                        "exec_result": None,
+                        **self._build_event_telemetry(cid, spec, last_snap, st, agg, session),
+                    }
+                )
+        self._sync_bridge_reconciliation_state(resolved_contracts)
+        try:
+            _save_state_with_short_retry(self.store, self.state_by_symbol)
+        except Exception:
+            pass
+        return events
+
     def step(
         self,
         *,
@@ -1866,12 +2017,14 @@ class MultiSymbolRunner:
 
         # Separate clock-driven tasks from tick-driven tasks: every managed contract
         # without a fresh tick in this batch is still checked for scheduled close,
-        # exit retry, and pending-order timeout cancellation.
+        # exit retry, pending-order timeout cancellation, and periodic pending/UNKNOWN reconciliation.
         snapped_contracts = {
             snap.contract_id for snap in snaps if snap.contract_id in self.symbols_by_contract
         }
         close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
         ttl_sec = float(eff_settings.get("pending_cancel_seconds", 60.0))
+        now_mono = time.monotonic()
+        pending_reconcile_due = (now_mono - self._last_pending_reconcile_mono) >= self._pending_reconcile_interval
         due_contracts: list[str] = []
         for cid, st in self.state_by_symbol.items():
             if cid not in self.symbols_by_contract or cid in snapped_contracts:
@@ -1886,11 +2039,15 @@ class MultiSymbolRunner:
                 if pos.get("exit_target") is not None and int(pos["owned"]) > int(pos["exit_target"]):
                     due_contracts.append(cid)
                     continue
-            if pending is not None and (time.time() - float(pending.get("submitted_at", time.time()))) >= ttl_sec:
-                due_contracts.append(cid)
+            if pending is not None:
+                if (time.time() - float(pending.get("submitted_at", time.time()))) >= ttl_sec or pending_reconcile_due:
+                    due_contracts.append(cid)
 
         if not snapped_contracts and not due_contracts:
             return []
+
+        if pending_reconcile_due:
+            self._last_pending_reconcile_mono = now_mono
 
         account = self.bridge.get_account()
         active_count = max(
@@ -1921,6 +2078,7 @@ class MultiSymbolRunner:
         ordered_snaps = priority_snaps + flat_snaps
 
         events: list[dict[str, Any]] = []
+        resolved_contracts: list[str] = []
         account_dirty = False
         for snap in ordered_snaps:
             spec = self.symbols_by_contract.get(snap.contract_id)
@@ -1934,6 +2092,7 @@ class MultiSymbolRunner:
                 ).astimezone(_BEIJING)
                 agg.update(float(snap.last), dt)
             st = self.state_by_symbol[snap.contract_id]
+            had_uncertain_pending = self._is_pending_uncertain(st.get("pending_order"))
             is_risk_increasing_candidate = (
                 st.get("position") is None and st.get("pending_order") is None
             )
@@ -1944,9 +2103,20 @@ class MultiSymbolRunner:
 
             allow_this_entry = True
             block_reason: str | None = None
-            if is_risk_increasing_candidate and self._has_unconfirmed_open_occupancy(self.state_by_symbol, account):
-                allow_this_entry = False
-                block_reason = "PENDING_OCCUPANCY_UNCONFIRMED"
+            extra_pending_margin = Decimal("0")
+            effective_open_symbols = open_count
+            if is_risk_increasing_candidate:
+                extra_pending_margin, extra_open_syms, occ_indeterminate = (
+                    self._compute_unconfirmed_open_occupancy(
+                        self.state_by_symbol,
+                        account,
+                        self.symbols_by_contract,
+                    )
+                )
+                effective_open_symbols = open_count + extra_open_syms
+                if occ_indeterminate:
+                    allow_this_entry = False
+                    block_reason = "PENDING_OCCUPANCY_UNCONFIRMED"
 
             session = resolve_session_window(
                 snap.contract_id,
@@ -1970,13 +2140,17 @@ class MultiSymbolRunner:
                 session_window=session,
                 calendar=self.calendar,
                 active_symbols=active_count,
-                open_symbols=open_count,
+                open_symbols=effective_open_symbols,
+                pending_margin=decimal_text(extra_pending_margin),
                 allow_entry=allow_this_entry,
                 block_entry_reason=block_reason,
                 store=self.store,
                 all_states=self.state_by_symbol,
                 check_execution_allowed=self.check_execution_allowed,
             )
+            if had_uncertain_pending:
+                if not self._is_pending_uncertain(st.get("pending_order")):
+                    resolved_contracts.append(snap.contract_id)
             if exec_res is not None:
                 account_dirty = True
             events.append(
@@ -1997,6 +2171,7 @@ class MultiSymbolRunner:
             for cid in due_contracts:
                 spec = self.symbols_by_contract[cid]
                 st = self.state_by_symbol[cid]
+                had_uncertain_pending = self._is_pending_uncertain(st.get("pending_order"))
                 agg = self.aggregators[cid]
                 session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
                 last_snap = self._last_snapshots.get(cid)
@@ -2022,6 +2197,9 @@ class MultiSymbolRunner:
                     all_states=self.state_by_symbol,
                     check_execution_allowed=self.check_execution_allowed,
                 )
+                if had_uncertain_pending:
+                    if not self._is_pending_uncertain(st.get("pending_order")):
+                        resolved_contracts.append(cid)
                 if exec_res is not None:
                     account_dirty = True
                 events.append(
@@ -2033,6 +2211,8 @@ class MultiSymbolRunner:
                         **self._build_event_telemetry(cid, spec, last_snap, st, agg, session),
                     }
                 )
+
+        self._sync_bridge_reconciliation_state(resolved_contracts)
 
         try:
             _save_state_with_short_retry(self.store, self.state_by_symbol)

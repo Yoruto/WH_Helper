@@ -116,6 +116,7 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"WH6_EXE_PATH": ""}, clear=False),
             patch("bridges.wh6.launcher.psutil.process_iter", return_value=[]),
+            patch("bridges.wh6.launcher.discover_wh6_exe_paths", return_value=[]),
         ):
             self.assertIsNone(resolve_wh6_exe_path(None, credentials_file=Path("nonexistent_creds.json")))
 
@@ -217,6 +218,43 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
             fallback_file = Path(tmp) / ".local" / "verify_runtime_report.json"
             self.assertTrue(fallback_file.is_file())
             self.assertEqual(json.loads(fallback_file.read_text(encoding="utf-8"))["mode"], "fallback")
+
+    def test_auto_discover_wh6_exe_path_prioritizes_simulation_and_writes_runtime_json(self) -> None:
+        from bridges.wh6.launcher import discover_wh6_exe_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sim_exe = root / "wh6模拟版" / "mytrader_wh.exe"
+            sim_exe.parent.mkdir(parents=True)
+            sim_exe.write_bytes(b"MZ")
+            gen_exe = root / "wh6" / "mytrader_wh.exe"
+            gen_exe.parent.mkdir(parents=True)
+            gen_exe.write_bytes(b"MZ")
+
+            with (
+                patch("bridges.wh6.launcher._discover_wh6_from_registry", return_value=[(50, gen_exe), (100, sim_exe)]),
+                patch("bridges.wh6.launcher._discover_wh6_from_shortcuts", return_value=[]),
+                patch("bridges.wh6.launcher._discover_wh6_from_common_dirs", return_value=[]),
+            ):
+                found = discover_wh6_exe_paths()
+            self.assertEqual(found[0], sim_exe)
+
+            # Auto-init writes discovered exe_path into runtime.json without mutating trade.json/symbols.json
+            cfg_dir = root / "app" / "config"
+            cfg_dir.mkdir(parents=True)
+            for fname in ("runtime.json", "trade.json", "symbols.json", "symbols_night.json"):
+                shutil.copy2(_REPO_ROOT / "config" / fname, cfg_dir / fname)
+            orig_trade = (cfg_dir / "trade.json").read_text(encoding="utf-8")
+            orig_symbols = (cfg_dir / "symbols.json").read_text(encoding="utf-8")
+
+            svc = WorkbenchConfigService(cfg_dir / "runtime.json")
+            with patch("bridges.wh6.launcher.discover_wh6_exe_paths", return_value=[sim_exe]):
+                chosen = svc.auto_configure_wh6_exe_path()
+            self.assertEqual(chosen, sim_exe)
+            saved_rt = json.loads((cfg_dir / "runtime.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_rt["bridges"]["wh6"]["exe_path"], str(sim_exe))
+            self.assertEqual((cfg_dir / "trade.json").read_text(encoding="utf-8"), orig_trade)
+            self.assertEqual((cfg_dir / "symbols.json").read_text(encoding="utf-8"), orig_symbols)
 
 
 if __name__ == "__main__":

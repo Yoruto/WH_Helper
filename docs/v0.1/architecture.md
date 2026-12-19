@@ -1,6 +1,8 @@
 # v0.1 架构与数据流
 
-返回 [开发规范](README.md)。
+返回 [开发规范](README.md) · [自动运行能力重建方案](automatic-runtime-recovery.md)。
+
+> **自动运行与责任边界补充**：用户启动许可与当前交易可用性分离；Watchdog / RecoveryManager 持续负责自连接与自恢复，不因可恢复故障或交易通道受限而停摆；Bridge 负责串行 UI 访问、操作分类（只读不产生交易 UNKNOWN）与快照缓存复用；Core 为策略状态唯一写入者，自动协调实际账户事实并反向同步解除 Bridge 恢复标记。
 
 ## 1. 最小架构
 

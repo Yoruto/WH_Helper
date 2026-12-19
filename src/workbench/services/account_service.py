@@ -136,37 +136,38 @@ def evaluate_account_connection(
 
 
 def evaluate_start_gate(report: AccountConnectionReport) -> StartGateDecision:
-    """Decide whether strategy startup should proceed or be blocked based on trading_ready."""
-    if not report.account_connected or report.state == AccountConnectionState.UNHEALTHY:
-        hint = (
-            "\n\n请先点击右上角「一键启动终端」或手动登录交易账户，再点击「检测账户」确认连接。"
-            if report.state in {AccountConnectionState.DISCONNECTED, AccountConnectionState.NOT_LOGGED_IN}
-            else "\n\n请前往「日志与诊断 -> 连接诊断」排查账户连接或解除暂停状态后再启动。"
-        )
+    """Decide whether strategy startup should proceed; decouple engine start from full-field snapshot readiness."""
+    details = report.details or {}
+    auth_blocked = bool(details.get("auth_blocked"))
+    candidate_pids = details.get("candidate_pids") or []
+    if report.state == AccountConnectionState.ACCOUNT_MISMATCH:
         return StartGateDecision(
             action=StartGateAction.BLOCK,
             report=report,
-            title="未连接到用户账户",
+            title="交易账号不匹配",
             message=(
-                f"检测到当前未连接到可用用户交易账户，无法启动实单策略。\n\n"
-                f"状态: {report.state.value}\n原因: {report.message}{hint}"
+                f"当前终端登录账号与配置账号不匹配，已阻止启动策略。\n\n"
+                f"状态: {report.state.value}\n原因: {report.message}\n\n"
+                "请切换到预期模拟账户后再启动策略。"
             ),
-            log_line=f"[ERROR] 用户账户连接检测未通过 ({report.state.value})，已阻止启动策略: {report.message}",
+            log_line=f"[ERROR] 交易账号不匹配 ({report.state.value})，已阻止启动策略: {report.message}",
             event_text=f"启动被拦截: {report.message}",
         )
-    if not report.trading_ready or report.state == AccountConnectionState.PARTIAL:
+    if report.state == AccountConnectionState.UNHEALTHY and (auth_blocked or len(candidate_pids) > 1):
         return StartGateDecision(
             action=StartGateAction.BLOCK,
             report=report,
-            title="用户账户尚未就绪",
+            title="需要人工认证或进程消歧",
             message=(
-                f"已检测到用户账户 ({report.account_id or '--'})，但尚未达到交易就绪条件，禁止启动策略。\n\n"
+                f"检测到需要人工确认的身份/进程异常，暂不可启动策略。\n\n"
                 f"状态: {report.state.value}\n原因: {report.message}\n\n"
-                "请先在终端打开/还原“账户大窗口”，确保权益、可用资金、风险度、持仓与委托表全部实际可读后再点击「检测账户」。"
+                "请先完成验证码/凭证认证或关闭多余终端进程后再启动。"
             ),
-            log_line=f"[ERROR] 用户账户未达到交易就绪条件 ({report.state.value})，已阻止启动策略: {report.message}",
-            event_text=f"启动被拦截 (未就绪): {report.message}",
+            log_line=f"[ERROR] 账户存在人工阻断 ({report.state.value})，已阻止启动策略: {report.message}",
+            event_text=f"启动被拦截: {report.message}",
         )
+    # DISCONNECTED / NOT_LOGGED_IN / PARTIAL / recoverable UNHEALTHY:
+    # Allow strategy startup to enter automatic connection & recovery lifecycle.
     return StartGateDecision(action=StartGateAction.ALLOW, report=report)
 
 

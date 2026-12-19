@@ -27,6 +27,21 @@ from contracts import BridgeError
 
 _BEIJING = timezone(timedelta(hours=8))
 _RECONNECT_KEYWORDS = ("断线", "连接断开", "网络断开", "登录失效", "异地登录", "会话超时")
+_MANUAL_AUTH_ERROR_CODES = frozenset({
+    "E_CAPTCHA_REQUIRED",
+    "E_WH6_AMBIGUOUS_PROCESS",
+    "E_WH6_ACCOUNT_MISMATCH",
+    "E_INVALID_CREDENTIALS",
+})
+_BACKOFF_LADDER: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
+
+
+def compute_backoff_seconds(step: int, base_cooldown: float = 5.0) -> float:
+    """Compute bounded retry backoff (2s -> 5s -> 10s -> 30s; 0s when base_cooldown == 0)."""
+    if base_cooldown <= 0.0:
+        return 0.0
+    idx = max(0, min(int(step), len(_BACKOFF_LADDER) - 1))
+    return _BACKOFF_LADDER[idx]
 
 
 def is_china_futures_trading_time(now: datetime | None = None) -> bool:
@@ -83,13 +98,19 @@ class RecoveryState:
     healthy: bool = True
     paused: bool = False
     requires_manual: bool = False
+    auth_blocked: bool = False
+    auto_recovering: bool = False
+    snapshot_pending: bool = False
+    read_degraded: bool = False
     reconcile_required: bool = False
     in_flight_uncertain: bool = False
     paused_reason: str | None = None
     last_action: str = "NONE"
     last_error: str | None = None
     retry_count: int = 0
+    backoff_step: int = 0
     last_retry_at: float = 0.0
+    next_retry_at: float = 0.0
     alerts: list[str] = field(default_factory=list)
 
     def record_alert(self, msg: str) -> None:
@@ -167,12 +188,53 @@ class WH6RecoveryManager:
         """Clear manual pause latch after operator resolves captcha/unknown blocker."""
         self.state.paused = False
         self.state.requires_manual = False
+        self.state.auth_blocked = False
+        self.state.auto_recovering = False
+        self.state.snapshot_pending = False
+        self.state.read_degraded = False
         self.state.reconcile_required = False
         self.state.in_flight_uncertain = False
         self.state.paused_reason = None
         self.state.retry_count = 0
+        self.state.backoff_step = 0
+        self.state.next_retry_at = 0.0
         self.state.last_error = None
         self.state.healthy = True
+
+    def clear_auth_blocker(self) -> None:
+        """Clear manual authentication/account blocker once terminal state is verified valid."""
+        self.state.auth_blocked = False
+        self.state.paused = False
+        self.state.requires_manual = False
+        self.state.paused_reason = None
+        self.state.retry_count = 0
+        self.state.backoff_step = 0
+        self.state.next_retry_at = 0.0
+
+    def _schedule_backoff_retry(
+        self,
+        now_mono: float,
+        *,
+        action: str,
+        error: str,
+        alert: str | None = None,
+    ) -> str:
+        """Schedule next bounded automatic retry without entering permanent manual pause."""
+        if self.state.retry_count >= self.config.max_retries:
+            # Current short retry budget exhausted: roll over to next round at max backoff.
+            self.state.retry_count = 0
+            self.state.backoff_step = len(_BACKOFF_LADDER) - 1
+        delay = compute_backoff_seconds(self.state.backoff_step, self.config.retry_cooldown_seconds)
+        self.state.backoff_step = min(self.state.backoff_step + 1, len(_BACKOFF_LADDER) - 1)
+        self.state.last_retry_at = now_mono
+        self.state.next_retry_at = now_mono + delay
+        self.state.healthy = False
+        self.state.auto_recovering = True
+        self.state.last_action = action
+        self.state.last_error = error
+        if alert:
+            self.state.record_alert(alert)
+        return "RETRY_SCHEDULED"
 
     def _complete_rebound_recovery(
         self,
@@ -184,25 +246,57 @@ class WH6RecoveryManager:
         self.pid = proc.pid
         if self._on_process_rebound is not None:
             self._on_process_rebound(proc)
+        snapshot_ready = True
         if self._verify_account is not None:
             try:
-                verified = bool(self._verify_account(proc.pid))
-            except (BridgeError, WH6SafetyError) as exc:
-                return self._pause(f"WH6 恢复后无法确认账户/持仓/委托状态，暂停等待人工确认: {exc}")
-            if not verified:
-                return self._pause("WH6 恢复后账户/持仓/委托状态未就绪，暂停等待人工确认")
+                snapshot_ready = bool(self._verify_account(proc.pid))
+            except BridgeError as exc:
+                if exc.code in _MANUAL_AUTH_ERROR_CODES:
+                    return self._pause(
+                        f"WH6 恢复后账号/身份校验失败，需要人工确认: {exc}",
+                        manual=True,
+                        auth_blocked=True,
+                    )
+                snapshot_ready = False
+                self.state.last_error = str(exc)
+            except WH6SafetyError as exc:
+                if "不匹配" in str(exc):
+                    return self._pause(
+                        f"WH6 恢复后账号不匹配，需要人工确认: {exc}",
+                        manual=True,
+                        auth_blocked=True,
+                    )
+                snapshot_ready = False
+                self.state.last_error = str(exc)
         self.state.healthy = True
+        self.state.paused = False
+        self.state.requires_manual = False
+        self.state.auth_blocked = False
+        self.state.paused_reason = None
         self.state.retry_count = 0
+        self.state.backoff_step = 0
+        self.state.next_retry_at = 0.0
+        if not snapshot_ready:
+            self.state.snapshot_pending = True
+            self.state.auto_recovering = True
+            self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
+            self.state.record_alert("WH6 进程已重绑，账户快照暂未就绪，将继续自动查询")
+            return "RECOVERED_SNAPSHOT_PENDING"
+        self.state.snapshot_pending = False
+        self.state.auto_recovering = False
+        self.state.read_degraded = False
         self.state.last_error = None
         self.state.last_action = action
         if alert:
             self.state.record_alert(alert)
         return "RECOVERED"
 
-    def _pause(self, reason: str, *, manual: bool = True) -> str:
+    def _pause(self, reason: str, *, manual: bool = True, auth_blocked: bool = False) -> str:
         self.state.healthy = False
         self.state.paused = True
         self.state.requires_manual = manual
+        self.state.auth_blocked = auth_blocked
+        self.state.auto_recovering = False
         self.state.paused_reason = reason
         self.state.last_error = reason
         self.state.last_action = "PAUSED"
@@ -210,14 +304,25 @@ class WH6RecoveryManager:
         return "PAUSED"
 
     def recover_step(self, *, force_account_tab: bool = False) -> str:
-        """Run one deterministic L1/L2 inspection and recovery cycle."""
+        """Run one deterministic L1/L2 inspection and automatic recovery cycle."""
         if not self.config.enabled:
             return "DISABLED"
-        if self.state.paused:
-            return "PAUSED"
 
         now_mono = time.monotonic()
         trading_active = is_china_futures_trading_time(self._now())
+
+        # True manual auth blockers (captcha / account mismatch / ambiguous process)
+        # do NOT repeat login attempts, but still allow read-only resolution detection.
+        if self.state.auth_blocked:
+            try:
+                proc = self._verify(self.pid)
+                dialogs = self._collect_dialogs(proc.pid)
+                if not dialogs:
+                    self.clear_auth_blocker()
+                else:
+                    return "MANUAL_AUTH_REQUIRED"
+            except WH6SafetyError:
+                return "MANUAL_AUTH_REQUIRED"
 
         proc = None
         try:
@@ -227,13 +332,18 @@ class WH6RecoveryManager:
             if pid_changed and self._on_process_rebound is not None:
                 self._on_process_rebound(proc)
         except WH6SafetyError as exc:
+            if "不匹配" in str(exc):
+                return self._pause(f"WH6 账号不匹配，需要人工确认: {exc}", manual=True, auth_blocked=True)
             if self.config.non_trading_silent and not trading_active:
                 self.state.healthy = True
+                self.state.auto_recovering = False
                 self.state.last_action = "IDLE_NON_TRADING"
                 return "IDLE_NON_TRADING"
-            if self.state.retry_count >= self.config.max_retries:
-                return self._pause(f"WH6 进程不可用且重连达上限: {exc}")
-            if (now_mono - self.state.last_retry_at) < self.config.retry_cooldown_seconds:
+            if self.state.next_retry_at > now_mono:
+                self.state.auto_recovering = True
+                self.state.last_action = "COOLDOWN"
+                return "COOLDOWN"
+            if self.state.last_retry_at > 0.0 and (now_mono - self.state.last_retry_at) < self.config.retry_cooldown_seconds and self.state.next_retry_at == 0.0:
                 return "COOLDOWN"
             self.state.retry_count += 1
             self.state.last_retry_at = now_mono
@@ -249,18 +359,18 @@ class WH6RecoveryManager:
                     alert="WH6 已自动重启并登录成功",
                 )
             except BridgeError as launch_exc:
-                if launch_exc.code in {
-                    "E_CAPTCHA_REQUIRED",
-                    "E_WH6_AMBIGUOUS_PROCESS",
-                    "E_WH6_ACCOUNT_MISMATCH",
-                }:
-                    return self._pause(f"WH6 自动恢复需要人工确认: {launch_exc}")
-                self.state.healthy = False
-                self.state.last_error = str(launch_exc)
-                self.state.last_action = "RELAUNCH_FAILED"
-                if self.state.retry_count >= self.config.max_retries:
-                    return self._pause(f"WH6 自动登录失败达上限: {launch_exc}")
-                return "RETRY_SCHEDULED"
+                if launch_exc.code in _MANUAL_AUTH_ERROR_CODES:
+                    return self._pause(
+                        f"WH6 自动恢复需要人工确认: {launch_exc}",
+                        manual=True,
+                        auth_blocked=True,
+                    )
+                return self._schedule_backoff_retry(
+                    now_mono,
+                    action="RELAUNCH_FAILED",
+                    error=str(launch_exc),
+                    alert=f"WH6 自动重连暂未成功，将按退避策略继续重试: {launch_exc}",
+                )
 
         # Process verified: sweep popups via L1 PopupGuard
         dialogs = self._collect_dialogs(proc.pid)
@@ -277,30 +387,37 @@ class WH6RecoveryManager:
                         btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
                         if btn:
                             self._dismiss(dlg, btn)
-                        if self.state.retry_count < self.config.max_retries:
-                            self.state.retry_count += 1
-                            self.state.last_retry_at = now_mono
-                            self.state.last_action = "DISCONNECT_RECOVERING"
-                            self.state.record_alert(f"检测到断线/会话异常，尝试恢复: {dec.reason}")
-                            try:
-                                new_proc = self._launch(
-                                    exe_path=self.exe_path,
-                                    credentials_file=self.credentials_file,
-                                    pid=self.pid,
+                        if self.state.next_retry_at > now_mono:
+                            self.state.auto_recovering = True
+                            return "COOLDOWN"
+                        self.state.retry_count += 1
+                        self.state.last_retry_at = now_mono
+                        self.state.last_action = "DISCONNECT_RECOVERING"
+                        self.state.auto_recovering = True
+                        self.state.record_alert(f"检测到断线/会话异常，尝试自动重连: {dec.reason}")
+                        try:
+                            new_proc = self._launch(
+                                exe_path=self.exe_path,
+                                credentials_file=self.credentials_file,
+                                pid=self.pid,
+                            )
+                            return self._complete_rebound_recovery(
+                                new_proc,
+                                action="RECONNECTED",
+                            )
+                        except BridgeError as rec_exc:
+                            if rec_exc.code in _MANUAL_AUTH_ERROR_CODES:
+                                return self._pause(
+                                    f"重连需要人工确认: {rec_exc}",
+                                    manual=True,
+                                    auth_blocked=True,
                                 )
-                                return self._complete_rebound_recovery(
-                                    new_proc,
-                                    action="RECONNECTED",
-                                )
-                            except BridgeError as rec_exc:
-                                if rec_exc.code in {
-                                    "E_CAPTCHA_REQUIRED",
-                                    "E_WH6_AMBIGUOUS_PROCESS",
-                                    "E_WH6_ACCOUNT_MISMATCH",
-                                }:
-                                    return self._pause(f"重连需要人工确认: {rec_exc}")
-                                self.state.last_error = str(rec_exc)
-                        return self._pause(f"断线恢复失败: {dec.reason}")
+                            return self._schedule_backoff_retry(
+                                now_mono,
+                                action="DISCONNECT_RETRY_SCHEDULED",
+                                error=str(rec_exc),
+                                alert=f"断线重连暂未成功，将继续自动重试: {rec_exc}",
+                            )
                     self.state.record_alert(f"收到关键交易提示: {dec.reason}")
                     self.state.last_error = dec.reason
                     self.state.last_action = "CRITICAL_ALERT_LOGGED"
@@ -308,11 +425,31 @@ class WH6RecoveryManager:
                 if dec.category == PopupCategory.UNKNOWN:
                     summary = redact_dialog_summary(dlg)
                     self.state.retry_count += 1
+                    self.state.auto_recovering = True
                     self.state.last_error = f"未知弹窗阻塞: {summary}"
-                    if self.state.retry_count >= self.config.max_retries:
-                        return self._pause(f"未知弹窗连续未解除，暂停操作: {summary}")
                     self.state.last_action = "UNKNOWN_POPUP_OBSERVED"
+                    self.state.record_alert(f"观察到未知弹窗，继续监控恢复: {summary}")
                     return "UNKNOWN_POPUP"
+
+        if self.state.snapshot_pending and self._verify_account is not None:
+            try:
+                if bool(self._verify_account(proc.pid)):
+                    self.state.snapshot_pending = False
+                    self.state.auto_recovering = False
+                    self.state.read_degraded = False
+                    self.state.last_error = None
+                    self.state.last_action = "SNAPSHOT_RECOVERED"
+                else:
+                    self.state.auto_recovering = True
+                    self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
+                    return "RECOVERED_SNAPSHOT_PENDING"
+            except (BridgeError, WH6SafetyError) as exc:
+                if isinstance(exc, BridgeError) and exc.code in _MANUAL_AUTH_ERROR_CODES:
+                    return self._pause(f"账户校验失败: {exc}", manual=True, auth_blocked=True)
+                self.state.auto_recovering = True
+                self.state.last_error = str(exc)
+                self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
+                return "RECOVERED_SNAPSHOT_PENDING"
 
         if force_account_tab:
             try:
@@ -329,13 +466,25 @@ class WH6RecoveryManager:
                 )
             except (BridgeError, WH6SafetyError) as exc:
                 self.state.healthy = False
+                self.state.auto_recovering = True
                 self.state.last_error = str(exc)
                 self.state.last_action = "NAV_RECOVERY_FAILED"
                 return "NAV_FAILED"
 
         self.state.healthy = True
+        self.state.auto_recovering = False
+        self.state.read_degraded = False
         self.state.retry_count = 0
+        self.state.backoff_step = 0
+        self.state.next_retry_at = 0.0
         self.state.last_error = None
-        if self.state.last_action in {"NONE", "UNKNOWN_POPUP_OBSERVED", "RELAUNCH_FAILED"}:
+        if self.state.last_action in {
+            "NONE",
+            "UNKNOWN_POPUP_OBSERVED",
+            "RELAUNCH_FAILED",
+            "DISCONNECT_RETRY_SCHEDULED",
+            "COOLDOWN",
+            "READ_TIMEOUT_DEGRADED",
+        }:
             self.state.last_action = "HEALTHY"
         return "HEALTHY"

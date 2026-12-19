@@ -222,13 +222,17 @@ class FundsStripState:
 
 @dataclass(frozen=True)
 class AlertBannerState:
-    """Top-level risk/isolation alert strip shown above the workspace when attention is needed."""
+    """Top-level simplified runtime status strip (NORMAL / RECOVERING / DEGRADED / MANUAL_REQUIRED)."""
 
     visible: bool
     level: str  # "error" | "warn"
     text: str
     tooltip: str = ""
+    runtime_state: str = "NORMAL"  # "NORMAL" | "RECOVERING" | "DEGRADED" | "MANUAL_REQUIRED"
     can_resume_pause: bool = False
+    can_reconcile_now: bool = False
+    can_clear_unknown_orders: bool = False
+    unknown_contracts: tuple[str, ...] = ()
 
 
 def derive_alert_banner(
@@ -241,22 +245,40 @@ def derive_alert_banner(
     latest_events: Mapping[str, Mapping[str, Any]] | None = None,
     engine_running: bool = False,
 ) -> AlertBannerState:
-    """Derive explicit UI risk/pause/unknown-order alerts (zero Qt dependencies)."""
+    """Derive 4-state user-facing runtime banner (zero Qt dependencies)."""
     wd = (status.details or {}).get("watchdog") or {}
     paused = bool(wd.get("paused"))
+    requires_manual = bool(wd.get("requires_manual"))
+    auth_blocked = bool(wd.get("auth_blocked"))
+    auto_recovering = bool(wd.get("auto_recovering"))
+    snapshot_pending = bool(wd.get("snapshot_pending"))
+    read_degraded = bool(wd.get("read_degraded"))
     reconcile_req = bool(wd.get("reconcile_required"))
     in_flight_unc = bool(wd.get("in_flight_uncertain"))
     paused_reason = str(wd.get("paused_reason") or "").strip()
 
-    if paused or reconcile_req or in_flight_unc:
-        detail = paused_reason or "存在超时隔离或未确认委托"
-        prefix = "Bridge 已异常暂停（自动止损/止盈保护已中断）" if paused else "存在未确认隔离状态"
+    # 1. MANUAL_REQUIRED: only true auth/account/captcha/manual-pause blockers
+    if report is not None and report.state == AccountConnectionState.ACCOUNT_MISMATCH:
         return AlertBannerState(
             visible=True,
             level="error",
-            text=f"{prefix}：{detail} — 请先核对实际持仓与委托后点击「核对并解除暂停」",
+            runtime_state="MANUAL_REQUIRED",
+            text=f"需要人工介入（账号不匹配）：{report.message}",
+            tooltip=report.message,
+            can_resume_pause=True,
+            can_reconcile_now=True,
+        )
+
+    if auth_blocked or (paused and requires_manual):
+        detail = paused_reason or str(wd.get("last_error") or "需要人工认证或确认终端状态")
+        return AlertBannerState(
+            visible=True,
+            level="error",
+            runtime_state="MANUAL_REQUIRED",
+            text=f"需要人工介入：{detail}",
             tooltip=detail,
             can_resume_pause=True,
+            can_reconcile_now=True,
         )
 
     # Collect UNKNOWN / uncertain pending orders and reconciliation warnings across contracts
@@ -291,14 +313,19 @@ def derive_alert_banner(
             if w.startswith(("UNTRACKED_POS:", "PENDING_AMBIGUOUS:", "PENDING_UNCONFIRMED:", "PENDING_UNKNOWN:", "STATE_PERSIST_FAILED:")):
                 untracked_warnings.append(f"{cid}({w})")
 
+    # 2. DEGRADED (部分功能受限): localized UNKNOWN pending or untracked warnings
     if unknown_contracts:
         joined = ", ".join(unknown_contracts)
         return AlertBannerState(
             visible=True,
-            level="error",
-            text=f"存在未确认委托 (UNKNOWN): {joined} — 已禁止重复发单，请核对文华终端实际委托",
-            tooltip=f"未确认合约: {joined}",
+            level="warn",
+            runtime_state="DEGRADED",
+            text=f"部分功能受限（正在自动核对委托）：{joined} — 其他合规合约继续运行",
+            tooltip=f"待自动核对合约: {joined}",
             can_resume_pause=False,
+            can_reconcile_now=True,
+            can_clear_unknown_orders=False,
+            unknown_contracts=tuple(unknown_contracts),
         )
 
     if untracked_warnings:
@@ -306,35 +333,63 @@ def derive_alert_banner(
         return AlertBannerState(
             visible=True,
             level="warn",
-            text=f"检测到无法自动匹配的持仓或委托：{joined}",
+            runtime_state="DEGRADED",
+            text=f"部分功能受限：{joined}",
             tooltip="; ".join(untracked_warnings),
             can_resume_pause=False,
+            can_reconcile_now=True,
         )
 
-    real_pos_count = sum(1 for p in (snapshot.positions or []) if p.total_qty > 0) if snapshot is not None else 0
-    if not engine_running and (real_pos_count > 0 or tracked_open_pos > 0 or tracked_pending > 0):
-        pos_cnt = max(real_pos_count, tracked_open_pos)
+    # 3. RECOVERING (自动恢复中): transient reconnect, snapshot pending, read timeout, or Core reconciling
+    if auto_recovering or snapshot_pending or read_degraded or reconcile_req or in_flight_unc:
+        detail = str(wd.get("last_error") or wd.get("last_action") or "正在自动恢复连接与账户状态")
         return AlertBannerState(
             visible=True,
             level="warn",
-            text=(
-                f"策略已停止（当前无自动止损/止盈保护）：仍有 {pos_cnt} 个持仓 / {tracked_pending} 笔待确认委托，"
-                "请确认是否手动管理或重新启动策略"
-            ),
-            tooltip="策略停止状态下不会自动执行止损、止盈或收盘强平",
+            runtime_state="RECOVERING",
+            text=f"自动恢复中：{detail}（无需人工操作，恢复后自动清除）",
+            tooltip=detail,
             can_resume_pause=False,
+            can_reconcile_now=True,
         )
 
     if report is not None and not report.trading_ready and engine_running:
         return AlertBannerState(
             visible=True,
             level="warn",
-            text=f"账户状态异常 ({report.state.value})：{report.message}",
+            runtime_state="RECOVERING",
+            text=f"自动恢复中 ({report.state.value})：{report.message}",
             tooltip=report.message,
             can_resume_pause=False,
+            can_reconcile_now=True,
         )
 
-    return AlertBannerState(visible=False, level="warn", text="", tooltip="", can_resume_pause=False)
+    # 4. NORMAL (with stopped-engine protection reminder when positions/pending exist)
+    real_pos_count = sum(1 for p in (snapshot.positions or []) if p.total_qty > 0) if snapshot is not None else 0
+    if not engine_running and (real_pos_count > 0 or tracked_open_pos > 0 or tracked_pending > 0):
+        pos_cnt = max(real_pos_count, tracked_open_pos)
+        return AlertBannerState(
+            visible=True,
+            level="warn",
+            runtime_state="NORMAL",
+            text=(
+                f"策略已停止（当前无自动止损/止盈保护）：仍有 {pos_cnt} 个持仓 / {tracked_pending} 笔待确认委托，"
+                "请确认是否手动管理或重新启动策略"
+            ),
+            tooltip="策略停止状态下不会自动执行止损、止盈或收盘强平",
+            can_resume_pause=False,
+            can_reconcile_now=tracked_pending > 0,
+        )
+
+    return AlertBannerState(
+        visible=False,
+        level="warn",
+        runtime_state="NORMAL",
+        text="",
+        tooltip="",
+        can_resume_pause=False,
+        can_reconcile_now=False,
+    )
 
 
 DISCONNECTED_FUNDS_STRIP = FundsStripState(
@@ -476,6 +531,7 @@ def derive_symbols_tables(
         )
 
         geom_text, _ = compute_symbol_metrics(s)
+        code_new = str(s.get("code_new") or "").strip() or "—"
         config_rows.append(
             ConfigSymbolRowView(
                 contract_id=cid,
@@ -483,6 +539,7 @@ def derive_symbols_tables(
                     name,
                     cid,
                     wh6_code,
+                    code_new,
                     "启用" if enabled else "停用",
                     vol_text,
                     str(s["open_offset"]),

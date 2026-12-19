@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
+import comtypes
 import comtypes.client
+import win32con
 import win32gui
 
-from bridges.wh6.guard import WH6ProcessInfo, parse_main_caption_funds, read_window_text, verify_simulation_process
+from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, parse_main_caption_funds, read_window_text, verify_simulation_process
 from bridges.wh6.ui_tree.schema import WH6UIMap, load_ui_map
-from bridges.wh6.window import find_account_window
+from bridges.wh6.window import ensure_account_window, find_account_window
 
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -52,6 +54,9 @@ class AccountSnapshot:
     positions: list[dict[str, str]] | None
     orders: list[dict[str, str]] | None
     trades: list[dict[str, str]] | None
+    positions_complete: bool = False
+    orders_complete: bool = False
+    trades_complete: bool = False
 
 
 def _build_cache_request(uia, client):
@@ -71,14 +76,18 @@ def _build_cache_request(uia, client):
     return cache
 
 
-def _extract_table(uia, table_el) -> list[dict[str, str]]:
-    """Extract rows from a cached UIA List (SysListView32) excluding '合计' summary rows."""
+def _extract_table(uia, table_el) -> tuple[list[dict[str, str]] | None, bool]:
+    """Extract rows from a cached UIA List (SysListView32) excluding '合计' summary rows.
+
+    Returns ``(rows, complete)`` so callers can distinguish unreadable/unrendered tables
+    (``(None, False)``) from verified empty tables (``([], True)``).
+    """
     headers: list[str] = []
     rows: list[dict[str, str]] = []
 
     children = table_el.GetCachedChildren()
     if not children:
-        return rows
+        return None, False
 
     for i in range(children.Length):
         child = children.GetElement(i)
@@ -109,7 +118,10 @@ def _extract_table(uia, table_el) -> list[dict[str, str]]:
                 rows.append(dict(zip(headers, cells)))
             else:
                 rows.append({f'col_{idx}': val for idx, val in enumerate(cells)})
-    return rows
+    # A valid SysListView32 exposes column headers even when empty; missing headers + no rows means unrendered.
+    if not headers and not rows:
+        return None, False
+    return rows, True
 
 
 def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = None) -> dict[str, Any]:
@@ -123,6 +135,9 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
         'positions': None,
         'orders': None,
         'trades': None,
+        'positions_complete': False,
+        'orders_complete': False,
+        'trades_complete': False,
     }
     stack = [root_el]
     while stack:
@@ -141,11 +156,17 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
             except comtypes.COMError:
                 pass
         elif aid == pos_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
-            result['positions'] = _extract_table(uia, el)
+            rows, complete = _extract_table(uia, el)
+            result['positions'] = rows
+            result['positions_complete'] = complete
         elif aid == ord_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
-            result['orders'] = _extract_table(uia, el)
+            rows, complete = _extract_table(uia, el)
+            result['orders'] = rows
+            result['orders_complete'] = complete
         elif aid == trd_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
-            result['trades'] = _extract_table(uia, el)
+            rows, complete = _extract_table(uia, el)
+            result['trades'] = rows
+            result['trades_complete'] = complete
 
         children = el.GetCachedChildren()
         if children:
@@ -159,6 +180,7 @@ def read_account_snapshot(
     *,
     account_hwnd: int | None = None,
     expected_account: str | None = None,
+    auto_recover_window: bool = True,
 ) -> AccountSnapshot:
     """Read current funds, contract, positions, orders, and trades from a verified WH6 simulation terminal."""
     info = verify_simulation_process(pid, expected_account=expected_account)
@@ -166,20 +188,46 @@ def read_account_snapshot(
     funds = parse_main_caption_funds(live_caption)
 
     acct_hwnd = account_hwnd if account_hwnd is not None else find_account_window(info.pid)
+    if acct_hwnd is None and auto_recover_window:
+        try:
+            acct_hwnd = ensure_account_window(info.pid, open_if_missing=True, timeout=3.0)
+        except WH6SafetyError:
+            acct_hwnd = find_account_window(info.pid)
+
     minimized = bool(acct_hwnd and win32gui.IsIconic(acct_hwnd))
-    parsed = {
+    if minimized and acct_hwnd and auto_recover_window:
+        try:
+            win32gui.ShowWindow(acct_hwnd, win32con.SW_RESTORE)
+            minimized = bool(win32gui.IsIconic(acct_hwnd))
+        except Exception:
+            pass
+
+    parsed: dict[str, Any] = {
         'current_contract': None,
         'positions': None,
         'orders': None,
         'trades': None,
+        'positions_complete': False,
+        'orders_complete': False,
+        'trades_complete': False,
     }
 
     if acct_hwnd and not minimized:
         uia, client = _get_uia()
-        cache = _build_cache_request(uia, client)
-        root_el = client.ElementFromHandleBuildCache(acct_hwnd, cache)
-        if root_el.CachedProcessId == info.pid:
-            parsed = _walk_account_tree(uia, root_el, info.pid)
+        for attempt in range(2):
+            try:
+                cache = _build_cache_request(uia, client)
+                root_el = client.ElementFromHandleBuildCache(acct_hwnd, cache)
+                if root_el.CachedProcessId == info.pid:
+                    parsed = _walk_account_tree(uia, root_el, info.pid)
+                break
+            except (comtypes.COMError, OSError):
+                if attempt == 0 and auto_recover_window:
+                    acct_hwnd = find_account_window(info.pid)
+                    if not acct_hwnd:
+                        break
+                    continue
+                break
 
     return AccountSnapshot(
         captured_at=datetime.now(_BEIJING).isoformat(timespec='milliseconds'),
@@ -191,4 +239,7 @@ def read_account_snapshot(
         positions=parsed['positions'],
         orders=parsed['orders'],
         trades=parsed['trades'],
+        positions_complete=bool(parsed.get('positions_complete', False)),
+        orders_complete=bool(parsed.get('orders_complete', False)),
+        trades_complete=bool(parsed.get('trades_complete', False)),
     )

@@ -111,14 +111,15 @@ class ServicesZeroQtTests(unittest.TestCase):
             self.assertEqual(res_add.data["order_volume"], 0)
 
             # Soft-disable when position open
+            target_cid = svc.symbols[0]["contract_id"]
             bridge = MockBridge(auto_fill=True)
             bridge.connect()
-            bridge.seed_position("CFFEX.IF2701", "LONG", today_qty=1, avg_price="4000")
+            bridge.seed_position(target_cid, "LONG", today_qty=1, avg_price="4000")
             acct = bridge.get_account()
-            res_soft = svc.remove_symbol("CFFEX.IF2701", engine_running=False, latest_snapshot=acct)
+            res_soft = svc.remove_symbol(target_cid, engine_running=False, latest_snapshot=acct)
             self.assertFalse(res_soft.ok)
             self.assertTrue(res_soft.data["soft_disabled"])
-            self.assertFalse(svc.find_symbol("CFFEX.IF2701")["enabled"])
+            self.assertFalse(svc.find_symbol(target_cid)["enabled"])
 
             # Physical delete when flat
             res_del = svc.remove_symbol("SHFE.ag2702", engine_running=False, latest_snapshot=acct)
@@ -134,7 +135,7 @@ class ServicesZeroQtTests(unittest.TestCase):
         self.assertEqual(outcome.report.state, AccountConnectionState.CONNECTED)
         self.assertEqual(evaluate_start_gate(outcome.report).action, StartGateAction.ALLOW)
 
-        # Partial -> strictly blocked (V01-FIX-01 trading_ready gate)
+        # Partial & Disconnected -> ALLOWED under D09 (engine enters automatic prepare/recovery mode)
         rep_partial = AccountConnectionReport(
             state=AccountConnectionState.PARTIAL,
             account_connected=True,
@@ -142,16 +143,24 @@ class ServicesZeroQtTests(unittest.TestCase):
             account_id="ACC-100",
             message="窗口未打开",
         )
-        self.assertEqual(evaluate_start_gate(rep_partial).action, StartGateAction.BLOCK)
+        self.assertEqual(evaluate_start_gate(rep_partial).action, StartGateAction.ALLOW)
 
-        # Disconnected -> block
         rep_disc = AccountConnectionReport(
             state=AccountConnectionState.DISCONNECTED,
             account_connected=False,
             trading_ready=False,
             message="未启动",
         )
-        self.assertEqual(evaluate_start_gate(rep_disc).action, StartGateAction.BLOCK)
+        self.assertEqual(evaluate_start_gate(rep_disc).action, StartGateAction.ALLOW)
+
+        # Account mismatch -> strictly BLOCKED
+        rep_mismatch = AccountConnectionReport(
+            state=AccountConnectionState.ACCOUNT_MISMATCH,
+            account_connected=False,
+            trading_ready=False,
+            message="账号不匹配",
+        )
+        self.assertEqual(evaluate_start_gate(rep_mismatch).action, StartGateAction.BLOCK)
 
         # Transition logging
         log_line, ev = detect_account_state_transition(AccountConnectionState.CONNECTED, rep_disc, "--")
@@ -231,6 +240,66 @@ class ServicesZeroQtTests(unittest.TestCase):
             clean_bridge = MockBridge(auto_fill=True)
             clean_bridge.connect()
             self.assertEqual(svc_mock.find_unmanaged_active_symbols(clean_bridge.get_account()), [])
+
+    def test_clear_unknown_pending_orders_service_and_alert_banner(self) -> None:
+        from contracts import BridgeStatus, DEFAULT_WH6_STATE_FILE
+        from strategy_core.state import StateStore, default_symbol_state
+        from workbench.view_state import derive_alert_banner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            runtime_path = cfg_dir / "runtime.json"
+            runtime_path.write_text(
+                json.dumps(
+                    {
+                        "bridge": "wh6",
+                        "state_file": DEFAULT_WH6_STATE_FILE,
+                        "trade": {},
+                        "symbols": [{"contract_id": "SHFE.ru2705", "wh6_code": "ru2705", "enabled": True}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            svc = WorkbenchConfigService(runtime_path, bridge_name="wh6")
+            st = default_symbol_state()
+            st["pending_order"] = {
+                "client_order_id": "cid-unk-1",
+                "status": "UNKNOWN",
+                "send_state": "SEND_POSSIBLE",
+            }
+            StateStore(svc.state_file_path()).save({"SHFE.ru2705": st})
+
+            saved = svc.load_saved_states()
+            alert = derive_alert_banner(
+                status=BridgeStatus(bridge_name="wh6", connected=True, ready=True),
+                saved_states=saved,
+                engine_running=False,
+            )
+            self.assertTrue(alert.visible)
+            self.assertEqual(alert.runtime_state, "DEGRADED")
+            self.assertTrue(alert.can_reconcile_now)
+            self.assertFalse(alert.can_clear_unknown_orders)
+            self.assertEqual(alert.unknown_contracts, ("SHFE.ru2705",))
+
+            # Refused while strategy engine is running
+            blocked = svc.clear_unknown_pending_orders(["SHFE.ru2705"], engine_running=True)
+            self.assertFalse(blocked.ok)
+
+            # Cleared when stopped
+            cleared = svc.clear_unknown_pending_orders(["SHFE.ru2705"], engine_running=False)
+            self.assertTrue(cleared.ok)
+            reloaded = svc.load_saved_states()
+            self.assertIsNone(reloaded["SHFE.ru2705"]["pending_order"])
+
+            alert_after = derive_alert_banner(
+                status=BridgeStatus(bridge_name="wh6", connected=True, ready=True),
+                saved_states=reloaded,
+                engine_running=False,
+            )
+            self.assertFalse(alert_after.can_clear_unknown_orders)
 
 
 if __name__ == "__main__":

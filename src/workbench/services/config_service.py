@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from contracts import (
     AccountSnapshot,
@@ -119,6 +119,41 @@ class WorkbenchConfigService:
             save_runtime_config(self.loaded)
         self._notify_bridge_map(bridge)
 
+    def auto_configure_wh6_exe_path(self, *, bridge: TradingBridge | None = None) -> Path | None:
+        """Discover installed WH6 simulation path when missing/stale and persist it to runtime config."""
+        bridges_cfg = self.config.setdefault("bridges", {})
+        if not isinstance(bridges_cfg, dict):
+            bridges_cfg = {}
+            self.config["bridges"] = bridges_cfg
+        wh6_cfg = bridges_cfg.setdefault("wh6", {})
+        if not isinstance(wh6_cfg, dict):
+            wh6_cfg = {}
+            bridges_cfg["wh6"] = wh6_cfg
+
+        current_raw = str(wh6_cfg.get("exe_path") or "").strip()
+        if current_raw and Path(current_raw).is_file():
+            return Path(current_raw)
+
+        try:
+            from bridges.wh6.launcher import discover_wh6_exe_paths
+
+            discovered = discover_wh6_exe_paths()
+        except Exception:
+            discovered = []
+        if not discovered:
+            return None
+
+        chosen = discovered[0]
+        wh6_cfg["exe_path"] = str(chosen)
+        save_runtime_config(self.loaded)
+        if bridge is not None:
+            if hasattr(bridge, "exe_path"):
+                setattr(bridge, "exe_path", str(chosen))
+            rec = getattr(bridge, "_recovery", None)
+            if rec is not None and hasattr(rec, "exe_path"):
+                setattr(rec, "exe_path", str(chosen))
+        return chosen
+
     def save_symbols(self, bridge: TradingBridge | None = None) -> None:
         """Atomically persist only the symbols list (symbols.json in split mode, else single file)."""
         save_symbols_config(self.loaded, self.symbols)
@@ -145,6 +180,88 @@ class WorkbenchConfigService:
             return StateStore(state_file).load()
         except Exception:
             return {}
+
+    def clear_unknown_pending_orders(
+        self,
+        contract_ids: Sequence[str] | None = None,
+        *,
+        engine_running: bool,
+        bridge_name: str | None = None,
+    ) -> ActionResult:
+        """Clear operator-verified UNKNOWN/SEND_POSSIBLE pending orders from persisted StateStore."""
+        if engine_running:
+            return ActionResult(
+                ok=False,
+                message="请先停止策略，再清除未确认委托状态",
+                level=ActionLevel.WARN,
+                title="策略运行中无法清除",
+            )
+        state_file = self.state_file_path(bridge_name=bridge_name)
+        if not state_file.exists():
+            return ActionResult(
+                ok=False,
+                message="未找到本地策略状态文件，无需清除",
+                level=ActionLevel.WARN,
+                title="未找到状态文件",
+            )
+        try:
+            store = StateStore(state_file)
+            saved = store.load()
+        except Exception as exc:
+            return ActionResult(
+                ok=False,
+                message=f"读取状态文件失败: {exc}",
+                level=ActionLevel.ERROR,
+                title="清除未确认委托失败",
+            )
+
+        targets = {str(c).strip().upper() for c in contract_ids if str(c).strip()} if contract_ids else None
+        cleared: list[str] = []
+        for cid, st in saved.items():
+            if not isinstance(st, dict):
+                continue
+            if targets is not None and cid.strip().upper() not in targets:
+                continue
+            pending = st.get("pending_order")
+            if not isinstance(pending, Mapping):
+                continue
+            is_unknown = (
+                str(pending.get("status") or "").upper() == "UNKNOWN"
+                or str(pending.get("send_state") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+                or str(pending.get("cancel_status") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+            )
+            if is_unknown:
+                st["pending_order"] = None
+                cleared.append(cid)
+
+        if not cleared:
+            return ActionResult(
+                ok=False,
+                message="当前没有可清除的未确认委托 (UNKNOWN)",
+                level=ActionLevel.WARN,
+                title="无需清除",
+            )
+
+        try:
+            store.save(saved)
+        except Exception as exc:
+            return ActionResult(
+                ok=False,
+                message=f"写入状态文件失败: {exc}",
+                level=ActionLevel.ERROR,
+                title="清除未确认委托失败",
+            )
+
+        joined = ", ".join(cleared)
+        return ActionResult(
+            ok=True,
+            message=f"已人工核对并清除未确认委托状态: {joined}",
+            level=ActionLevel.INFO,
+            title="已清除未确认委托",
+            log_line=f"已人工核对并清除未确认委托 (UNKNOWN): {joined}",
+            event_contract="系统",
+            event_text=f"已人工核对并清除未确认委托: {joined}",
+        )
 
     def has_open_position_or_order(
         self,
@@ -228,6 +345,7 @@ class WorkbenchConfigService:
         updated_spec: Mapping[str, Any],
         *,
         engine_running: bool,
+        latest_snapshot: AccountSnapshot | None = None,
         bridge: TradingBridge | None = None,
     ) -> ActionResult:
         if engine_running:
@@ -241,13 +359,174 @@ class WorkbenchConfigService:
         idx = next((i for i, s in enumerate(self.symbols) if resolve_contract_id(s) == contract_id), None)
         if idx is None:
             return ActionResult(ok=False, level=ActionLevel.WARN, message=f"未找到合约: {contract_id}")
-        self.symbols[idx] = dict(updated_spec)
+        normalized = dict(updated_spec)
+        new_cid = resolve_contract_id(normalized)
+        if new_cid != contract_id:
+            if any(
+                resolve_contract_id(s) == new_cid
+                for i, s in enumerate(self.symbols)
+                if i != idx
+            ):
+                return ActionResult(
+                    ok=False,
+                    level=ActionLevel.WARN,
+                    title="合约重复",
+                    message=f"目标合约 {new_cid} 已在监控列表中，无法重复添加。",
+                )
+            if self.has_open_position_or_order(contract_id, latest_snapshot):
+                return ActionResult(
+                    ok=False,
+                    level=ActionLevel.WARN,
+                    title="禁止更换合约",
+                    message=f"原合约 {contract_id} 仍有持仓或未终结委托，请先平仓/撤单后再更换合约代码。",
+                )
+            normalized["contract_id"] = new_cid
+            if not str(normalized.get("wh6_code") or "").strip() or normalized.get("wh6_code") == contract_id.split(".", 1)[-1]:
+                normalized["wh6_code"] = new_cid.split(".", 1)[-1]
+        self.symbols[idx] = normalized
         self.save_symbols(bridge=bridge)
+        msg = f"已更换合约并更新参数: {contract_id} -> {new_cid}" if new_cid != contract_id else f"已更新合约参数: {contract_id}"
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,
             data=self.symbols[idx],
-            log_line=f"已更新合约参数: {contract_id}",
+            log_line=msg,
+        )
+
+    def import_symbols(
+        self,
+        imported_symbols: Sequence[Mapping[str, Any]],
+        *,
+        mode: str = "replace",
+        engine_running: bool,
+        latest_snapshot: AccountSnapshot | None = None,
+        bridge: TradingBridge | None = None,
+    ) -> ActionResult:
+        if engine_running:
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="已锁定",
+                message="策略运行期间锁定合约导入，请先停止策略",
+                log_line="[WARN] 策略运行期间已锁定合约导入，请先停止策略",
+            )
+        new_list = [dict(s) for s in imported_symbols]
+        new_cids = {resolve_contract_id(s) for s in new_list}
+        preserved_active: list[str] = []
+        if mode == "replace":
+            for old in self.symbols:
+                old_cid = resolve_contract_id(old)
+                if old_cid not in new_cids and self.has_open_position_or_order(old_cid, latest_snapshot):
+                    kept = dict(old)
+                    kept["enabled"] = False
+                    new_list.append(kept)
+                    preserved_active.append(old_cid)
+        self.symbols[:] = new_list
+        self.save_symbols(bridge=bridge)
+        mode_cn = "合并" if mode == "merge" else "替换"
+        detail = f"已{mode_cn}导入合约清单，当前共 {len(self.symbols)} 个合约"
+        if preserved_active:
+            detail += f"（保留有持仓/挂单的合约并设为停用：{', '.join(preserved_active)}）"
+        return ActionResult(
+            ok=True,
+            level=ActionLevel.INFO,
+            title="导入成功",
+            message=detail,
+            data={"count": len(self.symbols), "preserved": preserved_active},
+            log_line=detail,
+        )
+
+    def clear_symbols(
+        self,
+        *,
+        engine_running: bool,
+        latest_snapshot: AccountSnapshot | None = None,
+        bridge: TradingBridge | None = None,
+    ) -> ActionResult:
+        if engine_running:
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="已锁定",
+                message="策略运行期间锁定清空列表，请先停止策略",
+                log_line="[WARN] 策略运行期间已锁定清空列表，请先停止策略",
+            )
+        kept: list[dict[str, Any]] = []
+        preserved_cids: list[str] = []
+        removed_count = 0
+        for old in self.symbols:
+            cid = resolve_contract_id(old)
+            if self.has_open_position_or_order(cid, latest_snapshot):
+                item = dict(old)
+                item["enabled"] = False
+                kept.append(item)
+                preserved_cids.append(cid)
+            else:
+                removed_count += 1
+        self.symbols[:] = kept
+        self.save_symbols(bridge=bridge)
+        msg = f"已清空 {removed_count} 个监控合约"
+        if preserved_cids:
+            msg += f"；以下合约仍有持仓或挂单，已保留并设为停用：{', '.join(preserved_cids)}"
+        return ActionResult(
+            ok=True,
+            level=ActionLevel.INFO,
+            title="清空列表",
+            message=msg,
+            data={"removed": removed_count, "preserved": preserved_cids},
+            log_line=msg,
+        )
+
+    def rollover_symbol(
+        self,
+        contract_id: str,
+        target_contract_id: str,
+        *,
+        engine_running: bool,
+        latest_snapshot: AccountSnapshot | None = None,
+        bridge: TradingBridge | None = None,
+    ) -> ActionResult:
+        if engine_running:
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="已锁定",
+                message="策略运行期间锁定换月操作，请先停止策略",
+                log_line="[WARN] 策略运行期间已锁定换月操作，请先停止策略",
+            )
+        idx = next((i for i, s in enumerate(self.symbols) if resolve_contract_id(s) == contract_id), None)
+        if idx is None:
+            return ActionResult(ok=False, level=ActionLevel.WARN, message=f"未找到合约: {contract_id}")
+        if target_contract_id == contract_id:
+            return ActionResult(ok=False, level=ActionLevel.WARN, title="无需换月", message="目标合约与当前合约相同。")
+        if any(resolve_contract_id(s) == target_contract_id for i, s in enumerate(self.symbols) if i != idx):
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="合约重复",
+                message=f"目标换月合约 {target_contract_id} 已在监控列表中。",
+            )
+        if self.has_open_position_or_order(contract_id, latest_snapshot):
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.WARN,
+                title="禁止换月",
+                message=f"原合约 {contract_id} 仍有持仓或挂单，请先平仓/撤单后再执行换月。",
+            )
+        updated = dict(self.symbols[idx])
+        updated["contract_id"] = target_contract_id
+        updated["wh6_code"] = target_contract_id.split(".", 1)[-1]
+        updated.pop("code_new", None)
+        self.symbols[idx] = updated
+        self.save_symbols(bridge=bridge)
+        msg = f"已完成换月: {contract_id} -> {target_contract_id}"
+        return ActionResult(
+            ok=True,
+            level=ActionLevel.INFO,
+            title="换月完成",
+            message=msg,
+            data=updated,
+            log_line=msg,
         )
 
     def toggle_symbol_enabled(

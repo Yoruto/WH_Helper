@@ -34,6 +34,7 @@ class WorkbenchHeaderBar(QWidget):
     refresh_account_requested = Signal()
     diagnostics_requested = Signal()
     resume_pause_requested = Signal()
+    clear_unknown_orders_requested = Signal()
 
     def __init__(
         self,
@@ -171,8 +172,14 @@ class WorkbenchHeaderBar(QWidget):
         self.resume_pause_btn.setObjectName("resumePauseBtn")
         self.resume_pause_btn.clicked.connect(lambda _checked=False: self.resume_pause_requested.emit())
         self.resume_pause_btn.setVisible(False)
+        self.clear_unknown_btn = QPushButton("立即核对")
+        self.clear_unknown_btn.setObjectName("resumePauseBtn")
+        self.clear_unknown_btn.setToolTip("立即触发策略内核重新查询账户并自动核对未确认委托")
+        self.clear_unknown_btn.clicked.connect(lambda _checked=False: self.clear_unknown_orders_requested.emit())
+        self.clear_unknown_btn.setVisible(False)
         alert_layout.addWidget(self.alert_label, 1)
         alert_layout.addWidget(self.resume_pause_btn)
+        alert_layout.addWidget(self.clear_unknown_btn)
         self.alert_bar.setVisible(False)
         root.addWidget(self.alert_bar)
 
@@ -206,11 +213,13 @@ class WorkbenchHeaderBar(QWidget):
         self.alert_bar.setVisible(alert.visible)
         if not alert.visible:
             self.resume_pause_btn.setVisible(False)
+            self.clear_unknown_btn.setVisible(False)
             return
         self.alert_bar.setProperty("level", alert.level)
         self.alert_label.setText(alert.text)
         self.alert_label.setToolTip(alert.tooltip or alert.text)
         self.resume_pause_btn.setVisible(alert.can_resume_pause)
+        self.clear_unknown_btn.setVisible(alert.can_reconcile_now and not alert.can_resume_pause)
         repolish(self.alert_bar)
 
     def set_strategy_summary(self, text: str) -> None:

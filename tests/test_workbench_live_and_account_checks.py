@@ -225,9 +225,11 @@ class WH6AccountConnectionDetectionTests(unittest.TestCase):
                 self.assertTrue(rep.positions_readable)
                 self.assertTrue(rep.orders_readable)
 
-            # 7. Recovery paused -> UNHEALTHY
+            # 7. Recovery auth_blocked / manual pause -> UNHEALTHY
             bridge._recovery.state.paused = True
-            bridge._recovery.state.paused_reason = "超时隔离"
+            bridge._recovery.state.requires_manual = True
+            bridge._recovery.state.auth_blocked = True
+            bridge._recovery.state.paused_reason = "需要验证码"
             with patch(
                 "bridges.wh6.bridge.inspect_wh6_account_connection",
                 return_value=WH6AccountProbe(
@@ -352,14 +354,15 @@ class WorkbenchScalingLiveAndAccountCheckTests(unittest.TestCase):
             try:
                 started = win.start_engine(interactive=False)
                 app.processEvents()
-                self.assertFalse(started)
-                self.assertIsNone(win._worker)
-                self.assertTrue(win.start_btn.isEnabled())
-                self.assertFalse(win.stop_btn.isEnabled())
+                # D09: DISCONNECTED allows starting strategy engine into auto-prepare/recovery mode
+                self.assertTrue(started)
+                self.assertIsNotNone(win._worker)
                 self.assertEqual(win.bridge_account_btn.property("connState"), "error")
                 self.assertIn("未连接", win.bridge_account_btn.text())
-                self.assertIn("用户账户连接检测未通过", win.log_view.toPlainText())
             finally:
+                win.stop_engine()
+                if win._worker is not None:
+                    win._worker.wait(2000)
                 win.close()
                 app.processEvents()
 
@@ -387,8 +390,13 @@ class WorkbenchScalingLiveAndAccountCheckTests(unittest.TestCase):
                 self.assertIn("未登录", win.bridge_account_btn.text())
 
                 started = win.start_engine(interactive=False)
-                self.assertFalse(started)
-                self.assertIsNone(win._worker)
+                # D09: NOT_LOGGED_IN allows starting strategy into auto-prepare/recovery mode
+                self.assertTrue(started)
+                self.assertIsNotNone(win._worker)
+                win.stop_engine()
+                if win._worker is not None:
+                    win._worker.wait(2000)
+                app.processEvents()
 
                 # Once user logs in (account_id populated), detection switches to CONNECTED
                 bridge.account_id = "151*****896"

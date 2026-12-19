@@ -122,12 +122,39 @@ class EngineWorker(QThread):
         self.calendar = calendar
         self.base_dir = base_dir
         self._stop_flag = False
+        self._reconcile_requested = False
         self._runner_lock = threading.Lock()
         self._runner: MultiSymbolRunner | None = None
         self._staged_trade: dict[str, Any] | None = None
 
     def request_stop(self) -> None:
         self._stop_flag = True
+
+    def request_reconcile(self) -> None:
+        """Ask the running EngineWorker to run an immediate Core reconciliation cycle."""
+        self._reconcile_requested = True
+
+    def _ensure_bridge_prepared(self) -> None:
+        """Auto-connect or launch-and-login bridge on engine start without blocking startup."""
+        status = self.bridge.get_status()
+        if status.connected:
+            return
+        try:
+            self.bridge.connect()
+            return
+        except Exception as connect_exc:
+            launch_fn = getattr(self.bridge, "launch_and_login", None)
+            if callable(launch_fn):
+                try:
+                    self.log_line.emit("交易终端未连接，正在自动启动并登录模拟账户...")
+                    launch_fn()
+                    return
+                except Exception as launch_exc:
+                    self.log_line.emit(f"[WARN] 自动启动/登录暂未完成，进入后台恢复重试: {launch_exc}")
+                    self.bridge_error.emit(str(launch_exc))
+                    return
+            self.log_line.emit(f"[WARN] 交易终端暂未连接，进入后台恢复重试: {connect_exc}")
+            self.bridge_error.emit(str(connect_exc))
 
     def update_trade_settings(self, new_trade: dict[str, Any]) -> None:
         """Atomically deliver a fresh trade settings snapshot to the running runner."""
@@ -165,6 +192,7 @@ class EngineWorker(QThread):
                 if self._staged_trade is not None:
                     runner.update_settings(self._staged_trade)
                     self._staged_trade = None
+            self._ensure_bridge_prepared()
             status = self.bridge.get_status()
             self.log_line.emit(
                 f"启动策略引擎: bridge={status.bridge_name} | account={status.account_id or '--'} | "
@@ -174,13 +202,19 @@ class EngineWorker(QThread):
             last_status = 0.0
             last_bridge_warn = 0.0
             while not self._stop_flag:
+                force_reconcile = self._reconcile_requested
+                if force_reconcile:
+                    self._reconcile_requested = False
                 try:
-                    events = runner.step()
+                    if force_reconcile and hasattr(runner, "reconcile_now"):
+                        events = runner.reconcile_now()
+                    else:
+                        events = runner.step()
                 except BridgeError as exc:
                     now = datetime.now().timestamp()
                     if now - last_bridge_warn >= 5.0:
                         last_bridge_warn = now
-                        self.log_line.emit(f"[WARN] Bridge 暂不可用，等待恢复: {exc}")
+                        self.log_line.emit(f"[WARN] Bridge 暂不可用，等待自动恢复: {exc}")
                         self.bridge_error.emit(str(exc))
                     self.msleep(1000)
                     continue
@@ -281,6 +315,13 @@ class WorkbenchEngineController(QObject):
         if self.engine_worker is None:
             return False
         self.engine_worker.request_stop()
+        return True
+
+    def request_reconcile(self) -> bool:
+        """Ask the running strategy engine to run an immediate Core reconciliation cycle."""
+        if not self.is_running() or self.engine_worker is None:
+            return False
+        self.engine_worker.request_reconcile()
         return True
 
     def update_trade_settings(self, snapshot: dict[str, Any]) -> None:

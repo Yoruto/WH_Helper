@@ -991,9 +991,10 @@ class Fix02StalePidAndRecoveryTests(unittest.TestCase):
         bridge._recovery._verify_account = lambda _pid: False
 
         outcome = bridge._recovery.recover_step()
-        self.assertEqual(outcome, "PAUSED")
-        self.assertTrue(bridge._recovery.state.paused)
-        self.assertFalse(bridge.get_status().ready)
+        self.assertEqual(outcome, "RECOVERED_SNAPSHOT_PENDING")
+        self.assertFalse(bridge._recovery.state.paused)
+        self.assertTrue(bridge._recovery.state.snapshot_pending)
+        self.assertTrue(bridge._recovery.state.auto_recovering)
 
         # Part 2: Strategy Core refuses new entry when account.positions is None (unreconciled snapshot)
         mock_bridge = MockBridge(auto_fill=True)
@@ -1171,8 +1172,9 @@ class Fix03WatchdogAndIsolationTests(unittest.TestCase):
             t0 = time.monotonic()
             res = bridge._watchdog.probe_once()
             self.assertLess(time.monotonic() - t0, 0.5)
-            self.assertEqual(res, "OPERATION_TIMEOUT_ISOLATED")
-            self.assertTrue(bridge._recovery.state.paused)
+            self.assertEqual(res, "OPERATION_TIMEOUT_RECONCILING")
+            self.assertTrue(bridge._recovery.state.reconcile_required)
+            self.assertTrue(bridge._recovery.state.in_flight_uncertain)
             self.assertFalse(bridge.get_status().ready)
 
             # T03-04: submit_order, cancel_order, get_account MUST NOT deadlock while hung thread holds lock
@@ -1180,13 +1182,13 @@ class Fix03WatchdogAndIsolationTests(unittest.TestCase):
             with self.assertRaises(BridgeError) as ctx_sub:
                 bridge.submit_order(OrderIntent(contract="SHFE.rb2701", side="BUY", offset="OPEN", quantity=1))
             self.assertLess(time.monotonic() - t_sub, 0.5)
-            self.assertEqual(ctx_sub.exception.code, "E_WH6_PAUSED")
+            self.assertIn(ctx_sub.exception.code, {"E_WH6_LOCK_TIMEOUT", "E_WH6_PAUSED"})
 
             t_can = time.monotonic()
             with self.assertRaises(BridgeError) as ctx_can:
                 bridge.cancel_order("ORD-1")
             self.assertLess(time.monotonic() - t_can, 0.5)
-            self.assertEqual(ctx_can.exception.code, "E_WH6_PAUSED")
+            self.assertIn(ctx_can.exception.code, {"E_WH6_LOCK_TIMEOUT", "E_WH6_PAUSED"})
 
             t_acc = time.monotonic()
             with self.assertRaises(BridgeError) as ctx_acc:
@@ -1239,14 +1241,14 @@ class Fix03WatchdogAndIsolationTests(unittest.TestCase):
         t.start()
         self.assertTrue(started.wait(timeout=1.0))
         time.sleep(0.08)
-        self.assertEqual(bridge._watchdog.probe_once(), "OPERATION_TIMEOUT_ISOLATED")
+        self.assertEqual(bridge._watchdog.probe_once(), "OPERATION_TIMEOUT_RECONCILING")
 
         # Hung order now finishes and returns late
         unblock.set()
         t.join(timeout=2.0)
         res = submit_result["res"]
         self.assertTrue(res.raw_details.get("timed_out_during_execution"))
-        self.assertTrue(bridge._recovery.state.paused)
+        self.assertFalse(bridge._recovery.state.paused)
         self.assertTrue(bridge.get_watchdog_status().get("reconcile_required"))
 
         # Cannot blindly reset pause before reading/reconciling actual account state

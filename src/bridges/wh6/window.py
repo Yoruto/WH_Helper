@@ -40,18 +40,33 @@ def restore_and_focus(hwnd: int) -> None:
     if fg == hwnd:
         return
     fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+    target_tid = win32process.GetWindowThreadProcessId(hwnd)[0]
     cur_tid = win32api.GetCurrentThreadId()
-    attached = False
+    attached_fg = False
+    attached_target = False
     try:
         if fg_tid and fg_tid != cur_tid:
             win32process.AttachThreadInput(cur_tid, fg_tid, True)
-            attached = True
+            attached_fg = True
+        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+            win32process.AttachThreadInput(cur_tid, target_tid, True)
+            attached_target = True
         win32gui.BringWindowToTop(hwnd)
         win32gui.SetForegroundWindow(hwnd)
+        if win32gui.GetForegroundWindow() != hwnd:
+            flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+            win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+            win32gui.SetForegroundWindow(hwnd)
     except win32gui.error:
         pass
     finally:
-        if attached:
+        if attached_target:
+            try:
+                win32process.AttachThreadInput(cur_tid, target_tid, False)
+            except win32gui.error:
+                pass
+        if attached_fg:
             try:
                 win32process.AttachThreadInput(cur_tid, fg_tid, False)
             except win32gui.error:

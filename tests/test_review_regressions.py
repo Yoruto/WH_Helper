@@ -357,9 +357,10 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
             res = bridge._watchdog.probe_once()
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 0.5, "Watchdog must not deadlock waiting on WH6_UI_LOCK")
-            self.assertEqual(res, "OPERATION_TIMEOUT_ISOLATED")
+            self.assertEqual(res, "OPERATION_TIMEOUT_RECONCILING")
             self.assertFalse(bridge._recovery.state.healthy)
-            self.assertTrue(bridge._recovery.state.paused)
+            self.assertTrue(bridge._recovery.state.reconcile_required)
+            self.assertTrue(bridge._recovery.state.in_flight_uncertain)
             self.assertFalse(bridge.get_status().ready)
         finally:
             release_lock.set()

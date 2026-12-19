@@ -1,6 +1,8 @@
 # v0.1 实施与发布验收
 
-返回 [开发规范](README.md) · [架构](architecture.md) · [运行时](runtime.md) · [Bridge 恢复](bridge-recovery.md)。
+返回 [开发规范](README.md) · [架构](architecture.md) · [运行时](runtime.md) · [Bridge 恢复](bridge-recovery.md) · [自动运行能力重建方案](automatic-runtime-recovery.md)。
+
+> **自动运行验收补充（V01-AUTO-RECOVERY）**：发布验收须同时满足 [automatic-runtime-recovery.md](automatic-runtime-recovery.md) 第 11 节测试矩阵（T01–T28）与发布门槛：正常交易日及可自动恢复故障人工干预 0 次、无关异常全局误暂停 0 次、人工修改 `state.json` 0 次、重复报单/错账户/错合约/成交重复应用 0 次，并完成两小时冒烟、完整日盘与完整夜盘模拟盘实机连续运行验收。
 
 本文是开发任务与验收清单，不是测试报告。现有代码和测试只能作为基础；所有状态默认待验证。每项只做到满足个人使用需求，不进行无关重构。
 

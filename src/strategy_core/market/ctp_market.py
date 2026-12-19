@@ -170,6 +170,9 @@ class ReadOnlyMarketFeedClient(Protocol):
     def update_subscriptions(self, contracts: Iterable[str]) -> None:
         ...
 
+    def poll_supervision(self, now_mono_ns: int | None = None) -> None:
+        del now_mono_ns
+
     def drain_snapshots(self, *, max_items: int = 64) -> list[MarketQuoteSnapshot]:
         ...
 
@@ -246,6 +249,9 @@ class InMemoryAuxMarketFeedClient:
         )
         self.inject_snapshot(snap)
         return snap
+
+    def poll_supervision(self, now_mono_ns: int | None = None) -> None:
+        del now_mono_ns
 
     def drain_snapshots(self, *, max_items: int = 64) -> list[MarketQuoteSnapshot]:
         return self._mailbox.drain(max_items=max_items)
@@ -558,7 +564,8 @@ class SubprocessCtpMarketClient:
                 if (
                     epoch == self._worker_epoch
                     and not self._stopped
-                    and self._state not in {'STOPPED', 'DEGRADED'}
+                    and self._state != 'STOPPED'
+                    and self._reason != 'CTP_BINDING_UNAVAILABLE'
                 ):
                     backoff = self.config.reconnect_backoff_seconds
                     delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]

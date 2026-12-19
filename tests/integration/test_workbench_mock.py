@@ -22,9 +22,12 @@ class WorkbenchIntegrationTests(unittest.TestCase):
         cfg = load_app_config(cfg_path).config
 
         mapping = extract_wh6_contract_map(cfg)
-        self.assertEqual(mapping["CFFEX.IF2701"], "IF2701")
-        self.assertEqual(mapping["DCE.y2701"], "y2701")
-        self.assertEqual(mapping["SHFE.ru2701"], "ru2701")
+        self.assertEqual(mapping["DCE.y2705"], "y2705")
+        self.assertEqual(mapping["DCE.p2705"], "p2705")
+        self.assertEqual(mapping["CZCE.OI705"], "OI705")
+        self.assertEqual(mapping["SHFE.ru2705"], "ru2705")
+        self.assertEqual(mapping["CFFEX.IC2703"], "IC2703")
+        self.assertEqual(mapping["CFFEX.IM2703"], "IM2703")
 
         mock_bridge = create_bridge("mock", cfg, dry_run=True)
         self.assertIsInstance(mock_bridge, MockBridge)
@@ -40,7 +43,7 @@ class WorkbenchIntegrationTests(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         bridge = MockBridge(auto_fill=True)
-        bridge.seed_position("CFFEX.IF2701", "LONG", today_qty=2, avg_price="3980.0")
+        bridge.seed_position("DCE.y2705", "LONG", today_qty=2, avg_price="8280.0")
 
         from contracts import load_app_config
 
@@ -62,14 +65,14 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 self.assertTrue(launch_res.connected)
                 self.assertEqual(win.sym_table.rowCount(), 6)
                 self.assertEqual(win.pos_table.rowCount(), 1)
-                self.assertEqual(win.pos_table.item(0, 0).text(), "CFFEX.IF2701")
+                self.assertEqual(win.pos_table.item(0, 0).text(), "DCE.y2705")
                 self.assertEqual(win.pos_table.item(0, 2).text(), "2")
 
-                # Add 4 contracts (黄金, 棕榈油, 橡胶, 塑料) and sync watchlist
+                # Add 4 contracts (黄金, 棕榈油2701, 橡胶2705已存在, 塑料) and sync watchlist
                 for name, cid in [
                     ("黄金", "SHFE.au2702"),
                     ("棕榈油", "DCE.p2701"),
-                    ("橡胶", "SHFE.ru2701"),
+                    ("橡胶", "SHFE.ru2705"),
                     ("塑料", "DCE.l2701"),
                 ]:
                     win.add_symbol(
@@ -84,7 +87,7 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                             "order_volume": 1,
                         }
                     )
-                # SHFE.ru2701 is already in symbols_sim.json, so 3 new added -> total 9
+                # SHFE.ru2705 is already in default symbols.json, so 3 new added -> total 9
                 self.assertEqual(win.sym_table.rowCount(), 9)
                 sync_res = win.sync_watchlist_to_bridge()
                 self.assertIsNotNone(sync_res)
@@ -102,9 +105,9 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 self.assertEqual(len(reloaded_ids), 9)
 
                 # Removing a contract with open position soft-disables instead of deleting
-                self.assertFalse(win.remove_symbol("CFFEX.IF2701"))
-                if_spec = next(s for s in win.config["symbols"] if s["contract_id"] == "CFFEX.IF2701")
-                self.assertFalse(if_spec["enabled"])
+                self.assertFalse(win.remove_symbol("DCE.y2705"))
+                y_spec = next(s for s in win.config["symbols"] if s["contract_id"] == "DCE.y2705")
+                self.assertFalse(y_spec["enabled"])
 
                 # Removing a flat contract physically deletes and persists
                 self.assertTrue(win.remove_symbol("DCE.l2701"))
@@ -192,9 +195,10 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 self.assertEqual(win.config["trade"]["risk_per_trade_ratio"], "0.002")
 
                 # Edit symbol offsets and verify persistence
+                first_cid = win.config["symbols"][0]["contract_id"]
                 orig_spec = dict(win.config["symbols"][0])
                 orig_spec["open_offset"] = "45.0"
-                self.assertTrue(win.edit_symbol("CFFEX.IF2701", orig_spec))
+                self.assertTrue(win.edit_symbol(first_cid, orig_spec))
                 reloaded2 = json.loads(tmp_cfg.read_text(encoding="utf-8"))
                 self.assertEqual(reloaded2["symbols"][0]["open_offset"], "45.0")
 
@@ -204,7 +208,7 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 win._on_tick_events(
                     [
                         {
-                            "contract_id": "CFFEX.IF2701",
+                            "contract_id": first_cid,
                             "last": "4010.0",
                             "bid1": "4009.8",
                             "ask1": "4010.2",
@@ -234,7 +238,7 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 self.assertIn("4015", win.decision_fields["多头触发"].text())
                 self.assertIn("3975", win.decision_fields["空头触发"].text())
                 self.assertIn("价格尚未到达多/空触发线", win.decision_reason.text())
-                self.assertEqual(win.candles_widget._code, "CFFEX.IF2701")
+                self.assertEqual(win.candles_widget._code, first_cid)
             finally:
                 win.close()
                 app.processEvents()
@@ -569,9 +573,12 @@ class WorkbenchIntegrationTests(unittest.TestCase):
             wh6_bytes_before = wh6_state_path.read_bytes()
 
             # Launch Workbench with --bridge mock (using default runtime.json pointing to WH6 path!)
+            from strategy_core.market.ctp_market import InMemoryAuxMarketFeedClient
+
             win = StrategyWorkbench(
                 config_path=runtime_path,
                 bridge_name="mock",
+                market_feed=InMemoryAuxMarketFeedClient(),
                 auto_refresh_ms=0,
             )
             try:

@@ -112,6 +112,31 @@ class WH6UITreeTests(unittest.TestCase):
         self.assertEqual(decs_alert[0].category, PopupCategory.CRITICAL_ALERT)
         self.assertIsNotNone(guard.has_blocking_alert(decs_alert))
 
+        # WH6 "通知" popup (e.g. broker/system notice with 上一条/下一条/关闭/确认) is safely dismissed via 关闭,
+        # while a "通知" popup containing critical risk keywords still triggers CRITICAL_ALERT.
+        dismissed.clear()
+        notice = DialogObservation(
+            hwnd=13,
+            title="通知",
+            class_name="#32770",
+            body_texts=("期货公司日常提示",),
+            buttons={"上一条": 201, "下一条": 202, "关闭": 203, "确认": 204},
+        )
+        decs_notice = guard.sweep([notice])
+        self.assertEqual(decs_notice[0].category, PopupCategory.SAFE_DISMISS)
+        self.assertEqual(dismissed, [(13, "关闭")])
+
+        risk_notice = DialogObservation(
+            hwnd=14,
+            title="通知",
+            class_name="#32770",
+            body_texts=("您的账户保证金不足，存在强平风险",),
+            buttons={"关闭": 205, "确认": 206},
+        )
+        decs_risk = guard.sweep([risk_notice])
+        self.assertEqual(decs_risk[0].category, PopupCategory.CRITICAL_ALERT)
+        self.assertIsNotNone(guard.has_blocking_alert(decs_risk))
+
     def test_router_navigate_to_with_simulated_transitions_and_alert_block(self) -> None:
         state = {"screen": "ORDER_SMALL_WINDOW", "dialogs": []}
         executed: list[UITransition] = []

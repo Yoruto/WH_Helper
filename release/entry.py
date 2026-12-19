@@ -132,6 +132,29 @@ def main(argv: list[str] | None = None) -> int:
         v_parsed = v_parser.parse_args(args[1:])
         return _run_verify_runtime(output_path=v_parsed.output)
 
+    # 2b) First-run / post-install client initialization: auto-discover WH6 path and write to runtime.json
+    if args[:1] == ["--init-config"]:
+        _ensure_src_on_path()
+        i_parser = argparse.ArgumentParser(prog="WH_Helper --init-config")
+        i_parser.add_argument("--config", default=None, help="运行配置路径（默认 config/runtime.json）")
+        i_parser.add_argument("--output", default=None, help="将初始化结果 JSON 写入指定文件")
+        i_parsed = i_parser.parse_args(args[1:])
+        from workbench.services.config_service import WorkbenchConfigService
+
+        svc = WorkbenchConfigService(i_parsed.config)
+        found = svc.auto_configure_wh6_exe_path()
+        _emit_cli_json(
+            {
+                "ok": True,
+                "config_path": str(svc.config_path),
+                "wh6_exe_path": str(found) if found is not None else "",
+                "discovered": found is not None,
+            },
+            output_path=i_parsed.output,
+            default_filename="init_config_report.json",
+        )
+        return 0
+
     # 3) Desktop Workbench GUI (default)
     _ensure_src_on_path()
     parser = argparse.ArgumentParser(prog="WH_Helper", description="WH_Helper 策略工作台")

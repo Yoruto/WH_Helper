@@ -1,6 +1,12 @@
 # v0.1 WH6 Bridge 步骤自恢复规范
 
-返回 [开发规范](README.md) · [运行时合同](runtime.md)。
+返回 [开发规范](README.md) · [运行时合同](runtime.md) · [自动运行能力重建方案](automatic-runtime-recovery.md)。
+
+> **恢复优先原则（V01-AUTO-RECOVERY）**：
+> 1. **只读超时不产生交易 UNKNOWN**：只读查询与发送前准备超时仅标记读取降级并等待旧调用结束后自动重试，严禁设置 `paused`/`requires_manual`/`reconcile_required`/`in_flight_uncertain`。
+> 2. **Watchdog 与 RecoveryManager 不因 `paused` 通用提前返回**：仅在存在旧交易写操作未退出时保持串行不抢占；仅验证码、凭证失效、账号不匹配、多进程歧义等真正人工认证阻断才进入 `auth_blocked`（且持续只读探测，条件解除后自动恢复）。
+> 3. **有界退避持续重试**：采用 `2s → 5s → 10s → 30s` 退避阶梯，单轮重试预算耗尽后进入冷却继续下一轮，不永久暂停；进程重绑与账户快照就绪解耦，快照暂不可读进入 `RECOVERED_SNAPSHOT_PENDING` 自动重试。
+> 4. 已验证的非交易“通知”/公告弹窗纳入精确 `SAFE_DISMISS` 规则（不采用标题通配，不自动确认交易弹窗）。
 
 ## 1. 目标与最小实现
 
