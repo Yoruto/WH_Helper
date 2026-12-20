@@ -245,8 +245,8 @@ def _save_state_with_short_retry(
     last_exc: Exception | None = None
     for attempt in range(max(1, int(max_attempts))):
         try:
-            if isinstance(store, StateStore):
-                store.save(all_states, force=force)
+            if not force and hasattr(store, "save_if_dirty"):
+                store.save_if_dirty(all_states)
             else:
                 store.save(all_states)
             return

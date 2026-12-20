@@ -287,11 +287,15 @@ class StateStore:
         _ver, normalized = migrate_state_payload(raw, path=self.path)
         return normalized
 
+    def save_if_dirty(self, state_by_symbol: dict[str, dict[str, Any]]) -> bool:
+        """Persist state only when ``state_by_symbol`` content differs from the last saved digest."""
+        return self.save(state_by_symbol, force=False)
+
     def save(
         self,
         state_by_symbol: dict[str, dict[str, Any]],
         *,
-        force: bool = False,
+        force: bool = True,
         force_backup: bool = False,
     ) -> bool:
         symbols_encoded = json.dumps(state_by_symbol, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

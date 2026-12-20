@@ -1224,8 +1224,18 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
             self.assertEqual(reloaded["pending_order"]["cancel_status"], CancelStatus.UNKNOWN.value)
             reloaded["pending_order"]["last_cancel_at"] = 0.0
 
-            # Next run after restart with order still PARTIAL -> MUST NOT re-click cancel
-            out_hold, res_hold = run_once(
+            # Next run after restart with fresh snapshot confirming order is STILL PARTIAL/ALIVE and cooldown elapsed:
+            # V0.2 B03 allows retrying cancel on the same native ID (never blind during SEND_POSSIBLE/missing snapshot).
+            bridge.responses.append(
+                ExecutionResult(
+                    ok=False,
+                    status=OrderStatus.UNKNOWN,
+                    order_id="ORD-C1",
+                    reason="CANCEL_RETRY_UNKNOWN",
+                    raw_details={"cancel_state": "UNKNOWN"},
+                )
+            )
+            out_retry, res_retry = run_once(
                 state=reloaded,
                 snapshot=_make_quote("SHFE.rb2701", 3500.0),
                 account=acct_partial,
@@ -1238,9 +1248,9 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
                 store=store,
                 all_states={"SHFE.rb2701": reloaded},
             )
-            self.assertEqual(bridge.cancel_calls, ["ORD-C1"])
-            self.assertIsNone(res_hold)
-            self.assertTrue(out_hold["decision"]["cancel_uncertain"])
+            self.assertEqual(bridge.cancel_calls, ["ORD-C1", "ORD-C1"])
+            self.assertIsNotNone(res_retry)
+            self.assertEqual(out_retry["decision"]["reason"], "PENDING_TIMEOUT_CANCEL")
 
             # (c) Late terminal CANCELED with cumulative filled_quantity=2 -> reconciles cleanly without duplicating fills
             acct_late = AccountSnapshot(

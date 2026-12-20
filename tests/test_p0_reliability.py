@@ -232,13 +232,13 @@ class LoggingSetupTests(unittest.TestCase):
             st = default_symbol_state()
             st["daily_orders_count"] = 1
 
-            self.assertTrue(store.save({"rb2510": st}))
-            # Unchanged payload must skip disk write when force=False
-            self.assertFalse(store.save({"rb2510": dict(st)}))
+            self.assertTrue(store.save_if_dirty({"rb2510": st}))
+            # Unchanged payload must skip disk write when calling save_if_dirty
+            self.assertFalse(store.save_if_dirty({"rb2510": dict(st)}))
 
             # Changing state writes primary file, but throttles backup rotation within 300s
             st["daily_orders_count"] = 2
-            self.assertTrue(store.save({"rb2510": st}))
+            self.assertTrue(store.save_if_dirty({"rb2510": st}))
             self.assertEqual(len(store.available_backups()), 1)
 
             # force_backup=True rotates backup immediately
