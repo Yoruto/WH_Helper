@@ -6,6 +6,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Any, Mapping
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
@@ -13,6 +14,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from contracts import BridgeError, MarketFeed, TradingBridge, resolve_app_path, resolve_bridge_state_path
 from strategy_core.runtime import MultiSymbolRunner
 from strategy_core.scheduling import TradingCalendar
+from strategy_core.state import StateStoreError
 from workbench.services.account_service import AccountService
 from workbench.services.models import ShutdownResult
 
@@ -99,6 +101,7 @@ class EngineWorker(QThread):
     feed_status = Signal(dict)
     log_line = Signal(str)
     bridge_error = Signal(str)
+    exited_unexpectedly = Signal(str, bool)
     stopped_cleanly = Signal()
 
     def __init__(
@@ -167,6 +170,8 @@ class EngineWorker(QThread):
 
     def run(self) -> None:
         runner: MultiSymbolRunner | None = None
+        crashed_reason: str | None = None
+        crash_fatal = False
         try:
             with self._runner_lock:
                 initial_trade = dict(self._staged_trade or self.config["trade"])
@@ -226,7 +231,9 @@ class EngineWorker(QThread):
                     self.feed_status.emit(runner.client.status())
                 self.msleep(100)
         except Exception as exc:
-            self.log_line.emit(f"[ERROR] 引擎异常退出: {exc}")
+            crashed_reason = str(exc) or type(exc).__name__
+            crash_fatal = isinstance(exc, StateStoreError)
+            self.log_line.emit(f"[ERROR] 引擎异常退出: {crashed_reason}")
         finally:
             with self._runner_lock:
                 self._runner = None
@@ -237,6 +244,8 @@ class EngineWorker(QThread):
                     self.log_line.emit(f"[WARN] 停止引擎时发生异常: {exc}")
             self.feed_status.emit({"state": "STOPPED"})
             self.log_line.emit("行情与策略引擎已停止")
+            if crashed_reason is not None and not self._stop_flag:
+                self.exited_unexpectedly.emit(crashed_reason, crash_fatal)
             self.stopped_cleanly.emit()
 
 
@@ -247,6 +256,8 @@ class WorkbenchEngineController(QObject):
     feed_status = Signal(dict)
     log_line = Signal(str)
     bridge_error = Signal(str)
+    engine_crashed = Signal(str)
+    engine_restarting = Signal(int, float, str)
     engine_stopped = Signal()
     account_snapshot_ready = Signal(object, object, object)
     account_refresh_failed = Signal(str, object, object)
@@ -275,6 +286,18 @@ class WorkbenchEngineController(QObject):
         self.engine_worker: EngineWorker | None = None
         self.account_worker: AccountRefreshWorker | None = None
         self.closing_pending: bool = False
+        self.desired_running: bool = False
+        self.restart_backoff_seconds: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
+        self.restart_stable_reset_seconds: float = 60.0
+        self._active_config: Mapping[str, Any] | None = None
+        self._active_bridge: TradingBridge | None = None
+        self._restart_count: int = 0
+        self._restart_backoff_step: int = 0
+        self._last_worker_started_at: float = 0.0
+        self._last_crash_reason: str = ""
+        self._restart_timer = QTimer(self)
+        self._restart_timer.setSingleShot(True)
+        self._restart_timer.timeout.connect(self._on_auto_restart_timer)
         self.close_account_wait_ms: int = 2000
         self.close_worker_wait_ms: int = 5000
         self.close_bridge_retry_interval_ms: int = 250
@@ -292,9 +315,7 @@ class WorkbenchEngineController(QObject):
         acct_running = self.account_worker is not None and self.account_worker.isRunning()
         return self.is_running() or acct_running
 
-    def start_engine(self, config: Mapping[str, Any], *, bridge: TradingBridge) -> bool:
-        if self.is_running() or self.closing_pending:
-            return False
+    def _spawn_worker(self, config: Mapping[str, Any], *, bridge: TradingBridge) -> EngineWorker:
         worker = EngineWorker(
             config,
             bridge=bridge,
@@ -306,16 +327,84 @@ class WorkbenchEngineController(QObject):
         worker.feed_status.connect(self.feed_status)
         worker.log_line.connect(self.log_line)
         worker.bridge_error.connect(self.bridge_error)
+        worker.exited_unexpectedly.connect(self._on_worker_exited_unexpectedly)
         worker.stopped_cleanly.connect(self.engine_stopped)
         self.engine_worker = worker
+        self._last_worker_started_at = time.monotonic()
         worker.start()
+        return worker
+
+    def _next_restart_delay_seconds(self) -> float:
+        ladder = self.restart_backoff_seconds or (2.0,)
+        idx = max(0, min(self._restart_backoff_step, len(ladder) - 1))
+        return float(ladder[idx])
+
+    def _on_worker_exited_unexpectedly(self, reason: str, fatal: bool = False) -> None:
+        self._last_crash_reason = reason
+        if fatal:
+            # Corrupted/incompatible state requires user attention; do not spin-restart.
+            self.desired_running = False
+            self._restart_timer.stop()
+            self._active_config = None
+            self._active_bridge = None
+            self.engine_crashed.emit(reason)
+            return
+        self.engine_crashed.emit(reason)
+        if not self.desired_running or self.closing_pending:
+            return
+        if self._active_bridge is None or self._active_config is None:
+            return
+        if (
+            self._last_worker_started_at > 0.0
+            and (time.monotonic() - self._last_worker_started_at) >= self.restart_stable_reset_seconds
+        ):
+            self._restart_backoff_step = 0
+        delay_s = self._next_restart_delay_seconds()
+        self._restart_count += 1
+        self._restart_backoff_step += 1
+        self.log_line.emit(
+            f"[WARN] 策略引擎异常退出，将在 {delay_s:.1f}s 后自动恢复 (第 {self._restart_count} 次): {reason}"
+        )
+        self._restart_timer.start(max(10, int(delay_s * 1000)))
+
+    def _on_auto_restart_timer(self) -> None:
+        if not self.desired_running or self.closing_pending:
+            return
+        if self._active_bridge is None or self._active_config is None:
+            return
+        if self.is_running():
+            # Wait for previous worker thread to exit completely before spawning replacement.
+            self._restart_timer.start(250)
+            return
+        delay_s = self._next_restart_delay_seconds()
+        self.engine_restarting.emit(self._restart_count, delay_s, self._last_crash_reason)
+        self.log_line.emit(f"正在自动恢复策略引擎 (第 {self._restart_count} 次)")
+        self._spawn_worker(self._active_config, bridge=self._active_bridge)
+
+    def start_engine(self, config: Mapping[str, Any], *, bridge: TradingBridge) -> bool:
+        if self.is_running() or self.closing_pending:
+            return False
+        self._restart_timer.stop()
+        self.desired_running = True
+        self._active_config = config
+        self._active_bridge = bridge
+        self._restart_count = 0
+        self._restart_backoff_step = 0
+        self._last_crash_reason = ""
+        self._spawn_worker(config, bridge=bridge)
         return True
 
     def stop_engine(self) -> bool:
+        was_desired = self.desired_running or self._restart_timer.isActive()
+        self.desired_running = False
+        self._restart_timer.stop()
+        self._active_config = None
+        self._active_bridge = None
         if self.engine_worker is None:
-            return False
+            return was_desired
+        worker_running = self.engine_worker.isRunning()
         self.engine_worker.request_stop()
-        return True
+        return worker_running or was_desired
 
     def request_reconcile(self) -> bool:
         """Ask the running strategy engine to run an immediate Core reconciliation cycle."""
@@ -388,6 +477,10 @@ class WorkbenchEngineController(QObject):
 
     def request_shutdown(self, bridge: TradingBridge) -> ShutdownResult:
         """Stop workers and disconnect bridge safely; defer close if any thread/watchdog times out."""
+        self.desired_running = False
+        self._restart_timer.stop()
+        self._active_config = None
+        self._active_bridge = None
         self._close_retry_timer.stop()
         account_stopped = True
         if self.account_worker is not None and self.account_worker.isRunning():

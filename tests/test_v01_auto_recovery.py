@@ -430,6 +430,103 @@ class V01AutoRecoveryTests(unittest.TestCase):
         self.assertIsNone(snap_bad.margin)
         self.assertIsNone(snap_bad.frozen_margin)
 
+    def test_b01_connect_and_launch_recoverable_failure_still_starts_watchdog(self) -> None:
+        from unittest.mock import patch
+
+        bridge = WH6Bridge(pid=4242, auto_start_watchdog=True)
+        with (
+            patch("bridges.wh6.bridge.verify_simulation_process", side_effect=WH6SafetyError("WH6 进程未运行")),
+            patch.object(bridge._watchdog, "start") as start_wd,
+        ):
+            with self.assertRaises(BridgeError) as ctx:
+                bridge.connect()
+            self.assertEqual(ctx.exception.code, "E_WH6_SAFETY")
+            start_wd.assert_called_once()
+            self.assertFalse(bridge._recovery.state.healthy)
+            self.assertTrue(bridge._recovery.state.auto_recovering)
+
+        # Manual account mismatch must NOT start watchdog loop, and marks auth_blocked
+        bridge2 = WH6Bridge(pid=4242, auto_start_watchdog=True)
+        with (
+            patch("bridges.wh6.bridge.verify_simulation_process", side_effect=WH6SafetyError("账号不匹配")),
+            patch.object(bridge2._watchdog, "start") as start_wd2,
+        ):
+            with self.assertRaises(BridgeError) as ctx2:
+                bridge2.connect()
+            self.assertEqual(ctx2.exception.code, "E_WH6_ACCOUNT_MISMATCH")
+            start_wd2.assert_not_called()
+            self.assertTrue(bridge2._recovery.state.auth_blocked)
+
+        # launch_and_login recoverable failure starts watchdog; manual auth failure pauses with auth_blocked
+        bridge3 = WH6Bridge(pid=4242, auto_start_watchdog=True)
+        with (
+            patch(
+                "bridges.wh6.bridge.launch_and_login_wh6",
+                side_effect=BridgeError("登录超时", code="E_WH6_LAUNCH_TIMEOUT"),
+            ),
+            patch.object(bridge3._watchdog, "start") as start_wd3,
+        ):
+            with self.assertRaises(BridgeError):
+                bridge3.launch_and_login()
+            start_wd3.assert_called_once()
+            self.assertFalse(bridge3._recovery.state.healthy)
+
+        bridge4 = WH6Bridge(pid=4242, auto_start_watchdog=True)
+        with (
+            patch(
+                "bridges.wh6.bridge.launch_and_login_wh6",
+                side_effect=BridgeError("密码错误", code="E_INVALID_CREDENTIALS"),
+            ),
+            patch.object(bridge4._watchdog, "start") as start_wd4,
+        ):
+            with self.assertRaises(BridgeError):
+                bridge4.launch_and_login()
+            start_wd4.assert_not_called()
+            self.assertTrue(bridge4._recovery.state.auth_blocked)
+
+    def test_b02_disconnect_and_unreadable_snapshot_never_report_healthy(self) -> None:
+        from bridges.wh6.ui_tree import DialogObservation
+
+        readable = {"ok": False}
+        dialogs: list[DialogObservation] = [
+            DialogObservation(
+                hwnd=901,
+                title="连接提示",
+                class_name="#32770",
+                body_texts=("网络断开",),
+                buttons={"确定": 1},
+            )
+        ]
+        cfg = RecoveryConfig(enabled=True, retry_cooldown_seconds=0.0, non_trading_silent=False)
+        mgr = WH6RecoveryManager(
+            config=cfg,
+            verify_fn=lambda _pid: _fake_proc(6002),
+            launch_fn=lambda **_kw: _fake_proc(6002),
+            collect_dialogs_fn=lambda _pid: list(dialogs),
+            dismiss_fn=lambda _dlg, _btn: dialogs.clear() is None or True,
+            verify_account_fn=lambda _pid: readable["ok"],
+            now_fn=lambda: datetime(2026, 12, 18, 10, 0, tzinfo=_BJ),
+        )
+
+        # Disconnect popup dismissed + rebound, but account unreadable -> healthy MUST stay False
+        res1 = mgr.recover_step()
+        self.assertEqual(res1, "RECOVERED_SNAPSHOT_PENDING")
+        self.assertFalse(mgr.state.healthy)
+        self.assertTrue(mgr.state.snapshot_pending)
+
+        # Even if popup vanished and snapshot_pending were cleared, unhealthy state must verify account first
+        mgr.state.snapshot_pending = False
+        res2 = mgr.recover_step()
+        self.assertEqual(res2, "RECOVERED_SNAPSHOT_PENDING")
+        self.assertFalse(mgr.state.healthy)
+
+        # Once account is readable -> transitions to HEALTHY
+        readable["ok"] = True
+        res3 = mgr.recover_step()
+        self.assertEqual(res3, "HEALTHY")
+        self.assertTrue(mgr.state.healthy)
+        self.assertFalse(mgr.state.snapshot_pending)
+
 
 if __name__ == "__main__":
     unittest.main()

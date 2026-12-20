@@ -138,6 +138,8 @@ class StrategyWorkbench(QMainWindow):
         self._engine_ctrl.feed_status.connect(self._on_feed_status)
         self._engine_ctrl.log_line.connect(self.append_log)
         self._engine_ctrl.bridge_error.connect(self._on_engine_bridge_error)
+        self._engine_ctrl.engine_crashed.connect(self._on_engine_crashed)
+        self._engine_ctrl.engine_restarting.connect(self._on_engine_restarting)
         self._engine_ctrl.engine_stopped.connect(self._on_worker_stopped)
         self._engine_ctrl.account_snapshot_ready.connect(self._apply_account_snapshot)
         self._engine_ctrl.account_refresh_failed.connect(self._on_account_refresh_failed)
@@ -1023,7 +1025,11 @@ class StrategyWorkbench(QMainWindow):
         if self._custom_bridge:
             return
         prev_bridge_name = self._config_service.active_bridge_name
-        if self._engine_ctrl.has_active_threads() or self._engine_ctrl.closing_pending:
+        if (
+            self._engine_ctrl.has_active_threads()
+            or self._engine_ctrl.desired_running
+            or self._engine_ctrl.closing_pending
+        ):
             self._restore_bridge_combo(prev_bridge_name)
             self.append_log("[WARN] 策略引擎或后台刷新线程尚未退出，禁止切换 Bridge")
             if self._is_interactive_ui(None):
@@ -1315,6 +1321,14 @@ class StrategyWorkbench(QMainWindow):
         self._record_important_event("系统", f"Bridge 异常暂停/不可用: {message}")
         self._refresh_diagnostics()
 
+    def _on_engine_crashed(self, message: str) -> None:
+        self._record_important_event("系统", f"策略引擎异常退出，准备自动恢复: {message}")
+        self._refresh_diagnostics()
+
+    def _on_engine_restarting(self, attempt: int, _delay_s: float, reason: str) -> None:
+        self._record_important_event("系统", f"正在自动恢复策略引擎 (第 {attempt} 次): {reason}")
+        self._refresh_diagnostics()
+
     def start_engine(self, *, interactive: bool | None = None) -> bool:
         if self._engine_ctrl.is_running() or self._engine_ctrl.closing_pending:
             return False
@@ -1357,10 +1371,20 @@ class StrategyWorkbench(QMainWindow):
         return True
 
     def stop_engine(self) -> None:
+        was_running = self._engine_ctrl.is_running()
         if self._engine_ctrl.stop_engine():
-            self.stop_btn.setEnabled(False)
+            if not was_running:
+                self._on_worker_stopped()
+            else:
+                self.stop_btn.setEnabled(False)
 
     def _on_worker_stopped(self) -> None:
+        if self._engine_ctrl.desired_running and not self._engine_ctrl.closing_pending:
+            self.stop_btn.setEnabled(True)
+            self._load_saved_states()
+            self._populate_symbols_table()
+            self._refresh_diagnostics()
+            return
         self._header_bar.set_running_state(False)
         self._workspace_view.set_editing_locked(False)
         self._orders_view.set_editing_locked(False)

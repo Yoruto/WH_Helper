@@ -23,7 +23,7 @@ from bridges.wh6.guard import (
 )
 from bridges.wh6.launcher import launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
-from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager
+from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager, _MANUAL_AUTH_ERROR_CODES
 from bridges.wh6.status import parse_row_filled_qty, parse_wh6_order_status
 from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
@@ -489,6 +489,14 @@ class WH6Bridge:
                 )
             except WH6SafetyError as exc:
                 code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_SAFETY"
+                if code == "E_WH6_ACCOUNT_MISMATCH":
+                    self._recovery._pause(f"WH6 账号不匹配，需要人工确认: {exc}", manual=True, auth_blocked=True)
+                else:
+                    self._recovery.state.healthy = False
+                    self._recovery.state.auto_recovering = True
+                    self._recovery.state.last_error = str(exc)
+                    if self._auto_start_watchdog and self._recovery_config.enabled:
+                        self._watchdog.start()
                 raise BridgeError(str(exc), code=code) from exc
             self._bind_process(proc)
             if self._auto_start_watchdog and self._recovery_config.enabled:
@@ -498,11 +506,22 @@ class WH6Bridge:
     def launch_and_login(self) -> BridgeStatus:
         """Launch WH6 simulation terminal if not running and log in using local credentials."""
         with self._ui_lock:
-            proc = launch_and_login_wh6(
-                exe_path=self.exe_path,
-                credentials_file=self.credentials_file,
-                pid=self.pid,
-            )
+            try:
+                proc = launch_and_login_wh6(
+                    exe_path=self.exe_path,
+                    credentials_file=self.credentials_file,
+                    pid=self.pid,
+                )
+            except BridgeError as exc:
+                if exc.code in _MANUAL_AUTH_ERROR_CODES:
+                    self._recovery._pause(f"WH6 登录需要人工确认: {exc}", manual=True, auth_blocked=True)
+                else:
+                    self._recovery.state.healthy = False
+                    self._recovery.state.auto_recovering = True
+                    self._recovery.state.last_error = str(exc)
+                    if self._auto_start_watchdog and self._recovery_config.enabled:
+                        self._watchdog.start()
+                raise
             self._bind_process(proc)
             if self._auto_start_watchdog and self._recovery_config.enabled:
                 self._watchdog.start()

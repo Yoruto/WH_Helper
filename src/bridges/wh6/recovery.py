@@ -268,7 +268,7 @@ class WH6RecoveryManager:
                     )
                 snapshot_ready = False
                 self.state.last_error = str(exc)
-        self.state.healthy = True
+        self.state.healthy = snapshot_ready
         self.state.paused = False
         self.state.requires_manual = False
         self.state.auth_blocked = False
@@ -388,6 +388,8 @@ class WH6RecoveryManager:
                     joined = f"{dlg.title} {' '.join(dlg.body_texts)}"
                     is_disconnect = any(tok in joined for tok in _RECONNECT_KEYWORDS)
                     if is_disconnect and (not self.config.non_trading_silent or trading_active):
+                        self.state.healthy = False
+                        self.state.snapshot_pending = True
                         btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
                         if btn:
                             self._dismiss(dlg, btn)
@@ -428,6 +430,7 @@ class WH6RecoveryManager:
                     return "ALERT_LOGGED"
                 if dec.category == PopupCategory.UNKNOWN:
                     summary = redact_dialog_summary(dlg)
+                    self.state.healthy = False
                     self.state.retry_count += 1
                     self.state.auto_recovering = True
                     self.state.last_error = f"未知弹窗阻塞: {summary}"
@@ -435,7 +438,22 @@ class WH6RecoveryManager:
                     self.state.record_alert(f"观察到未知弹窗，继续监控恢复: {summary}")
                     return "UNKNOWN_POPUP"
 
-        if self.state.snapshot_pending and self._verify_account is not None:
+        needs_account_verify = (
+            self.state.snapshot_pending
+            or not self.state.healthy
+            or self.state.auto_recovering
+            or self.state.read_degraded
+            or self.state.last_action
+            in {
+                "UNKNOWN_POPUP_OBSERVED",
+                "RELAUNCH_FAILED",
+                "DISCONNECT_RETRY_SCHEDULED",
+                "REBOUND_AWAITING_SNAPSHOT",
+                "READ_TIMEOUT_DEGRADED",
+                "COOLDOWN",
+            }
+        )
+        if needs_account_verify and self._verify_account is not None:
             try:
                 if bool(self._verify_account(proc.pid)):
                     self.state.snapshot_pending = False
@@ -444,13 +462,17 @@ class WH6RecoveryManager:
                     self.state.last_error = None
                     self.state.last_action = "SNAPSHOT_RECOVERED"
                 else:
+                    self.state.healthy = False
                     self.state.auto_recovering = True
+                    self.state.snapshot_pending = True
                     self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
                     return "RECOVERED_SNAPSHOT_PENDING"
             except (BridgeError, WH6SafetyError) as exc:
                 if isinstance(exc, BridgeError) and exc.code in _MANUAL_AUTH_ERROR_CODES:
                     return self._pause(f"账户校验失败: {exc}", manual=True, auth_blocked=True)
+                self.state.healthy = False
                 self.state.auto_recovering = True
+                self.state.snapshot_pending = True
                 self.state.last_error = str(exc)
                 self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
                 return "RECOVERED_SNAPSHOT_PENDING"

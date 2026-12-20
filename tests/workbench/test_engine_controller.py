@@ -174,6 +174,83 @@ class EngineControllerTests(unittest.TestCase):
             self.assertFalse(ctrl2.start_engine({"symbols": [], "trade": {}}, bridge=bridge_stuck))
             self.assertEqual(bridge_stuck.calls, 1 + 3)
 
+    def test_b04_engine_auto_restart_respects_desired_running_and_stop(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtCore import QThread
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            self.skipTest("PySide6 is not installed")
+            return
+
+        import time
+        from unittest.mock import patch
+
+        app = QApplication.instance() or QApplication([])
+
+        class _BoomWorker(QThread):
+            def __init__(self, fail: bool) -> None:
+                super().__init__()
+                self.fail = fail
+                self.stop_requested = False
+
+            def request_stop(self) -> None:
+                self.stop_requested = True
+
+            def run(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = WorkbenchEngineController({}, Path(tmp) / "cfg.json")
+            ctrl.restart_backoff_seconds = (0.02, 0.04)
+            bridge = MockBridge(auto_fill=True)
+
+            spawned: list[object] = []
+            crashed: list[str] = []
+            restarting: list[tuple[int, float, str]] = []
+            ctrl.engine_crashed.connect(crashed.append)
+            ctrl.engine_restarting.connect(lambda n, d, r: restarting.append((n, d, r)))
+
+            def _fake_spawn(cfg, *, bridge):
+                w = _BoomWorker(fail=len(spawned) == 0)
+                spawned.append(w)
+                ctrl.engine_worker = w  # type: ignore[assignment]
+                return w
+
+            with patch.object(ctrl, "_spawn_worker", side_effect=_fake_spawn):
+                self.assertTrue(ctrl.start_engine({"symbols": [], "trade": {}}, bridge=bridge))
+                self.assertTrue(ctrl.desired_running)
+                self.assertEqual(len(spawned), 1)
+
+                # Simulate unexpected worker crash -> schedules auto restart
+                ctrl._on_worker_exited_unexpectedly("boom", False)
+                self.assertEqual(crashed, ["boom"])
+                self.assertTrue(ctrl.desired_running)
+
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and len(spawned) < 2:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(len(spawned), 2)
+                self.assertEqual(len(restarting), 1)
+                self.assertEqual(restarting[0][0], 1)
+
+                # Explicit stop while crash-restart pending cancels recovery immediately
+                ctrl._on_worker_exited_unexpectedly("boom2", False)
+                self.assertTrue(ctrl.stop_engine())
+                self.assertFalse(ctrl.desired_running)
+                time.sleep(0.08)
+                app.processEvents()
+                self.assertEqual(len(spawned), 2)
+
+                # Fatal state error clears desired_running and does NOT schedule auto restart
+                self.assertTrue(ctrl.start_engine({"symbols": [], "trade": {}}, bridge=bridge))
+                ctrl._on_worker_exited_unexpectedly("corrupt state", True)
+                self.assertFalse(ctrl.desired_running)
+                time.sleep(0.08)
+                app.processEvents()
+                self.assertEqual(len(spawned), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
