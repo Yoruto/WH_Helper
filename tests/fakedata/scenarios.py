@@ -456,33 +456,49 @@ def _run_fd07_local_unknown_isolation(tmp_dir: Path) -> ScenarioResult:
     state_path = str(tmp_dir / "fd07_state.json")
     store = StateStore(state_path)
 
-    # Contract A (SHFE.ru2705) has an unconfirmed UNKNOWN open order
+    # Contract A (SHFE.ru2705) has an unconfirmed UNKNOWN open order using the real Core schema
     state_a = default_symbol_state()
-    state_a["trading_day"] = "2026-12-19"
+    state_a["trading_day"] = "2026-12-18"
     state_a["pending_order"] = {
-        "client_id": "ru2705-unknown-1",
+        "client_order_id": "ru2705-unknown-1",
         "order_id": None,
+        "native_id": None,
         "status": "UNKNOWN",
-        "action": "OPEN",
-        "direction": "BUY",
-        "offset": "OPEN",
-        "volume": 1,
-        "price": "15000",
-        "filled_volume": 0,
+        "send_state": "SEND_POSSIBLE",
+        "effect": "OPEN",
+        "direction": "LONG",
+        "quantity": 1,
+        "original_qty": 1,
+        "filled_qty": 0,
+        "applied_fill_qty": 0,
+        "price_type": "LIMIT",
+        "limit_price": "15000",
+        "trading_day": "2026-12-18",
+        "baseline_order_ids": [],
+        "submitted_at": datetime(2026, 12, 18, 9, 1, 0, tzinfo=_BJ).timestamp(),
     }
     # Contract B (DCE.p2701) is clean and ready to trade
     state_b = default_symbol_state()
-    state_b["trading_day"] = "2026-12-19"
-    all_states = {"SHFE.ru2705": state_a, "DCE.p2701": state_b}
-    store.save(all_states)
+    state_b["trading_day"] = "2026-12-18"
+    store.save({"SHFE.ru2705": state_a, "DCE.p2701": state_b})
 
-    now = datetime(2026, 12, 19, 9, 35, 0, tzinfo=_BJ)
-    snap = bridge.get_account()
+    spec_a = {
+        "name": "ru2705",
+        "contract_id": "SHFE.ru2705",
+        "wh6_code": "ru2705",
+        "open_offset": "50",
+        "stop_offset": "100",
+        "profit_offset": "200",
+        "order_volume": 1,
+        "tick_size": "5",
+        "multiplier": "10",
+        "enabled": True,
+    }
     spec_b = {
         "name": "p2701",
         "contract_id": "DCE.p2701",
         "wh6_code": "p2701",
-        "open_offset": "5",
+        "open_offset": "4",
         "stop_offset": "10",
         "profit_offset": "20",
         "order_volume": 1,
@@ -490,71 +506,86 @@ def _run_fd07_local_unknown_isolation(tmp_dir: Path) -> ScenarioResult:
         "multiplier": "10",
         "enabled": True,
     }
-    quote_b = ReplayQuote(
-        contract_id="DCE.p2701",
-        source_time_utc=now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-        last="9612",
-        day_high="9614",
-        day_low="9600",
-        bid1="9610",
-        ask1="9612",
-        tick_size="2",
-        lower_limit="9024",
-        upper_limit="10176",
-        open="9600",
-    )
-    frame_b = {
-        "open": "9600",
-        "high": "9614",
-        "low": "9600",
-        "close": "9612",
-        "last": "9612",
-        "time": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "wall_time": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "day_open": "9600",
-        "day_high": "9614",
-        "day_low": "9600",
-    }
-    window = SessionWindow(
-        trading_day="2026-12-19",
-        session_open="2026-12-19T01:00:00Z",
-        session_close="2026-12-19T02:15:00Z",
-        is_opening_session=True,
-        force_close_at_end=False,
-    )
-    new_state_b, exec_res = run_once(
-        state=state_b,
-        snapshot=quote_b,
-        account=snap,
-        frame=frame_b,
-        spec=spec_b,
+
+    # Drive a real opening + breakout sequence on DCE.p2701 via MultiSymbolRunner.step()
+    t0 = datetime(2026, 12, 18, 9, 0, 10, tzinfo=_BJ).astimezone(timezone.utc)
+    t1 = datetime(2026, 12, 18, 9, 1, 5, tzinfo=_BJ).astimezone(timezone.utc)
+    t2 = datetime(2026, 12, 18, 9, 1, 30, tzinfo=_BJ).astimezone(timezone.utc)
+    t3 = datetime(2026, 12, 18, 9, 2, 10, tzinfo=_BJ).astimezone(timezone.utc)
+
+    def _ru_quote(ts: datetime, price: str) -> ReplayQuote:
+        iso = ts.isoformat().replace("+00:00", "Z")
+        return ReplayQuote(
+            contract_id="SHFE.ru2705",
+            source_time_utc=iso,
+            last=price,
+            day_high="15120",
+            day_low="14980",
+            bid1=price,
+            ask1=price,
+            tick_size="5",
+            lower_limit="13500",
+            upper_limit="16500",
+            open="15000",
+        )
+
+    def _p_quote(ts: datetime, price: str, high: str, low: str) -> ReplayQuote:
+        iso = ts.isoformat().replace("+00:00", "Z")
+        return ReplayQuote(
+            contract_id="DCE.p2701",
+            source_time_utc=iso,
+            last=price,
+            day_high=high,
+            day_low=low,
+            bid1=price,
+            ask1=str(int(price) + 2),
+            tick_size="2",
+            lower_limit="9024",
+            upper_limit="10176",
+            open="9600",
+        )
+
+    batches = [
+        (t0, [_ru_quote(t0, "15000"), _p_quote(t0, "9600", "9602", "9598")]),
+        (t1, [_ru_quote(t1, "15100"), _p_quote(t1, "9602", "9604", "9598")]),
+        (t2, [_ru_quote(t2, "15120"), _p_quote(t2, "9610", "9612", "9598")]),
+        (t3, [_ru_quote(t3, "15120"), _p_quote(t3, "9616", "9618", "9598")]),
+    ]
+    feed = SQLiteReplayFeed(batches)
+    runner = MultiSymbolRunner(
+        symbols=[spec_a, spec_b],
         settings=dict(DEFAULT_SETTINGS),
         bridge=bridge,
-        session_window=window,
-        contract_id="DCE.p2701",
-        multiplier="10",
-        active_symbols=2,
-        store=store,
-        all_states=all_states,
+        market_feed=feed,
+        state_path=state_path,
     )
-    # Contract A's UNKNOWN must remain intact and NOT be cleared
+    steps = 0
+    while feed.remaining > 0:
+        runner.step(now=feed.peek_time())
+        steps += 1
+    runner.stop()
+    feed.close()
+
+    # Contract A's UNKNOWN must remain intact and MUST NOT be replayed
     reloaded = store.load()
-    assert reloaded["SHFE.ru2705"].get("pending_order") is not None, "UNKNOWN on ru2705 must be preserved"
-    # Verify contract B was not globally blocked by ru2705's UNKNOWN
-    block_reason = str(new_state_b.get("last_block_reason") or "")
-    assert "ru2705" not in block_reason and "UNCONFIRMED_OPEN" not in block_reason.upper(), (
-        f"unrelated contract DCE.p2701 was blocked by ru2705 UNKNOWN: {block_reason}"
-    )
+    pending_a = reloaded["SHFE.ru2705"].get("pending_order")
+    assert pending_a is not None, "UNKNOWN on ru2705 must be preserved"
+    assert pending_a.get("client_order_id") == "ru2705-unknown-1"
+    ru_orders = [i for i in bridge.submitted_intents if i.contract == "SHFE.ru2705"]
+    p_orders = [i for i in bridge.submitted_intents if i.contract == "DCE.p2701"]
+    assert not ru_orders, f"SHFE.ru2705 UNKNOWN must not replay orders, got {ru_orders}"
+    assert len(p_orders) >= 1, "unrelated contract DCE.p2701 must actually submit an order via runner.step()"
+
     return ScenarioResult(
         scenario_id="FD-07",
         title="单合约 UNKNOWN 局部隔离（不冻结无关合约）",
         status="PASS",
-        duration_steps=1,
+        duration_steps=steps,
         orders_submitted=len(bridge.submitted_intents),
         details={
             "ru2705_unknown_preserved": True,
-            "p2701_exec_ok": exec_res.ok if exec_res is not None else None,
-            "p2701_block_reason": block_reason or None,
+            "ru2705_orders": len(ru_orders),
+            "p2701_orders": len(p_orders),
         },
     )
 
