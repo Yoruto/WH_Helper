@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable
+
+_LOGGER = logging.getLogger(__name__)
 
 _BEIJING = timezone(timedelta(hours=8))
 CURRENT_STATE_SCHEMA_VERSION = 1
@@ -190,9 +195,18 @@ def migrate_state_payload(
 class StateStore:
     """Persist per-contract DSV strategy and pending-order state safely on disk."""
 
-    def __init__(self, path: str | Path, *, backup_count: int = _BACKUP_COUNT) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        backup_count: int = _BACKUP_COUNT,
+        backup_interval_seconds: float = 0.0,
+    ) -> None:
         self.path = Path(path)
         self.backup_count = max(0, int(backup_count))
+        self.backup_interval_seconds = max(0.0, float(backup_interval_seconds))
+        self._last_saved_digest: str | None = None
+        self._last_backup_mono: float = 0.0
 
     def available_backups(self) -> tuple[Path, ...]:
         return _available_backups(self.path)
@@ -273,22 +287,46 @@ class StateStore:
         _ver, normalized = migrate_state_payload(raw, path=self.path)
         return normalized
 
-    def save(self, state_by_symbol: dict[str, dict[str, Any]]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "schema_version": CURRENT_STATE_SCHEMA_VERSION,
-            "updated_at": datetime.now(_BEIJING).isoformat(timespec="seconds"),
-            "symbols": state_by_symbol,
-        }
-        encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+    def save(
+        self,
+        state_by_symbol: dict[str, dict[str, Any]],
+        *,
+        force: bool = False,
+        force_backup: bool = False,
+    ) -> bool:
+        symbols_encoded = json.dumps(state_by_symbol, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(symbols_encoded.encode("utf-8")).hexdigest()
         with _get_path_lock(self.path):
+            if not force and not force_backup and digest == self._last_saved_digest and self.path.is_file():
+                return False
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "schema_version": CURRENT_STATE_SCHEMA_VERSION,
+                "updated_at": datetime.now(_BEIJING).isoformat(timespec="seconds"),
+                "symbols": state_by_symbol,
+            }
+            encoded = json.dumps(payload, ensure_ascii=False, indent=2)
             tmp = self.path.with_name(f"{self.path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
             try:
                 with tmp.open("w", encoding="utf-8") as fh:
                     fh.write(encoded)
                     _fsync_file(fh)
-                _rotate_backup(self.path, backup_count=self.backup_count)
+                now_mono = time.monotonic()
+                should_backup = (
+                    force_backup
+                    or self.backup_interval_seconds <= 0.0
+                    or self._last_backup_mono == 0.0
+                    or (now_mono - self._last_backup_mono) >= self.backup_interval_seconds
+                )
+                if should_backup and self.backup_count > 0 and self.path.is_file():
+                    try:
+                        _rotate_backup(self.path, backup_count=self.backup_count)
+                        self._last_backup_mono = now_mono
+                    except Exception as exc:
+                        _LOGGER.warning("State backup rotation failed for %s: %s", self.path, exc)
                 os.replace(tmp, self.path)
+                self._last_saved_digest = digest
+                return True
             finally:
                 if tmp.exists():
                     try:

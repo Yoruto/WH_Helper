@@ -33,6 +33,7 @@ from contracts import (
     MarketFeed,
     TradingBridge,
     WatchlistSyncResult,
+    build_wh6_terminal_lock_identity,
     configure_runtime_logging,
     infer_log_level_from_message,
     load_build_info,
@@ -116,6 +117,7 @@ class StrategyWorkbench(QMainWindow):
         self.pid = pid
         self._auto_refresh_ms = auto_refresh_ms
         self._custom_bridge = bridge is not None
+        self._wh6_terminal_lock: InstanceLock | None = None
 
         active_bridge: TradingBridge = bridge or create_bridge(
             bridge_name or self.config.get("bridge", "wh6"),
@@ -550,9 +552,15 @@ class StrategyWorkbench(QMainWindow):
             except Exception:
                 pass
 
-    def _record_important_event(self, contract_id: str, text: str) -> None:
+    def _record_important_event(
+        self,
+        contract_id: str,
+        text: str,
+        *,
+        event_type: str | None = None,
+    ) -> None:
         self._workspace_view.append_event(datetime.now(_BEIJING).strftime("%H:%M:%S"), contract_id, text)
-        event_key = text.split(":", 1)[0].strip()[:32] or "event"
+        event_key = (event_type or text.split(":", 1)[0]).strip()[:64] or "event"
         try:
             self._dingtalk.notify(event_key, contract_id, f"[{contract_id}] {text}")
         except Exception:
@@ -1035,6 +1043,22 @@ class StrategyWorkbench(QMainWindow):
             if self._is_interactive_ui(None):
                 QMessageBox.warning(self, "禁止切换", "请先等待策略与后台线程完全退出后再切换 Bridge。")
             return
+        target_bridge_name = bridge_name.strip().lower()
+        acquired_temp_lock: InstanceLock | None = None
+        if target_bridge_name == "wh6" and (self._wh6_terminal_lock is None or not self._wh6_terminal_lock.is_acquired):
+            temp_lock = InstanceLock(
+                self._config_service.state_file_path(bridge_name="wh6"),
+                identity=build_wh6_terminal_lock_identity(),
+            )
+            try:
+                temp_lock.acquire()
+                acquired_temp_lock = temp_lock
+            except InstanceAlreadyRunningError as exc:
+                self._restore_bridge_combo(prev_bridge_name)
+                self.append_log(f"[ERROR] 切换至 WH6 失败: {exc}")
+                if self._is_interactive_ui(None):
+                    QMessageBox.warning(self, "WH6 终端已被占用", str(exc))
+                return
         try:
             self._account_service.switch_bridge(
                 bridge_name,
@@ -1043,10 +1067,17 @@ class StrategyWorkbench(QMainWindow):
                 base_dir=self._config_service.base_dir,
             )
         except Exception as exc:
+            if acquired_temp_lock is not None:
+                acquired_temp_lock.release()
             self._restore_bridge_combo(prev_bridge_name)
             self.append_log(f"[ERROR] 切换 Bridge 失败: {exc}")
             return
-        self._config_service.active_bridge_name = bridge_name.strip().lower()
+        if acquired_temp_lock is not None:
+            self._wh6_terminal_lock = acquired_temp_lock
+        elif target_bridge_name != "wh6" and self._wh6_terminal_lock is not None:
+            self._wh6_terminal_lock.release()
+            self._wh6_terminal_lock = None
+        self._config_service.active_bridge_name = target_bridge_name
         self._latest_snapshot = None
         self._latest_account_report = None
         self._last_account_state = None
@@ -1318,15 +1349,19 @@ class StrategyWorkbench(QMainWindow):
             QMessageBox.warning(self, "延迟退出仍受阻", message)
 
     def _on_engine_bridge_error(self, message: str) -> None:
-        self._record_important_event("系统", f"Bridge 异常暂停/不可用: {message}")
+        self._record_important_event("系统", f"Bridge 异常暂停/不可用: {message}", event_type="bridge_error")
         self._refresh_diagnostics()
 
     def _on_engine_crashed(self, message: str) -> None:
-        self._record_important_event("系统", f"策略引擎异常退出，准备自动恢复: {message}")
+        self._record_important_event("系统", f"策略引擎异常退出，准备自动恢复: {message}", event_type="engine_crash")
         self._refresh_diagnostics()
 
     def _on_engine_restarting(self, attempt: int, _delay_s: float, reason: str) -> None:
-        self._record_important_event("系统", f"正在自动恢复策略引擎 (第 {attempt} 次): {reason}")
+        self._record_important_event(
+            "系统",
+            f"正在自动恢复策略引擎 (第 {attempt} 次): {reason}",
+            event_type="engine_restart",
+        )
         self._refresh_diagnostics()
 
     def start_engine(self, *, interactive: bool | None = None) -> bool:
@@ -1365,7 +1400,11 @@ class StrategyWorkbench(QMainWindow):
         self._set_running_theme(True)
 
         self._engine_ctrl.start_engine(self.config, bridge=self._bridge)
-        self._record_important_event("系统", f"策略引擎已启动 (实单 · 账户 {report.account_id or '--'})")
+        self._record_important_event(
+            "系统",
+            f"策略引擎已启动 (实单 · 账户 {report.account_id or '--'})",
+            event_type="engine_start",
+        )
         self._populate_symbols_table()
         self._refresh_alert_banner()
         return True
@@ -1390,7 +1429,7 @@ class StrategyWorkbench(QMainWindow):
         self._orders_view.set_editing_locked(False)
         self._strategy_view.set_editing_locked(False)
         self._set_running_theme(False)
-        self._record_important_event("系统", "策略引擎已停止")
+        self._record_important_event("系统", "策略引擎已停止", event_type="engine_stop")
         self._load_saved_states()
         self._populate_symbols_table()
         self._refresh_diagnostics()
@@ -1422,12 +1461,12 @@ class StrategyWorkbench(QMainWindow):
             exec_res = ev.get("exec_result")
             if exec_res is not None:
                 msg = f"触发执行: {format_reason_text(reason)} -> {exec_res.status.value} ({exec_res.reason})"
-                self._record_important_event(cid, msg)
+                self._record_important_event(cid, msg, event_type=f"exec:{reason}:{exec_res.status.value}")
                 self.append_log(f"[{cid}] {msg}")
             elif reason in {"PROTECTION_ACTIVATED", "DAY_STOP", "FIRST_MINUTE_JUMP_DAY_STOP"}:
                 if self._last_logged_reason.get(cid) != reason:
                     self._last_logged_reason[cid] = reason
-                    self._record_important_event(cid, format_reason_text(reason))
+                    self._record_important_event(cid, format_reason_text(reason), event_type=f"reason:{reason}")
 
             outcome = ev.get("outcome") or {}
             warns = list(outcome.get("warnings") or (outcome.get("decision") or {}).get("warnings") or [])
@@ -1450,7 +1489,8 @@ class StrategyWorkbench(QMainWindow):
                         )
                         for w in warns
                     ):
-                        self._record_important_event(cid, f"协调告警: {warn_text}")
+                        primary_warn = warns[0].split(":", 1)[0]
+                        self._record_important_event(cid, f"协调告警: {warn_text}", event_type=f"warn:{primary_warn}")
             else:
                 self._latest_warnings.pop(cid, None)
                 self._last_logged_warnings.pop(cid, None)
@@ -1531,14 +1571,28 @@ def launch_workbench(
         symbols_path=symbols_path,
         bridge_name=bridge_name,
     )
-    target_state_file = cfg_svc.state_file_path(bridge_name=bridge_name or cfg_svc.active_bridge_name)
+    active_bridge = (bridge_name or cfg_svc.active_bridge_name).strip().lower()
+    target_state_file = cfg_svc.state_file_path(bridge_name=active_bridge)
     instance_lock = InstanceLock(
         target_state_file,
         app_root_dir=cfg_svc.base_dir,
     )
+    wh6_terminal_lock: InstanceLock | None = (
+        InstanceLock(
+            target_state_file,
+            identity=build_wh6_terminal_lock_identity(),
+        )
+        if active_bridge == "wh6"
+        else None
+    )
     try:
         instance_lock.acquire()
+        if wh6_terminal_lock is not None:
+            wh6_terminal_lock.acquire()
     except InstanceAlreadyRunningError as exc:
+        if wh6_terminal_lock is not None:
+            wh6_terminal_lock.release()
+        instance_lock.release()
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             if sys.stderr is not None:
                 print(f"[WH_Helper] {exc}", file=sys.stderr, flush=True)
@@ -1557,6 +1611,7 @@ def launch_workbench(
             bridge_name=bridge_name,
             pid=pid,
         )
+        win._wh6_terminal_lock = wh6_terminal_lock
         win.show()
         if auto_start:
 
@@ -1573,4 +1628,8 @@ def launch_workbench(
             QTimer.singleShot(800, _auto_prepare_and_start)
         return app.exec()
     finally:
+        if win_lock := getattr(locals().get("win"), "_wh6_terminal_lock", None):
+            win_lock.release()
+        if wh6_terminal_lock is not None:
+            wh6_terminal_lock.release()
         instance_lock.release()

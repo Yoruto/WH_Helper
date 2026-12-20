@@ -196,6 +196,45 @@ class DiagnosticsBundleTests(unittest.TestCase):
                 self.assertEqual(state_summary["symbols_with_pending_order"], 1)
                 self.assertEqual(state_summary["pending_statuses"][0]["status"], "UNKNOWN")
 
+    def test_b08_distinct_event_types_with_same_prefix_not_throttled(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication
+            from workbench import StrategyWorkbench
+        except ImportError:
+            self.skipTest("PySide6 is not installed")
+            return
+
+        from unittest.mock import patch
+        from bridges.mock import MockBridge
+
+        app = QApplication.instance() or QApplication([])
+        cfg_path = Path(__file__).resolve().parents[1] / "config" / "runtime.json"
+        win = StrategyWorkbench(config_path=cfg_path, bridge=MockBridge())
+        try:
+            sent: list[tuple[str, str, str]] = []
+            with patch.object(
+                win._dingtalk,
+                "notify",
+                side_effect=lambda ev, cid, msg: sent.append((ev, cid, msg)) or True,
+            ):
+                win._record_important_event(
+                    "SHFE.ru2705",
+                    "触发执行: 开多 -> SUBMITTED (ok)",
+                    event_type="exec:OPEN_LONG:SUBMITTED",
+                )
+                win._record_important_event(
+                    "SHFE.ru2705",
+                    "触发执行: 止损平仓 -> FILLED (ok)",
+                    event_type="exec:STOP_LOSS:FILLED",
+                )
+            self.assertEqual([x[0] for x in sent], ["exec:OPEN_LONG:SUBMITTED", "exec:STOP_LOSS:FILLED"])
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

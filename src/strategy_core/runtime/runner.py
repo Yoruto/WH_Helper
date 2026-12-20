@@ -815,7 +815,7 @@ class MultiSymbolRunner:
         self.check_execution_allowed = check_execution_allowed
         self.symbols_by_contract = {resolve_contract_id(s): s for s in symbols}
         self.aggregators = {cid: BarAggregator() for cid in self.symbols_by_contract}
-        self.store = StateStore(state_path)
+        self.store = StateStore(state_path, backup_interval_seconds=300.0)
         self.state_by_symbol = self.store.load()
         for cid in self.symbols_by_contract:
             self.state_by_symbol.setdefault(cid, default_symbol_state())
@@ -1310,7 +1310,7 @@ class MultiSymbolRunner:
         self._sync_bridge_reconciliation_state(resolved_contracts)
 
         try:
-            _save_state_with_short_retry(self.store, self.state_by_symbol)
+            _save_state_with_short_retry(self.store, self.state_by_symbol, force=False)
             for st in self.state_by_symbol.values():
                 if isinstance(st, dict):
                     st.pop("persist_error", None)
@@ -1328,5 +1328,5 @@ class MultiSymbolRunner:
         return events
 
     def stop(self) -> None:
-        self.store.save(self.state_by_symbol)
+        self.store.save(self.state_by_symbol, force=True, force_backup=True)
         self.client.close()

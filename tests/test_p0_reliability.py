@@ -197,6 +197,61 @@ class LoggingSetupTests(unittest.TestCase):
             loaded = store.load()
             self.assertIn("rb2510", loaded)
 
+    def test_b05_wh6_terminal_fixed_lock_blocks_copied_dir(self) -> None:
+        from contracts import build_wh6_terminal_lock_identity
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            lock_dir = Path(tmp1) / "shared_locks"
+            id1 = build_wh6_terminal_lock_identity(lock_dir=lock_dir)
+            id2 = build_wh6_terminal_lock_identity(lock_dir=lock_dir)
+            self.assertEqual(id1.mutex_name, id2.mutex_name)
+
+            # Even from two completely different app roots/state files, WH6 fixed lock prevents dual writers
+            l1 = InstanceLock(Path(tmp1) / "state.json", identity=id1)
+            l2 = InstanceLock(Path(tmp2) / "state.json", identity=id2)
+            l1.acquire()
+            try:
+                with self.assertRaises(InstanceAlreadyRunningError):
+                    l2.acquire()
+                # Isolated mock lock is unaffected
+                mock_lock = InstanceLock(Path(tmp2) / "mock_state.json", app_root_dir=tmp2)
+                mock_lock.acquire()
+                mock_lock.release()
+            finally:
+                l1.release()
+
+            l2.acquire()
+            l2.release()
+
+    def test_b06_dirty_skip_backup_interval_and_backup_failure_non_blocking(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            store = StateStore(path, backup_count=3, backup_interval_seconds=300.0)
+            st = default_symbol_state()
+            st["daily_orders_count"] = 1
+
+            self.assertTrue(store.save({"rb2510": st}))
+            # Unchanged payload must skip disk write when force=False
+            self.assertFalse(store.save({"rb2510": dict(st)}))
+
+            # Changing state writes primary file, but throttles backup rotation within 300s
+            st["daily_orders_count"] = 2
+            self.assertTrue(store.save({"rb2510": st}))
+            self.assertEqual(len(store.available_backups()), 1)
+
+            # force_backup=True rotates backup immediately
+            st["daily_orders_count"] = 3
+            self.assertTrue(store.save({"rb2510": st}, force_backup=True))
+            self.assertEqual(len(store.available_backups()), 2)
+
+            # Backup rotation failure must NOT prevent saving primary state file
+            st["daily_orders_count"] = 4
+            with patch("strategy_core.state.store._rotate_backup", side_effect=OSError("disk locked")):
+                self.assertTrue(store.save({"rb2510": st}, force=True, force_backup=True))
+            self.assertEqual(store.load()["rb2510"]["daily_orders_count"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

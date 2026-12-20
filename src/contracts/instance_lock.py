@@ -10,10 +10,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 _BEIJING = timezone(timedelta(hours=8))
 _ERROR_ALREADY_EXISTS = 183
+_WH6_TERMINAL_MUTEX_NAME = "Local\\WH_Helper_WH6_Terminal"
 
 
 class InstanceAlreadyRunningError(RuntimeError):
@@ -94,6 +96,21 @@ def _remove_holder_meta(meta_path: Path) -> None:
         pass
 
 
+def build_wh6_terminal_lock_identity(
+    *,
+    lock_dir: str | Path | None = None,
+) -> LockIdentity:
+    """Derive a session-wide fixed lock identity for the shared WH6 simulation terminal."""
+    base = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
+    target = base / "wh6_terminal"
+    return LockIdentity(
+        key="wh6_terminal",
+        mutex_name=_WH6_TERMINAL_MUTEX_NAME,
+        target_path=target,
+        meta_path=base / "wh_helper_wh6_terminal.meta",
+    )
+
+
 class InstanceLock:
     """OS-backed single-instance lock (Win32 named mutex on Windows, file lock elsewhere).
 
@@ -107,11 +124,16 @@ class InstanceLock:
         *,
         app_root_dir: str | Path | None = None,
         lock_dir: str | Path | None = None,
+        identity: LockIdentity | None = None,
     ) -> None:
-        self.identity = build_lock_identity(
-            state_file,
-            app_root_dir=app_root_dir,
-            lock_dir=lock_dir,
+        self.identity = (
+            identity
+            if identity is not None
+            else build_lock_identity(
+                state_file,
+                app_root_dir=app_root_dir,
+                lock_dir=lock_dir,
+            )
         )
         self._mutex_handle: Any = None
         self._lock_fh: Any = None
@@ -134,6 +156,12 @@ class InstanceLock:
     def _raise_busy(self) -> None:
         holder = _read_holder_meta(self.identity.meta_path)
         pid_hint = f" (PID={holder['pid']})" if holder.get("pid") else ""
+        if self.identity.key == "wh6_terminal":
+            raise InstanceAlreadyRunningError(
+                f"已有 WH_Helper 实例正在占用 WH6 模拟终端{pid_hint}",
+                lock_key=self.identity.key,
+                holder_info=holder,
+            )
         raise InstanceAlreadyRunningError(
             f"已有 WH_Helper 实例正在使用同一状态文件: {self.identity.target_path}{pid_hint}",
             lock_key=self.identity.key,

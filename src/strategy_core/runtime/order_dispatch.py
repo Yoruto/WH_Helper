@@ -237,6 +237,7 @@ def _save_state_with_short_retry(
     store: StateStore,
     all_states: dict[str, dict[str, Any]],
     *,
+    force: bool = True,
     max_attempts: int = 3,
     retry_delay: float = 0.015,
 ) -> None:
@@ -244,7 +245,10 @@ def _save_state_with_short_retry(
     last_exc: Exception | None = None
     for attempt in range(max(1, int(max_attempts))):
         try:
-            store.save(all_states)
+            if isinstance(store, StateStore):
+                store.save(all_states, force=force)
+            else:
+                store.save(all_states)
             return
         except Exception as exc:
             last_exc = exc

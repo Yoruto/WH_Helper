@@ -6,6 +6,7 @@ from contracts.instance_lock import (
     InstanceLock,
     LockIdentity,
     build_lock_identity,
+    build_wh6_terminal_lock_identity,
 )
 from contracts.logging_setup import (
     close_runtime_logging,
@@ -84,6 +85,7 @@ __all__ = [
     "app_root",
     "bundle_root",
     "build_lock_identity",
+    "build_wh6_terminal_lock_identity",
     "close_runtime_logging",
     "configure_runtime_logging",
     "default_config_path",
