@@ -227,6 +227,7 @@ def reconcile_symbol_state(
         pending = None
 
     if pending is not None and account.orders is None:
+        pending["sync_missing"] = True
         warnings.append(f"ORDERS_UNAVAILABLE:{contract_id}")
     elif pending is not None and account.orders is not None:
         was_uncertain = str(pending.get("status") or "").upper() == "UNKNOWN" or str(
@@ -288,7 +289,10 @@ def reconcile_symbol_state(
                 if pending.get("send_state") in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}:
                     warnings.append(f"PENDING_UNCONFIRMED:{cid or contract_id}")
 
-        if order is not None:
+        if order is None:
+            pending["sync_missing"] = True
+        else:
+            pending["sync_missing"] = False
             pending["order_id"] = order.order_id
             pending["native_id"] = order.order_id
             pending["status"] = order.status.value

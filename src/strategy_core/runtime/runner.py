@@ -218,7 +218,8 @@ def run_once(
 
     pending = state.get("pending_order")
     if pending is not None:
-        risk = order_risk(pending)
+        sync_missing = bool(pending.get("sync_missing", False)) or account is None or account.orders is None
+        risk = order_risk(pending, sync_missing=sync_missing)
         if risk.execution_resolved:
             state["pending_order"] = None
         else:
@@ -232,9 +233,7 @@ def run_once(
                 CancelStatus.SEND_POSSIBLE.value,
                 CancelStatus.UNKNOWN.value,
             }
-            can_cancel = not cancel_uncertain and (
-                risk.cancel_capability == CancelCapability.READY.value or risk.cancel_retry_eligible
-            )
+            can_cancel = risk.cancel_capability == CancelCapability.READY.value or risk.cancel_retry_eligible
             if (
                 order_id
                 and age_sec >= ttl_sec

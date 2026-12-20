@@ -527,6 +527,140 @@ class V01AutoRecoveryTests(unittest.TestCase):
         self.assertTrue(mgr.state.healthy)
         self.assertFalse(mgr.state.snapshot_pending)
 
+    def test_b03_cancel_unknown_retries_only_when_alive_order_confirmed_in_fresh_snapshot(self) -> None:
+        import time
+        from contracts import ExecutionResult
+        from strategy_core.execution.types import BrokerOrderState, CancelStatus, SendState
+        from strategy_core.runtime.runner import run_once
+
+        class _CancelTrackingBridge:
+            def __init__(self) -> None:
+                self.canceled: list[str] = []
+
+            def cancel_order(self, order_id: str) -> ExecutionResult:
+                self.canceled.append(order_id)
+                return ExecutionResult(
+                    ok=True,
+                    status=OrderStatus.CANCELED,
+                    order_id=order_id,
+                    reason="CANCELED",
+                )
+
+        def _base_state(cancel_status: str) -> dict:
+            st = default_symbol_state()
+            st["trading_day"] = "2026-12-18"
+            st["pending_order"] = {
+                "client_order_id": "cid-b03",
+                "order_id": "ORD-B03",
+                "native_id": "ORD-B03",
+                "effect": "OPEN",
+                "direction": "LONG",
+                "quantity": 1,
+                "original_qty": 1,
+                "filled_qty": 0,
+                "status": "SUBMITTED",
+                "send_state": SendState.NATIVE_SEEN.value,
+                "broker_state": BrokerOrderState.ALIVE.value,
+                "cancel_status": cancel_status,
+                "cancel_attempts": 1,
+                "last_cancel_at": time.time() - 30.0,
+                "submitted_at": time.time() - 120.0,
+                "trading_day": "2026-12-18",
+            }
+            return st
+
+        from strategy_core.scheduling import SessionWindow
+
+        spec = {"contract_id": "SHFE.ru2705", "tick_size": "5", "multiplier": "10", "enabled": True}
+        frame = {
+            "time": "2026-12-18T02:00:00Z",
+            "wall_time": "2026-12-18T02:00:00Z",
+            "last": "15000",
+            "open": "15000",
+            "high": "15005",
+            "low": "14995",
+        }
+        window = SessionWindow(
+            trading_day="2026-12-18",
+            session_open="2026-12-18T01:00:00Z",
+            session_close="2026-12-18T03:30:00Z",
+            is_opening_session=True,
+            force_close_at_end=False,
+        )
+        settings = {"pending_cancel_seconds": 10.0}
+
+        # 1) orders unreadable (None) -> sync_missing=True -> must NOT retry cancel
+        st1 = _base_state(CancelStatus.UNKNOWN.value)
+        br1 = _CancelTrackingBridge()
+        snap_unreadable = AccountSnapshot(captured_at="2026-12-18T10:00:00+08:00", positions=[], orders=None)
+        run_once(
+            state=st1,
+            snapshot=None,
+            account=snap_unreadable,
+            frame=frame,
+            spec=spec,
+            settings=settings,
+            bridge=br1,
+            session_window=window,
+        )
+        self.assertEqual(br1.canceled, [])
+
+        # 2) orders readable, order missing -> sync_missing=True -> must NOT retry cancel
+        st2 = _base_state(CancelStatus.UNKNOWN.value)
+        br2 = _CancelTrackingBridge()
+        snap_empty = AccountSnapshot(captured_at="2026-12-18T10:00:00+08:00", positions=[], orders=[])
+        run_once(
+            state=st2,
+            snapshot=None,
+            account=snap_empty,
+            frame=frame,
+            spec=spec,
+            settings=settings,
+            bridge=br2,
+            session_window=window,
+        )
+        self.assertEqual(br2.canceled, [])
+
+        # 3) cancel_status == SEND_POSSIBLE -> even if ALIVE, must NOT retry cancel
+        alive_order = Order(
+            order_id="ORD-B03",
+            contract="SHFE.ru2705",
+            side="BUY",
+            offset="OPEN",
+            quantity=1,
+            filled_quantity=0,
+            status=OrderStatus.SUBMITTED,
+        )
+        snap_alive = AccountSnapshot(captured_at="2026-12-18T10:00:00+08:00", positions=[], orders=[alive_order])
+        st3 = _base_state(CancelStatus.SEND_POSSIBLE.value)
+        br3 = _CancelTrackingBridge()
+        run_once(
+            state=st3,
+            snapshot=None,
+            account=snap_alive,
+            frame=frame,
+            spec=spec,
+            settings=settings,
+            bridge=br3,
+            session_window=window,
+        )
+        self.assertEqual(br3.canceled, [])
+
+        # 4) cancel_status == UNKNOWN + fresh snapshot confirms same order ALIVE -> MUST retry cancel
+        st4 = _base_state(CancelStatus.UNKNOWN.value)
+        br4 = _CancelTrackingBridge()
+        run_once(
+            state=st4,
+            snapshot=None,
+            account=snap_alive,
+            frame=frame,
+            spec=spec,
+            settings=settings,
+            bridge=br4,
+            session_window=window,
+        )
+        self.assertEqual(br4.canceled, ["ORD-B03"])
+
 
 if __name__ == "__main__":
     unittest.main()
