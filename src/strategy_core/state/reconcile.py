@@ -461,7 +461,44 @@ UNCONFIRMED_PENDING_TTL_SECONDS = 8.0
 CALL_RETURNED_OPEN_TTL_SECONDS = 30.0
 TTL_OPEN_COOLDOWN_SECONDS = 60.0
 TTL_REDUCE_COOLDOWN_SECONDS = 8.0
+TTL_ABSENT_CONFIRM_SNAPSHOTS = 2
 _MAX_EXPIRED_PENDING = 20
+
+
+def _has_matching_trade_for_pending(
+    account: AccountSnapshot,
+    pending: dict[str, Any],
+    *,
+    target: str,
+) -> bool:
+    """Return True when a complete trades snapshot shows a matching new trade for pending.
+
+    When trades are unavailable (e.g. WH6 account window is on the positions tab so 2412
+    is hidden with no headers), return False so TTL expiry is not permanently frozen.
+    """
+    if not is_trades_complete(account) or not account.trades:
+        return False
+    baseline_ids = pending.get("baseline_order_ids")
+    if not isinstance(baseline_ids, (list, tuple, set)):
+        return False
+    known_before = {str(x).strip() for x in baseline_ids if str(x).strip()}
+    p_eff = str(pending.get("effect") or "").upper()
+    p_dir = str(pending.get("direction") or "").upper()
+    exp_side = ("BUY" if p_dir == "LONG" else "SELL") if p_eff == "OPEN" else ("SELL" if p_dir == "LONG" else "BUY")
+    for trd in account.trades:
+        if _normalize_contract(trd.contract) != target:
+            continue
+        if trd.side != exp_side:
+            continue
+        if not ((p_eff == "OPEN" and trd.offset == "OPEN") or (p_eff == "REDUCE" and trd.offset != "OPEN")):
+            continue
+        if int(trd.quantity or 0) <= 0:
+            continue
+        trd_oid = (trd.order_id or "").strip()
+        if trd_oid and trd_oid in known_before:
+            continue
+        return True
+    return False
 
 
 def _match_order_to_pending(
@@ -622,6 +659,9 @@ def reconcile_symbol_state(
     # Independent broker trade sync runs even if positions table is temporarily unavailable.
     warnings.extend(sync_account_trades(symbol_state, contract_id, account, trading_day=trading_day))
     if not is_positions_complete(account):
+        pending_tmp = symbol_state.get("pending_order")
+        if isinstance(pending_tmp, dict):
+            pending_tmp["ttl_absent_confirm_count"] = 0
         warnings.insert(0, "POSITIONS_UNAVAILABLE")
         return warnings
     assert account.positions is not None
@@ -719,6 +759,7 @@ def reconcile_symbol_state(
 
     if pending is not None and not orders_complete:
         pending["sync_missing"] = True
+        pending["ttl_absent_confirm_count"] = 0
         warnings.append(f"ORDERS_UNAVAILABLE:{contract_id}")
     elif pending is not None and account.orders is not None:
         eff_now = float(time.time() if now_ts is None else now_ts)
@@ -730,6 +771,7 @@ def reconcile_symbol_state(
         order, ambig_count = _match_order_to_pending(account.orders, pending, target=target, trading_day=trading_day)
         if order is None and ambig_count > 1:
             pending["send_state"] = SendState.UNKNOWN.value
+            pending["ttl_absent_confirm_count"] = 0
             warnings.append(f"PENDING_AMBIGUOUS:{contract_id}:{ambig_count}")
         if order is None:
             pending["sync_missing"] = True
@@ -744,19 +786,34 @@ def reconcile_symbol_state(
                 has_timestamp = False
                 submitted_at = eff_now
             same_dir_pos_present = any(p.direction == p_dir and p.total_qty > 0 for p in matching_pos)
-            can_ttl_expire = (
+            matching_trade_seen = _has_matching_trade_for_pending(account, pending, target=target)
+            if matching_trade_seen:
+                warnings.append(f"PENDING_TRADE_SEEN_BLOCK_TTL:{cid or contract_id}")
+            absent_confirm_eligible = (
                 not oid
-                and has_timestamp
                 and orders_complete
                 and is_positions_complete(account)
                 and ambig_count == 0
+                and not matching_trade_seen
                 and p_send_state
                 in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value, SendState.CALL_RETURNED.value}
                 and not (p_eff == "OPEN" and symbol_state.get("position") is None and same_dir_pos_present)
+            )
+            if absent_confirm_eligible:
+                absent_confirm = int(pending.get("ttl_absent_confirm_count") or 0) + 1
+                pending["ttl_absent_confirm_count"] = absent_confirm
+            else:
+                absent_confirm = 0
+                pending["ttl_absent_confirm_count"] = 0
+            can_ttl_expire = (
+                absent_confirm_eligible
+                and has_timestamp
+                and absent_confirm >= TTL_ABSENT_CONFIRM_SNAPSHOTS
                 and (eff_now - submitted_at) >= _pending_ttl_seconds(pending)
             )
             if can_ttl_expire:
                 archived = dict(pending)
+                archived.pop("ttl_absent_confirm_count", None)
                 archived["local_ttl_expiry"] = True
                 archived["expired_at"] = eff_now
                 archived["sync_missing"] = True
@@ -783,6 +840,7 @@ def reconcile_symbol_state(
                 if p_send_state in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}:
                     warnings.append(f"PENDING_UNCONFIRMED:{cid or contract_id}")
         else:
+            pending["ttl_absent_confirm_count"] = 0
             pending["sync_missing"] = False
             pending["order_id"] = order.order_id
             pending["native_id"] = order.order_id

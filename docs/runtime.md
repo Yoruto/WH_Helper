@@ -72,12 +72,18 @@
 | 已部分成交仍活动 | 按累计量幂等同步，保留剩余责任与已成交持仓保护 |
 | 已全部成交 / 已撤销 / 已拒绝 | 先同步真实成交与持仓变化，再结束对应 `pending_order` |
 | 有可靠证据明确未发送 | 自动清理该 `pending_order`，后续按最新策略条件重新评估 |
-| 无 `order_id` 未确认委托在完整快照下超时不可见 | 满足 `not oid`、无歧义、无新增同向孤立持仓（对 `OPEN`）且达到短 TTL（未确认/`REDUCE` `8s`，`CALL_RETURNED OPEN` `30s`）时，以 `local_ttl_expiry=True` 归档并进入防重冷却（`OPEN` `60s` / `REDUCE` `8s`）；**严禁伪造 `DEFINITELY_NOT_SENT`** |
+| 无 `order_id` 未确认委托在完整快照下超时不可见 | 满足 `not oid`、无歧义、无新增同向孤立持仓（对 `OPEN`）、（若成交表可读且含 `baseline_order_ids`）无匹配新成交、**连续 2 次完整快照确认**（防登录后短暂空表假阳性；`2412` 隐藏未读时不永久阻塞）且达到短 TTL（未确认/`REDUCE` `8s`，`CALL_RETURNED OPEN` `30s`）时，以 `local_ttl_expiry=True` 归档并进入防重冷却（`OPEN` `60s` / `REDUCE` `8s`）；**严禁伪造 `DEFINITELY_NOT_SENT`** |
 | 已绑定真实 `order_id` 但暂未查到 / 查询不完整 / 多候选歧义 | 保留 `pending_order` / `UNKNOWN`，持续自动查询；**不得 TTL 释放** |
 | 归档后出现迟到委托或成交 | 立即撤销 `local_ttl_expiry` 并重绑（`PENDING_LATE_REBOUND`），按增量成交幂等更新；对迟到 `OPEN` 置 `day_stop=True`（禁追开，保留止损/止盈/强平保护） |
 
-- **目标持仓 vs 事实持仓收敛（`CONVERGE_EXCESS_POS`）**：基于 WH6 仅支持单账号登录且本工程无人工开仓（仅可能人工介入平仓）的约束，在策略运行（允许执行、非休盘、无在途 `pending_order`）且快照完整时，若某合约事实持仓相对于策略目标持仓存在孤立多余仓位或反向仓位，自动发起 `CONVERGE_EXCESS_POS` 收敛平仓；策略停止时零发单。
-- **尾盘强平优先调度**：`MultiSymbolRunner.step()` 将处于 `SCHEDULED_CLOSE` 窗口的持仓合约置于 `due_contracts` 队首，避免被常规 Tick 处理饥饿；同时将存在多余/反向事实持仓的受管合约纳入无 Tick 周期调度。
+- **目标持仓 vs 事实持仓分离收敛（`CONVERGE_EXCESS_POS`）**：策略持仓显式分离 `target_max_qty`（策略允许持有上限，人工平仓后自动缩减且绝不自动补仓）与 `actual_qty`（账户事实持仓，绝不放大 `target_max_qty`；`StateStore` 加载旧状态时自动将 `owned` 迁移为 `target_max_qty` + `actual_qty`）。在策略运行（允许执行、非休盘）且持仓/委托表完整时：
+  - 反向/孤立持仓扣除活动平仓预留后自动收敛；
+  - 同方向超额持仓（`actual_qty > target_max_qty`）须无在途 `OPEN` 委托且连续 2 次完整快照确认后自动收敛（策略停止时零发单）。
+- **独立活动委托与成交同步（`ebbe2a2`）**：
+  - 账户级所有活动 `OPEN` 委托（含无本地归属 `pending_order`）均计入占用与风险预留，新开仓前发现同合约活动 `OPEN` 直接阻断（`ACTIVE_OPEN_ORDER_EXISTS`）；策略运行时对受管理合约的无归属活动 `OPEN` 委托按写盘边界与次数上限自动撤单（停止或 `STATE_PERSIST_DIRTY` 时严格返回 `EXECUTION_STOPPED:*`）。
+  - 部分成交 `OPEN` 在持有实际仓位时仍实时评估尾盘强平与 `protect()`；触发退出立即先撤剩余活动 `OPEN`（`PENDING_EXIT_CANCEL_OPEN`），确认终态后立即平仓。
+  - 真实成交仅在具有稳定唯一 `trade_id`（过滤 `wh6-trd-*` 行号回退；WH6 实测对应 `2412` 表 `主场号`）时独立幂等导入，并与 `ord-{order_id}` 合成键双向防双重记账。
+- **M6 调度顺序与周期账户同步**：`MultiSymbolRunner.step()` 复用 `_pending_reconcile_interval`（默认 `2.0s`），无新 Tick 且空仓时仍周期性同步账户快照；读失败时保留上次有效快照仅作 `stale=True, *_complete=False` 参考（禁用新开仓）并指数退避 `2s → 4s → 8s → 15s`（`E_WH6_ACCOUNT_MISMATCH` 仍硬阻断）。执行顺序严格为：**尾盘强平（无 Tick → 有 Tick） → 已有持仓保护/退出/活动委托/收敛（有 Tick → 无 Tick `due_contracts`） → 空仓新开仓候选**。
 - **局部限制而非全局冻结**：存在 `UNKNOWN` 开仓委托的合约按最大可能剩余占用计入风控并限制冲突动作；无关合约在账户身份、必要数据与风险额度明确时继续正常执行。
 - **Bridge 与 Core 恢复同步**：Core 完成协调后通知 Bridge 自动清除对应恢复标记，无需用户点击二次确认或重启软件。
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
-from typing import Any
+import time
+from typing import Any, Sequence
 
 import comtypes
 import comtypes.client
+import win32api
 import win32con
 import win32gui
 
@@ -163,22 +166,96 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
                 pass
         elif aid == pos_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
-            result["positions"] = rows
-            result["positions_complete"] = complete
+            if complete or not result["positions_complete"]:
+                result["positions"] = rows
+                result["positions_complete"] = complete
         elif aid == ord_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
-            result["orders"] = rows
-            result["orders_complete"] = complete
+            # WH6 ACCOUNT_WINDOW exposes two aid=2411 SysListView32 controls (hidden sub-dialog + main list);
+            # never let a headerless hidden copy overwrite a complete table.
+            if complete or not result["orders_complete"]:
+                result["orders"] = rows
+                result["orders_complete"] = complete
         elif aid == trd_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
-            result["trades"] = rows
-            result["trades_complete"] = complete
+            if complete or not result["trades_complete"]:
+                result["trades"] = rows
+                result["trades_complete"] = complete
 
         children = el.GetCachedChildren()
         if children:
             for idx in range(children.Length - 1, -1, -1):
                 stack.append(children.GetElement(idx))
     return result
+
+
+def parse_orders_filter_menu_items(items: Sequence[tuple[str, bool]]) -> str | None:
+    """Map WH6 2411 context-menu ``(text, checked)`` pairs to ``ALL``/``CANCELABLE``/``CANCELED`` or None."""
+    for text, checked in items:
+        if not checked:
+            continue
+        label = (text or "").strip()
+        if label == "显示全部":
+            return "ALL"
+        if label == "显示可撤":
+            return "CANCELABLE"
+        if label == "显示已撤":
+            return "CANCELED"
+    return None
+
+
+def probe_orders_filter_mode(orders_hwnd: int, *, acct_hwnd: int | None = None) -> str | None:
+    """Read-only on-demand probe of WH6 2411 filter checkmark via Win32 MN_GETHMENU (no periodic polling)."""
+    if not orders_hwnd or not win32gui.IsWindow(orders_hwnd) or not win32gui.IsWindowVisible(orders_hwnd):
+        return None
+    left, top, right, bottom = win32gui.GetWindowRect(orders_hwnd)
+    if right - left < 80 or bottom - top < 80:
+        return None
+    # Target the list body well away from the horizontal scrollbar at the bottom edge.
+    rx = min(right - 40, left + 150)
+    ry = min(bottom - 50, top + 120)
+    fg = acct_hwnd or win32gui.GetParent(orders_hwnd)
+    menu_opened = False
+    try:
+        if fg:
+            try:
+                win32gui.SetForegroundWindow(fg)
+            except Exception:
+                pass
+            time.sleep(0.05)
+        win32api.SetCursorPos((rx, ry))
+        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, rx, ry, 0, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, rx, ry, 0, 0)
+        menu_opened = True
+        time.sleep(0.25)
+        menu_hwnd = win32gui.FindWindow("#32768", None)
+        if not menu_hwnd:
+            return None
+        # MN_GETHMENU = 0x01E1
+        hmenu = win32api.SendMessage(menu_hwnd, 0x01E1, 0, 0)
+        if not hmenu:
+            return None
+        user32 = ctypes.windll.user32
+        count = win32gui.GetMenuItemCount(hmenu)
+        items: list[tuple[str, bool]] = []
+        for idx in range(count):
+            state = win32gui.GetMenuState(hmenu, idx, win32con.MF_BYPOSITION)
+            checked = bool(state & win32con.MF_CHECKED)
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetMenuStringW(hmenu, idx, buf, 256, win32con.MF_BYPOSITION)
+            if buf.value:
+                items.append((buf.value, checked))
+        return parse_orders_filter_menu_items(items)
+    except Exception:
+        return None
+    finally:
+        if menu_opened:
+            try:
+                win32api.keybd_event(win32con.VK_ESCAPE, 0, 0, 0)
+                win32api.keybd_event(win32con.VK_ESCAPE, 0, win32con.KEYEVENTF_KEYUP, 0)
+                time.sleep(0.05)
+            except Exception:
+                pass
 
 
 def read_account_snapshot(

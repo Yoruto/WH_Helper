@@ -104,6 +104,67 @@ class WH6BridgeMappingTests(unittest.TestCase):
         self.assertEqual(trades[0].contract, "CFFEX.IF2612")
         self.assertEqual(trades[0].quantity, 1)
 
+    def test_normalize_wh6_live_2412_trade_columns_and_filter_menu_parser(self) -> None:
+        from bridges.wh6.reader import parse_orders_filter_menu_items
+
+        rev = {"al2702": "SHFE.al2702"}
+        live_rows = [
+            {
+                "时间": "23:46:08",
+                "品种": "沪铝",
+                "合约": "al2702",
+                "买卖": "买",
+                "开平": "开",
+                "成交价": "19165",
+                "成交量": "1",
+                "流水": "",
+                "平仓盈亏(逐笔)": "",
+                "平仓盈亏(盯市)": "",
+                "手续费": "3.00",
+                "投保": "投机",
+                "合同号": "2L3S264537",
+                "主场号": "C1432900",
+            },
+            {
+                "时间": "23:46:09",
+                "品种": "沪铝",
+                "合约": "al2702",
+                "买卖": "买",
+                "开平": "开",
+                "成交价": "19165.5",
+                "成交量": "2",
+                "流水": "",
+                "平仓盈亏(逐笔)": "",
+                "平仓盈亏(盯市)": "",
+                "手续费": "6.00",
+                "投保": "投机",
+                "合同号": "2L3S264537",
+                "主场号": "C1432910",
+            },
+        ]
+        trades = normalize_wh6_trades(live_rows, reverse_map=rev)
+        assert trades is not None
+        self.assertEqual(len(trades), 2)
+        self.assertEqual([t.trade_id for t in trades], ["C1432900", "C1432910"])
+        self.assertEqual([t.order_id for t in trades], ["2L3S264537", "2L3S264537"])
+        self.assertEqual([t.quantity for t in trades], [1, 2])
+        self.assertEqual([t.price for t in trades], [Decimal("19165"), Decimal("19165.5")])
+        self.assertEqual(trades[0].contract, "SHFE.al2702")
+
+        self.assertEqual(
+            parse_orders_filter_menu_items([("显示全部", True), ("显示可撤", False), ("显示已撤", False)]),
+            "ALL",
+        )
+        self.assertEqual(
+            parse_orders_filter_menu_items([("显示全部", False), ("显示可撤", True), ("显示已撤", False)]),
+            "CANCELABLE",
+        )
+        self.assertEqual(
+            parse_orders_filter_menu_items([("显示全部", False), ("显示可撤", False), ("显示已撤", True)]),
+            "CANCELED",
+        )
+        self.assertIsNone(parse_orders_filter_menu_items([("刷新", False), ("导出文件", False)]))
+
     def test_bridge_serializes_concurrent_ui_operations(self) -> None:
         import threading
         import time

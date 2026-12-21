@@ -170,6 +170,11 @@ class TTLExpiryAndConvergenceTests(unittest.TestCase):
             "target": {"direction": "LONG", "quantity": 1, "theory": "787.62", "stop": "0.3", "profit": "0.4"},
         }
         reconcile_symbol_state(
+            st, "SHFE.au2702", _acct(), trading_day="2026-12-21", now_ts=t0 + UNCONFIRMED_PENDING_TTL_SECONDS + 1.0
+        )
+        # M5: requires 2 consecutive complete snapshots before TTL expiry
+        self.assertIsNotNone(st["pending_order"])
+        reconcile_symbol_state(
             st, "SHFE.au2702", _acct(), trading_day="2026-12-21", now_ts=t0 + UNCONFIRMED_PENDING_TTL_SECONDS + 2.0
         )
         self.assertIsNone(st["pending_order"])
@@ -332,6 +337,101 @@ class TTLExpiryAndConvergenceTests(unittest.TestCase):
             self.assertEqual(events[0]["outcome"]["decision"]["reason"], "SCHEDULED_CLOSE")
             self.assertIsNotNone(events[0]["exec_result"])
             self.assertTrue(events[0]["exec_result"].ok)
+
+    def test_m5_ttl_requires_two_consecutive_complete_snapshots_and_checks_available_trades(self) -> None:
+        from contracts import Trade
+
+        t0 = 1_797_823_825.0
+
+        def _make_pending() -> dict:
+            return {
+                "client_order_id": "cli-m5-1",
+                "order_id": None,
+                "contract_id": "SHFE.au2702",
+                "effect": "OPEN",
+                "direction": "LONG",
+                "native_offset": "OPEN",
+                "original_qty": 1,
+                "price_type": "LIMIT",
+                "limit_price": "789.92",
+                "send_state": "UNKNOWN",
+                "broker_state": "NOT_SEEN",
+                "status": "UNKNOWN",
+                "submitted_at": t0,
+                "trading_day": "2026-12-21",
+                "baseline_order_ids": ["ORD-OLD-1"],
+            }
+
+        # 1) Single snapshot past TTL does NOT expire; incomplete snapshot resets counter; 2 consecutive expire
+        st = default_symbol_state()
+        st["pending_order"] = _make_pending()
+        complete_no_trades = AccountSnapshot(
+            captured_at="2026-12-21T13:37:00+08:00",
+            equity=Decimal("1000000"),
+            available=Decimal("900000"),
+            risk_ratio=Decimal("0.10"),
+            positions=[],
+            orders=[],
+            trades=None,
+            extra={"positions_complete": True, "orders_complete": True, "trades_complete": False, "stale": False},
+        )
+        incomplete = AccountSnapshot(
+            captured_at="2026-12-21T13:37:02+08:00",
+            equity=Decimal("1000000"),
+            available=Decimal("900000"),
+            risk_ratio=Decimal("0.10"),
+            positions=[],
+            orders=[],
+            trades=None,
+            extra={"positions_complete": True, "orders_complete": False, "trades_complete": False, "stale": False},
+        )
+        reconcile_symbol_state(st, "SHFE.au2702", complete_no_trades, trading_day="2026-12-21", now_ts=t0 + 20.0)
+        self.assertIsNotNone(st["pending_order"])
+        self.assertEqual(st["pending_order"]["ttl_absent_confirm_count"], 1)
+
+        reconcile_symbol_state(st, "SHFE.au2702", incomplete, trading_day="2026-12-21", now_ts=t0 + 21.0)
+        self.assertEqual(st["pending_order"]["ttl_absent_confirm_count"], 0)
+
+        # Hidden trades (WH6 positions tab) must NOT permanently block TTL expiry across 2 complete snapshots
+        reconcile_symbol_state(st, "SHFE.au2702", complete_no_trades, trading_day="2026-12-21", now_ts=t0 + 22.0)
+        self.assertIsNotNone(st["pending_order"])
+        self.assertEqual(st["pending_order"]["ttl_absent_confirm_count"], 1)
+        warns = reconcile_symbol_state(
+            st, "SHFE.au2702", complete_no_trades, trading_day="2026-12-21", now_ts=t0 + 24.0
+        )
+        self.assertIsNone(st["pending_order"])
+        self.assertTrue(any(w.startswith("PENDING_TTL_EXPIRED:") for w in warns))
+
+        # 2) When trades IS complete and shows a new matching trade (not in baseline_order_ids), block TTL expiry
+        st2 = default_symbol_state()
+        st2["pending_order"] = _make_pending()
+        acct_with_new_trade = AccountSnapshot(
+            captured_at="2026-12-21T13:37:05+08:00",
+            equity=Decimal("1000000"),
+            available=Decimal("900000"),
+            risk_ratio=Decimal("0.10"),
+            positions=[],
+            orders=[],
+            trades=[
+                Trade(
+                    trade_id="C999999",
+                    order_id="ORD-NEW-99",
+                    contract="SHFE.au2702",
+                    side="BUY",
+                    offset="OPEN",
+                    quantity=1,
+                    price=Decimal("789.92"),
+                )
+            ],
+            extra={"positions_complete": True, "orders_complete": True, "trades_complete": True, "stale": False},
+        )
+        reconcile_symbol_state(st2, "SHFE.au2702", acct_with_new_trade, trading_day="2026-12-21", now_ts=t0 + 20.0)
+        warns_t2 = reconcile_symbol_state(
+            st2, "SHFE.au2702", acct_with_new_trade, trading_day="2026-12-21", now_ts=t0 + 24.0
+        )
+        self.assertIsNotNone(st2["pending_order"])
+        self.assertEqual(st2["pending_order"]["ttl_absent_confirm_count"], 0)
+        self.assertTrue(any(w.startswith("PENDING_TRADE_SEEN_BLOCK_TTL:") for w in warns_t2))
 
 
 if __name__ == "__main__":

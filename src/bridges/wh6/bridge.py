@@ -201,15 +201,16 @@ def normalize_wh6_trades(
         if not raw_contract:
             continue
         contract = rev.get(raw_contract.upper(), raw_contract)
-        price = _to_decimal(r.get("成交价格") or r.get("价格")) or Decimal("0")
+        price = _to_decimal(r.get("成交价格") or r.get("成交价") or r.get("价格")) or Decimal("0")
+        trade_id = (r.get("成交号") or r.get("成交编号") or r.get("主场号") or "").strip() or f"wh6-trd-{idx}"
         result.append(
             Trade(
-                trade_id=(r.get("成交号") or r.get("成交编号") or f"wh6-trd-{idx}"),
-                order_id=(r.get("合同号") or r.get("委托号") or ""),
+                trade_id=trade_id,
+                order_id=(r.get("合同号") or r.get("委托号") or "").strip(),
                 contract=contract,
                 side=_parse_side(r.get("买卖") or r.get("方向")),
                 offset=_parse_offset(r.get("开平")),
-                quantity=_to_int(r.get("成交手数") or r.get("成交数量") or r.get("手数"), 0),
+                quantity=_to_int(r.get("成交手数") or r.get("成交数量") or r.get("成交量") or r.get("手数"), 0),
                 price=price,
                 traded_at=(r.get("成交时间") or r.get("时间") or None),
             )
