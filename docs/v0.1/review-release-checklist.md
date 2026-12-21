@@ -52,8 +52,8 @@
 | 原回归 R01～R19 与发布门槛 | 待执行 |
 | 严格策略对照 / 参考 SHA / fixture | 待执行 |
 | 真实 EXE 行情 IPC / 运行路径 / 退出 | 待执行 |
-| WH6 模拟现场验收及替代测试说明 | 部分执行（`2026-12-21` 上午 `10:18–11:30`，`28c7c4d` 基线，`文华模拟 - 131*****959`）：`au2702` +40 成交、`sc2702` +47 成交（共 +87 笔），`0` `STATE_DRIFT`、`0` 崩溃，撤单竞态（5 次）与自动撤单（9 次）闭环正常；发现 `S04_PRICE:PRICE_DRIFT:actual='对手价'`（13 次）、确认弹窗/无弹窗超时（14 次）及 `UNKNOWN_NO_ORDER_ID:已发`（82 次），前两项已修复待下午盘实机复验 |
-| 通过 / 失败 / 跳过、日志及复现步骤 | 离线 `tests/bridges` 43/43 `OK`、`test_architecture_boundaries.py` 2/2 `OK`；全套回归、EXE IPC 与完整日夜盘实机浸泡待补齐 |
+| WH6 模拟现场验收及替代测试说明 | 部分执行（`2026-12-21` 全天，`文华模拟 - 131*****959`）：上午 `10:18–11:30`（`28c7c4d`）+87 成交、`0` `STATE_DRIFT`；下午 `13:36–15:00:47`（`c09d3a2`）+121 成交记录，已实机验证 `CONFIRMED_NO_DIALOG` `128/128`（100%）、交易时段 `UNKNOWN_NO_ORDER_ID` `0`、`S04_PRICE:PRICE_DRIFT:actual='对手价'` `0`、`STATE_DRIFT` `0`；`15:00:30` `al2702` 平仓（`2L3S797768`）后归零；遗留 `au2702` `UNKNOWN` 冻结全下午及 `sc2702` 孤立 `LONG×1`（`2L3H736029`）待新代码实机复验（可见确认弹窗分支因勾选“不再提示”尚未命中） |
+| 通过 / 失败 / 跳过、日志及复现步骤 | 离线（`c09d3a2` + 未提交 OnlineTrader 对齐改动）：`compileall` 与导入 `OK`，`pytest -q` 为 `216 passed, 53 subtests passed, 1 failed`（`test_b05_wh6_terminal_fixed_lock_blocks_copied_dir` 因在线工作台持有 `wh6_terminal` 互斥锁）；全套实机夜盘浸泡与真实 EXE IPC 待补齐 |
 | 暂缓非阻塞项及理由 | 待执行 |
 | 发布裁决 | 未验收 |
 

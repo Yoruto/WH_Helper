@@ -110,6 +110,7 @@ def run_once(
     pending_margin: str = "0",
     symbol_margin: str = "0",
     allow_entry: bool = True,
+    allow_convergence: bool = False,
     block_entry_reason: str | None = None,
     store: StateStore | None = None,
     all_states: dict[str, dict[str, Any]] | None = None,
@@ -180,6 +181,7 @@ def run_once(
         target_contract,
         account,
         trading_day=reconcile_day,
+        now_ts=wall_dt.timestamp(),
     )
 
     # R06-d (AUD-12): If a prior post-send state save failed, retry saving before allowing
@@ -617,6 +619,56 @@ def run_once(
                 "intents": intents,
                 "warnings": reconcile_warnings,
             }, close_res
+        elif allow_convergence and account.positions is not None and account.orders is not None:
+            can_converge = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
+            if can_converge:
+                norm_target = target_contract.strip().upper()
+                opp_pos = next(
+                    (
+                        p
+                        for p in account.positions
+                        if p.contract.strip().upper() == norm_target
+                        and int(p.total_qty) > 0
+                        and p.direction != updated_pos["direction"]
+                    ),
+                    None,
+                )
+                if opp_pos is not None:
+                    now_ts = wall_dt.timestamp()
+                    reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+                    last_conv = float(state.get("last_converge_retry_at") or 0.0)
+                    conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
+                    if now_ts >= reduce_cd_until and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd):
+                        if not getattr(bridge, "dry_run", False):
+                            state["last_converge_retry_at"] = now_ts
+                        conv_intents, conv_res = _dispatch_close(
+                            state=state,
+                            contract_id=target_contract,
+                            direction=opp_pos.direction,
+                            close_lots=int(opp_pos.total_qty),
+                            trading_day=session.trading_day,
+                            account=account,
+                            tick=tick,
+                            bridge=bridge,
+                            urgent=True,
+                            store=store,
+                            all_states=all_states,
+                            check_execution_allowed=eff_check_execution_allowed,
+                        )
+                        if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
+                            reconcile_warnings.append(
+                                f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}"
+                            )
+                        return {
+                            "decision": {
+                                "reason": "CONVERGE_EXCESS_POS",
+                                "direction": opp_pos.direction,
+                                "lots": int(opp_pos.total_qty),
+                            },
+                            "intent": conv_intents[-1] if conv_intents else None,
+                            "intents": conv_intents,
+                            "warnings": reconcile_warnings,
+                        }, conv_res
         return {
             "decision": {
                 "reason": events[-1]["reason"] if events else "HOLD_PROTECT",
@@ -625,10 +677,69 @@ def run_once(
             }
         }, None
 
+    if allow_convergence and account.positions is not None and account.orders is not None:
+        can_converge = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
+        if can_converge:
+            norm_target = target_contract.strip().upper()
+            expected_dir = state["position"]["direction"] if state.get("position") is not None else None
+            excess_pos = next(
+                (
+                    p
+                    for p in account.positions
+                    if p.contract.strip().upper() == norm_target
+                    and int(p.total_qty) > 0
+                    and (expected_dir is None or p.direction != expected_dir)
+                ),
+                None,
+            )
+            if excess_pos is not None:
+                now_ts = wall_dt.timestamp()
+                reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+                last_conv = float(state.get("last_converge_retry_at") or 0.0)
+                conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
+                if now_ts >= reduce_cd_until and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd):
+                    if not getattr(bridge, "dry_run", False):
+                        state["last_converge_retry_at"] = now_ts
+                    conv_intents, conv_res = _dispatch_close(
+                        state=state,
+                        contract_id=target_contract,
+                        direction=excess_pos.direction,
+                        close_lots=int(excess_pos.total_qty),
+                        trading_day=session.trading_day,
+                        account=account,
+                        tick=tick,
+                        bridge=bridge,
+                        urgent=True,
+                        store=store,
+                        all_states=all_states,
+                        check_execution_allowed=eff_check_execution_allowed,
+                    )
+                    if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
+                        reconcile_warnings.append(f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}")
+                    return {
+                        "decision": {
+                            "reason": "CONVERGE_EXCESS_POS",
+                            "direction": excess_pos.direction,
+                            "lots": int(excess_pos.total_qty),
+                        },
+                        "intent": conv_intents[-1] if conv_intents else None,
+                        "intents": conv_intents,
+                        "warnings": reconcile_warnings,
+                    }, conv_res
+
     if not allow_entry:
         return {
             "decision": {
                 "reason": block_entry_reason or "CLOCK_TASK_NO_FRESH_TICK",
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
+    ttl_open_cd_until = float(state.get("ttl_open_cooldown_until") or 0.0)
+    if wall_dt.timestamp() < ttl_open_cd_until:
+        return {
+            "decision": {
+                "reason": "TTL_OPEN_COOLDOWN",
                 "warnings": reconcile_warnings,
             }
         }, None
@@ -1125,6 +1236,7 @@ class MultiSymbolRunner:
         now_mono = time.monotonic()
         pending_reconcile_due = (now_mono - self._last_pending_reconcile_mono) >= self._pending_reconcile_interval
         due_contracts: list[str] = []
+        urgent_close_contracts: list[str] = []
         for cid, st in self.state_by_symbol.items():
             if cid not in self.symbols_by_contract or cid in snapped_contracts:
                 continue
@@ -1133,7 +1245,7 @@ class MultiSymbolRunner:
             if pos is not None:
                 sess = resolve_session_window(cid, wall_dt, calendar=self.calendar)
                 if in_scheduled_close_window(sess, wall_dt, close_before_seconds=close_before):
-                    due_contracts.append(cid)
+                    urgent_close_contracts.append(cid)
                     continue
                 if pos.get("exit_target") is not None and int(pos["owned"]) > int(pos["exit_target"]):
                     due_contracts.append(cid)
@@ -1142,6 +1254,9 @@ class MultiSymbolRunner:
                 if (time.time() - float(pending.get("submitted_at", time.time()))) >= ttl_sec or pending_reconcile_due:
                     due_contracts.append(cid)
 
+        # Always run scheduled tail-close contracts FIRST so they are never starved by normal tick processing.
+        due_contracts = urgent_close_contracts + due_contracts
+
         if not snapped_contracts and not due_contracts:
             return []
 
@@ -1149,6 +1264,23 @@ class MultiSymbolRunner:
             self._last_pending_reconcile_mono = now_mono
 
         account = self.bridge.get_account()
+        # Also include managed contracts with untracked/opposite broker positions even without a fresh tick.
+        if account.positions is not None and account.orders is not None:
+            for cid, st in self.state_by_symbol.items():
+                if cid not in self.symbols_by_contract or cid in snapped_contracts or cid in due_contracts:
+                    continue
+                if st.get("pending_order") is not None:
+                    continue
+                exp_dir = st["position"]["direction"] if st.get("position") is not None else None
+                norm_cid = cid.strip().upper()
+                has_excess = any(
+                    p.contract.strip().upper() == norm_cid
+                    and int(p.total_qty) > 0
+                    and (exp_dir is None or p.direction != exp_dir)
+                    for p in account.positions
+                )
+                if has_excess:
+                    due_contracts.append(cid)
         active_count = max(
             1,
             sum(
@@ -1238,6 +1370,7 @@ class MultiSymbolRunner:
                 open_symbols=effective_open_symbols,
                 pending_margin=decimal_text(extra_pending_margin),
                 allow_entry=allow_this_entry,
+                allow_convergence=True,
                 block_entry_reason=block_reason,
                 store=self.store,
                 all_states=self.state_by_symbol,
@@ -1288,6 +1421,7 @@ class MultiSymbolRunner:
                     active_symbols=active_count,
                     open_symbols=open_count,
                     allow_entry=False,
+                    allow_convergence=True,
                     store=self.store,
                     all_states=self.state_by_symbol,
                     check_execution_allowed=self.check_execution_allowed,

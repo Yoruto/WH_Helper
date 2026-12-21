@@ -42,11 +42,12 @@ WH_Helper 是独立的 Windows 文华财经 6（WH6）模拟交易工作台项�
 3. **单终端串行 UI 操作与只读行情隔离**：
    - 同一 WH6 终端在任一时刻最多执行一个可能操作交易 UI 的动作；超时不是旧操作已结束的证据。
    - CTP 行情子进程（`--ctp-worker`，`src/strategy_core/market/ctp_worker.py`）仅创建 `MdApi`，严禁创建 `TraderApi`、严禁下单或访问交易状态。
-4. **三类操作超时分级与 `UNKNOWN` 铁律**：
+4. **三类操作超时分级与 `UNKNOWN` 铁律（含 OnlineTrader 对齐修订）**：
    - 只读查询超时：标记暂不可用并恢复读取，**严禁生成交易 `UNKNOWN`**，也不得清除已有未知责任。
    - 明确尚未越过发送边界：有限重试/回退或放弃本次意图，不生成 `UNKNOWN`。
    - 已越过或无法确定是否越过发送边界：持久化保留本次 `pending_order` 责任并持续自动查询协调，**严禁盲目重放原意图**。
-   - 空表、单次查询不到或超时不构成“明确未发送”的证据；局部合约 `UNKNOWN` 不得无条件冻结其他可安全执行的合约。
+   - **短 TTL 释放与防重冷却（对齐 OnlineTrader `dde3f10`）**：仅当 `pending_order` **无已绑定真实 `order_id`**、无多候选歧义且在新鲜完整快照中仍不可见时，才在短 TTL 后以 `local_ttl_expiry=True` 归档（未确认 `UNKNOWN`/`SEND_POSSIBLE`/减仓 `8s`，未确认 `CALL_RETURNED OPEN` `30s`），并进入防重冷却（`OPEN` `60s` / `REDUCE` `8s`）；**严禁伪造 `DEFINITELY_NOT_SENT`**。已绑定真实 `order_id` 的委托不得 TTL 释放（须走撤单/终态对账）。若已归档记录后续出现迟到委托或成交，立即撤销 `local_ttl_expiry` 重绑，对迟到 `OPEN` 置 `day_stop=True`（禁追开，保留止损/止盈/强平保护）。
+   - **目标持仓与事实持仓分离收敛**：WH6 为单账号终端且本工程无人工开仓场景（仅可能存在人工介入平仓）。策略运行且无在途 `pending_order` 时，若事实持仓出现相对策略目标持仓的孤立多余持仓或反向持仓，通过 `CONVERGE_EXCESS_POS` 自动收敛平仓；策略停止时绝不发收敛单。局部合约 `UNKNOWN` 不得无条件冻结其他可安全执行的合约。
 5. **`StateStore` 单写者与 Bridge 状态隔离**：`strategy_core` 为策略状态唯一写入者，通过原子写回持久化 `.local/wh6-bridge/state.json`；`mock` 与 `wh6` 状态路径必须隔离；工作台视图与人工入口不得直接覆写 `state.json`。
 6. **自动恢复优先（非阻塞原则）**：可自动查询的数据由程序主动查询，可恢复的故障（读取失败、窗口最小化、普通已验证通知弹窗、网络波动等）不得升级为永久人工暂停；只有身份不符、认证失效或确实无法确认的阻断才提示人工介入。
 7. **隐私与路径安全**：`.local/` 下的个人凭证（`wh6_credentials.json`、`wh6_credentials_release.json`）、状态文件和日志严禁提交到 Git、严禁打印明文、严禁随便携包分发；配置中禁止写入开发机硬编码路径。

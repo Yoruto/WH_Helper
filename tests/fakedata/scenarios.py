@@ -566,24 +566,34 @@ def _run_fd07_local_unknown_isolation(tmp_dir: Path) -> ScenarioResult:
     runner.stop()
     feed.close()
 
-    # Contract A's UNKNOWN must remain intact and MUST NOT be replayed
+    # Contract A's un-identified UNKNOWN must NOT be replayed: under OnlineTrader-aligned TTL expiry
+    # (8s on complete snapshot, 60s open cooldown), it archives with local_ttl_expiry=True at t2 (09:01:30)
+    # and stays in open cooldown through t3 (09:02:10), while unrelated DCE.p2701 trades normally.
     reloaded = store.load()
-    pending_a = reloaded["SHFE.ru2705"].get("pending_order")
-    assert pending_a is not None, "UNKNOWN on ru2705 must be preserved"
-    assert pending_a.get("client_order_id") == "ru2705-unknown-1"
+    state_a_after = reloaded["SHFE.ru2705"]
+    pending_a = state_a_after.get("pending_order")
+    expired_a = state_a_after.get("expired_pending_orders") or []
+    assert pending_a is None, f"un-identified ru2705 UNKNOWN should TTL-expire by t3, got {pending_a}"
+    assert any(
+        e.get("client_order_id") == "ru2705-unknown-1"
+        and e.get("local_ttl_expiry") is True
+        and "definitely_not_sent" not in e
+        for e in expired_a
+    ), f"ru2705-unknown-1 must be archived with local_ttl_expiry=True, got {expired_a}"
+    assert float(state_a_after.get("ttl_open_cooldown_until") or 0.0) >= t2.timestamp() + 60.0
     ru_orders = [i for i in bridge.submitted_intents if i.contract == "SHFE.ru2705"]
     p_orders = [i for i in bridge.submitted_intents if i.contract == "DCE.p2701"]
-    assert not ru_orders, f"SHFE.ru2705 UNKNOWN must not replay orders, got {ru_orders}"
+    assert not ru_orders, f"SHFE.ru2705 UNKNOWN must not replay orders during TTL cooldown, got {ru_orders}"
     assert len(p_orders) >= 1, "unrelated contract DCE.p2701 must actually submit an order via runner.step()"
 
     return ScenarioResult(
         scenario_id="FD-07",
-        title="单合约 UNKNOWN 局部隔离（不冻结无关合约）",
+        title="单合约 UNKNOWN 局部隔离与 TTL 释放防重（不冻结无关合约）",
         status="PASS",
         duration_steps=steps,
         orders_submitted=len(bridge.submitted_intents),
         details={
-            "ru2705_unknown_preserved": True,
+            "ru2705_ttl_expired": True,
             "ru2705_orders": len(ru_orders),
             "p2701_orders": len(p_orders),
         },
@@ -708,7 +718,7 @@ def run_all_scenarios(
             ("FD-04", "发送边界前失败不产生虚假 UNKNOWN"),
             ("FD-05", "发送后丢回报 → 迟到委托自动绑定（零重放）"),
             ("FD-06", "部分成交后撤单（成交量幂等与持仓保留）"),
-            ("FD-07", "单合约 UNKNOWN 局部隔离（不冻结无关合约）"),
+            ("FD-07", "单合约 UNKNOWN 局部隔离与 TTL 释放防重（不冻结无关合约）"),
             ("FD-08", "夜盘跨午夜与重启恢复（历史 pending 不重放）"),
         ]
         results: list[ScenarioResult] = []

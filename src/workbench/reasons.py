@@ -48,6 +48,8 @@ ENTRY_MESSAGES: dict[str, str] = {
     "PARTIAL_STAGE_1": "触发第一档半仓减仓",
     "PARTIAL_STAGE_2": "触发第二档半仓减仓",
     "SCHEDULED_CLOSE": "到达收盘强平窗口，执行自动平仓",
+    "CONVERGE_EXCESS_POS": "事实持仓与目标不一致，正在收敛平仓",
+    "TTL_OPEN_COOLDOWN": "未确认开仓超时释放后防重冷却中",
     "EXIT_RETRY": "保护平仓剩余目标继续重试",
     "EXIT_RETRY_COOLDOWN": "平仓重试冷却中，稍后继续",
     "TRADING_BREAK": "当前处于休盘时段，暂停发单",
@@ -79,7 +81,7 @@ def status_badge_for_decision(
     """Return (badge_label, tone) for the market table and strategy explanation header."""
     if not enabled and not has_position and not has_pending:
         return ("已停用", "idle")
-    if has_pending or reason in {"PENDING_ORDER_ACTIVE", "PENDING_TIMEOUT_CANCEL", "EXIT_RETRY"}:
+    if has_pending or reason in {"PENDING_ORDER_ACTIVE", "PENDING_TIMEOUT_CANCEL", "EXIT_RETRY", "CONVERGE_EXCESS_POS"}:
         return ("平仓待确认" if has_position else "委托待确认", "warn")
     if has_position:
         if protected or reason == "PROTECTION_ACTIVATED":

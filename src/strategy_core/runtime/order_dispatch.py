@@ -94,7 +94,9 @@ def _build_pending_payload(
             if intent.offset == "OPEN"
             else ("LONG" if intent.side == "SELL" else "SHORT")
         ),
-        "native_offset": "CLOSETODAY" if intent.offset == "CLOSE_TODAY" else "CLOSE",
+        "native_offset": (
+            "OPEN" if intent.offset == "OPEN" else ("CLOSETODAY" if intent.offset == "CLOSE_TODAY" else "CLOSE")
+        ),
         "original_qty": intent.quantity,
         "filled_qty": 0,
         "reported_fill_qty": 0,

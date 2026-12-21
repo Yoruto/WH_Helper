@@ -8,6 +8,11 @@
 > 整改基线：`4a88798a92dc9f6bc2ce3aa630522c8c43101c76`  
 > 建议归档位置：`docs/v0.1/automatic-runtime-recovery.md`
 
+> [!NOTE]
+> **2026-12-21 OnlineTrader 对齐修订（优先于下文 §6.3 中“未查到一律永久保留”的旧表述）**：经当日 WH6 模拟盘全天实测（`SHFE.au2702` 收盘前 `UNKNOWN` 冻结全下午且 WH6 为空、`INE.sc2702` 遗留孤立多单），按用户决议对齐 OnlineTrader（`dde3f10`）：
+> 1. 仅对**无已绑定 `order_id`**、无多候选歧义且在新鲜完整快照中不可见的未确认委托启用短 TTL 释放（`UNKNOWN`/`SEND_POSSIBLE`/`REDUCE` `8s`，`CALL_RETURNED OPEN` `30s`），以 `local_ttl_expiry=True` 归档并进入防重冷却（`OPEN` `60s` / `REDUCE` `8s`），**严禁伪造 `DEFINITELY_NOT_SENT`**；已绑定 `order_id` 的委托严禁 TTL 释放。迟到委托/成交立即撤销 `local_ttl_expiry` 重绑，迟到 `OPEN` 置 `day_stop=True` 禁追开。
+> 2. 区分目标持仓与事实持仓（WH6 单账号、无人工开仓场景）：策略运行时通过 `CONVERGE_EXCESS_POS` 自动收敛孤立多余/反向持仓，停止时零发单；`MultiSymbolRunner.step()` 优先调度 `SCHEDULED_CLOSE`。详见 [docs/runtime.md §4](../runtime.md)。
+
 ## 0. 摘要与执行决议
 
 V0.1 的首要交付目标是：在用户明确启动策略后，工作台能够持续无人值守地运行，自动维护行情与交易连接，自动获取实际账户状态，自动完成策略执行，并在常见故障消失后自动恢复。不能把普通读取失败、网络波动、窗口变化、弹窗和暂时未确认的委托统一转换为永久暂停或人工核对任务。

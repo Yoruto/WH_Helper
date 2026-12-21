@@ -62,9 +62,9 @@
 
 ---
 
-## 4. `UNKNOWN` 自动协调与局部限制
+## 4. `UNKNOWN` 自动协调、短 TTL 释放与目标/事实持仓收敛
 
-涉及源码：[reconcile.py](../src/strategy_core/state/reconcile.py)、[runner.py](../src/strategy_core/runtime/runner.py)。
+涉及源码：[reconcile.py](../src/strategy_core/state/reconcile.py)、[runner.py](../src/strategy_core/runtime/runner.py)、[order_dispatch.py](../src/strategy_core/runtime/order_dispatch.py)。
 
 | 查询事实 | 自动动作 |
 | --- | --- |
@@ -72,8 +72,12 @@
 | 已部分成交仍活动 | 按累计量幂等同步，保留剩余责任与已成交持仓保护 |
 | 已全部成交 / 已撤销 / 已拒绝 | 先同步真实成交与持仓变化，再结束对应 `pending_order` |
 | 有可靠证据明确未发送 | 自动清理该 `pending_order`，后续按最新策略条件重新评估 |
-| 未查到 / 查询不完整 / 多候选歧义 | 保留 `UNKNOWN`，持续自动查询；**不以空表、单次未查到或超时强制清理** |
+| 无 `order_id` 未确认委托在完整快照下超时不可见 | 满足 `not oid`、无歧义、无新增同向孤立持仓（对 `OPEN`）且达到短 TTL（未确认/`REDUCE` `8s`，`CALL_RETURNED OPEN` `30s`）时，以 `local_ttl_expiry=True` 归档并进入防重冷却（`OPEN` `60s` / `REDUCE` `8s`）；**严禁伪造 `DEFINITELY_NOT_SENT`** |
+| 已绑定真实 `order_id` 但暂未查到 / 查询不完整 / 多候选歧义 | 保留 `pending_order` / `UNKNOWN`，持续自动查询；**不得 TTL 释放** |
+| 归档后出现迟到委托或成交 | 立即撤销 `local_ttl_expiry` 并重绑（`PENDING_LATE_REBOUND`），按增量成交幂等更新；对迟到 `OPEN` 置 `day_stop=True`（禁追开，保留止损/止盈/强平保护） |
 
+- **目标持仓 vs 事实持仓收敛（`CONVERGE_EXCESS_POS`）**：基于 WH6 仅支持单账号登录且本工程无人工开仓（仅可能人工介入平仓）的约束，在策略运行（允许执行、非休盘、无在途 `pending_order`）且快照完整时，若某合约事实持仓相对于策略目标持仓存在孤立多余仓位或反向仓位，自动发起 `CONVERGE_EXCESS_POS` 收敛平仓；策略停止时零发单。
+- **尾盘强平优先调度**：`MultiSymbolRunner.step()` 将处于 `SCHEDULED_CLOSE` 窗口的持仓合约置于 `due_contracts` 队首，避免被常规 Tick 处理饥饿；同时将存在多余/反向事实持仓的受管合约纳入无 Tick 周期调度。
 - **局部限制而非全局冻结**：存在 `UNKNOWN` 开仓委托的合约按最大可能剩余占用计入风控并限制冲突动作；无关合约在账户身份、必要数据与风险额度明确时继续正常执行。
 - **Bridge 与 Core 恢复同步**：Core 完成协调后通知 Bridge 自动清除对应恢复标记，无需用户点击二次确认或重启软件。
 

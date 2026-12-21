@@ -163,12 +163,165 @@ def apply_order_fill_to_state(
             pos["owned"] = remaining
 
 
+# OnlineTrader-aligned short anti-dup TTLs for unconfirmed orders absent from a fresh complete snapshot.
+UNCONFIRMED_PENDING_TTL_SECONDS = 8.0
+CALL_RETURNED_OPEN_TTL_SECONDS = 30.0
+TTL_OPEN_COOLDOWN_SECONDS = 60.0
+TTL_REDUCE_COOLDOWN_SECONDS = 8.0
+_MAX_EXPIRED_PENDING = 20
+
+
+def _match_order_to_pending(
+    account_orders: list[Any],
+    pending: dict[str, Any],
+    *,
+    target: str,
+    trading_day: str | None,
+) -> tuple[Any | None, int]:
+    """Match a pending/expired order record against broker orders by id, client id, or strict S06 baseline."""
+    oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
+    cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
+    if oid:
+        found = next((o for o in account_orders if o.order_id == oid), None)
+        if found is not None:
+            return found, 0
+    if cid:
+        found = next((o for o in account_orders if o.client_order_id == cid), None)
+        if found is not None:
+            return found, 0
+    if not oid:
+        baseline_ids = pending.get("baseline_order_ids")
+        pending_day = pending.get("trading_day")
+        same_day = not (pending_day and trading_day and str(pending_day) != str(trading_day))
+        if isinstance(baseline_ids, (list, tuple, set)) and same_day:
+            known_before = {str(x).strip() for x in baseline_ids if str(x).strip()}
+            p_eff = str(pending.get("effect") or "").upper()
+            p_dir = str(pending.get("direction") or "").upper()
+            exp_side = (
+                ("BUY" if p_dir == "LONG" else "SELL") if p_eff == "OPEN" else ("SELL" if p_dir == "LONG" else "BUY")
+            )
+            exp_qty = _pending_original_qty(pending)
+            exp_price: Decimal | None = None
+            if str(pending.get("price_type") or "").upper() == "LIMIT" and pending.get("limit_price") is not None:
+                try:
+                    exp_price = Decimal(str(pending["limit_price"]))
+                except (InvalidOperation, ValueError):
+                    exp_price = None
+            candidates = []
+            for o in account_orders:
+                cand_id = (o.order_id or "").strip()
+                if not cand_id or cand_id in known_before:
+                    continue
+                if _normalize_contract(o.contract) != target:
+                    continue
+                if o.side != exp_side:
+                    continue
+                if not ((p_eff == "OPEN" and o.offset == "OPEN") or (p_eff == "REDUCE" and o.offset != "OPEN")):
+                    continue
+                if exp_qty > 0 and o.quantity > 0 and int(o.quantity) != exp_qty:
+                    continue
+                if exp_price is not None and o.price is not None and o.price != exp_price:
+                    continue
+                candidates.append(o)
+            if len(candidates) == 1:
+                return candidates[0], 0
+            if len(candidates) > 1:
+                return None, len(candidates)
+    return None, 0
+
+
+def _pending_ttl_seconds(pending: dict[str, Any]) -> float:
+    effect = str(pending.get("effect") or "").upper()
+    send_state = str(pending.get("send_state") or "").upper()
+    if effect == "OPEN" and send_state == SendState.CALL_RETURNED.value:
+        return CALL_RETURNED_OPEN_TTL_SECONDS
+    return UNCONFIRMED_PENDING_TTL_SECONDS
+
+
+def _reconcile_late_expired_orders(
+    symbol_state: dict[str, Any],
+    contract_id: str,
+    target: str,
+    account: AccountSnapshot,
+    matching_pos: list[Any],
+    *,
+    trading_day: str | None,
+) -> list[str]:
+    """Revoke local_ttl_expiry and rebind any order that shows up late in broker orders."""
+    expired_list = symbol_state.get("expired_pending_orders")
+    if not isinstance(expired_list, list) or not expired_list or account.orders is None:
+        return []
+    warnings: list[str] = []
+    remaining: list[dict[str, Any]] = []
+    for entry in expired_list:
+        if not isinstance(entry, dict):
+            continue
+        order, _ambig = _match_order_to_pending(account.orders, entry, target=target, trading_day=trading_day)
+        if order is None:
+            remaining.append(entry)
+            continue
+        cid = str(entry.get("client_order_id") or entry.get("child_order_id") or contract_id).strip()
+        warnings.append(f"PENDING_LATE_REBOUND:{order.order_id}:{order.status.value}")
+        trade_filled = 0
+        if account.trades:
+            trade_filled = sum(
+                int(t.quantity or 0)
+                for t in account.trades
+                if (t.order_id or "").strip() and (t.order_id or "").strip() == (order.order_id or "").strip()
+            )
+        observed_filled = max(int(entry.get("filled_qty") or 0), int(order.filled_quantity or 0), trade_filled)
+        if order.status == OrderStatus.FILLED and observed_filled <= 0:
+            observed_filled = _pending_original_qty(entry)
+        already_applied = int(entry.get("applied_fill_qty") or 0)
+        delta_fill = max(0, observed_filled - already_applied)
+        if delta_fill > 0 and trading_day:
+            cur_pos = symbol_state.get("position")
+            order_pos_dir = "LONG" if order.side == "SELL" else "SHORT"
+            update_pos = (order.offset == "OPEN" and cur_pos is None) or (
+                order.offset != "OPEN" and cur_pos is not None and cur_pos.get("direction") == order_pos_dir
+            )
+            apply_order_fill_to_state(
+                symbol_state,
+                contract_id=contract_id,
+                side=order.side,
+                offset=order.offset,
+                filled_qty=delta_fill,
+                trading_day=trading_day,
+                trade_key=f"ord-{order.order_id or cid}-late-{observed_filled}",
+                target_meta=entry.get("target"),
+                update_position=update_pos,
+            )
+            entry["applied_fill_qty"] = observed_filled
+        if str(entry.get("effect") or "").upper() == "OPEN" and (
+            observed_filled > 0 or not is_terminal_order_status(order.status)
+        ):
+            # OnlineTrader parity: block chasing extra opens after a late OPEN rebind while keeping SL/TP/close active.
+            symbol_state["day_stop"] = True
+            symbol_state["day_stop_reason"] = "迟到回报重绑禁追开"
+        if not is_terminal_order_status(order.status) and symbol_state.get("pending_order") is None:
+            rebound = dict(entry)
+            rebound.pop("local_ttl_expiry", None)
+            rebound.pop("expired_at", None)
+            rebound["order_id"] = order.order_id
+            rebound["native_id"] = order.order_id
+            rebound["status"] = order.status.value
+            rebound["filled_qty"] = observed_filled
+            rebound["reported_fill_qty"] = observed_filled
+            rebound["send_state"] = SendState.NATIVE_SEEN.value
+            rebound["broker_state"] = _map_order_status_to_broker_state(order.status)
+            rebound["sync_missing"] = False
+            symbol_state["pending_order"] = rebound
+    symbol_state["expired_pending_orders"] = remaining
+    return warnings
+
+
 def reconcile_symbol_state(
     symbol_state: dict[str, Any],
     contract_id: str,
     account: AccountSnapshot,
     *,
     trading_day: str | None = None,
+    now_ts: float | None = None,
 ) -> list[str]:
     """Reconcile persisted DSV position & pending order against normalized account data."""
     warnings: list[str] = []
@@ -230,67 +383,65 @@ def reconcile_symbol_state(
         pending["sync_missing"] = True
         warnings.append(f"ORDERS_UNAVAILABLE:{contract_id}")
     elif pending is not None and account.orders is not None:
+        eff_now = float(time.time() if now_ts is None else now_ts)
         was_uncertain = str(pending.get("status") or "").upper() == "UNKNOWN" or str(
             pending.get("send_state") or ""
         ).upper() in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}
         oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
         cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
-        order = None
-        if oid:
-            order = next((o for o in account.orders if o.order_id == oid), None)
-        if order is None and cid:
-            order = next((o for o in account.orders if o.client_order_id == cid), None)
-        if order is None and not oid:
-            # Evidence-based fallback ONLY: require S06 pre-submit baseline_order_ids
-            # and same trading day so historical orders can never be bound by mistake.
-            baseline_ids = pending.get("baseline_order_ids")
-            pending_day = pending.get("trading_day")
-            same_day = not (pending_day and trading_day and str(pending_day) != str(trading_day))
-            if isinstance(baseline_ids, (list, tuple, set)) and same_day:
-                known_before = {str(x).strip() for x in baseline_ids if str(x).strip()}
-                p_eff = str(pending.get("effect") or "").upper()
-                p_dir = str(pending.get("direction") or "").upper()
-                exp_side = (
-                    ("BUY" if p_dir == "LONG" else "SELL")
-                    if p_eff == "OPEN"
-                    else ("SELL" if p_dir == "LONG" else "BUY")
-                )
-                exp_qty = _pending_original_qty(pending)
-                exp_price: Decimal | None = None
-                if str(pending.get("price_type") or "").upper() == "LIMIT" and pending.get("limit_price") is not None:
-                    try:
-                        exp_price = Decimal(str(pending["limit_price"]))
-                    except (InvalidOperation, ValueError):
-                        exp_price = None
-
-                candidates = []
-                for o in account.orders:
-                    cand_id = (o.order_id or "").strip()
-                    if not cand_id or cand_id in known_before:
-                        continue
-                    if _normalize_contract(o.contract) != target:
-                        continue
-                    if o.side != exp_side:
-                        continue
-                    if not ((p_eff == "OPEN" and o.offset == "OPEN") or (p_eff == "REDUCE" and o.offset != "OPEN")):
-                        continue
-                    if exp_qty > 0 and o.quantity > 0 and int(o.quantity) != exp_qty:
-                        continue
-                    if exp_price is not None and o.price is not None and o.price != exp_price:
-                        continue
-                    candidates.append(o)
-
-                if len(candidates) == 1:
-                    order = candidates[0]
-                elif len(candidates) > 1:
-                    pending["send_state"] = SendState.UNKNOWN.value
-                    warnings.append(f"PENDING_AMBIGUOUS:{contract_id}:{len(candidates)}")
-            if order is None and not any(w.startswith("PENDING_AMBIGUOUS:") for w in warnings):
-                if pending.get("send_state") in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}:
-                    warnings.append(f"PENDING_UNCONFIRMED:{cid or contract_id}")
-
+        order, ambig_count = _match_order_to_pending(account.orders, pending, target=target, trading_day=trading_day)
+        if order is None and ambig_count > 1:
+            pending["send_state"] = SendState.UNKNOWN.value
+            warnings.append(f"PENDING_AMBIGUOUS:{contract_id}:{ambig_count}")
         if order is None:
             pending["sync_missing"] = True
+            p_eff = str(pending.get("effect") or "").upper()
+            p_dir = str(pending.get("direction") or "").upper()
+            p_send_state = str(pending.get("send_state") or "").upper()
+            submitted_raw = pending.get("submitted_at")
+            has_timestamp = submitted_raw is not None
+            try:
+                submitted_at = float(submitted_raw) if has_timestamp else eff_now
+            except (TypeError, ValueError):
+                has_timestamp = False
+                submitted_at = eff_now
+            same_dir_pos_present = any(p.direction == p_dir and p.total_qty > 0 for p in matching_pos)
+            can_ttl_expire = (
+                not oid
+                and has_timestamp
+                and ambig_count == 0
+                and p_send_state
+                in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value, SendState.CALL_RETURNED.value}
+                and not (p_eff == "OPEN" and symbol_state.get("position") is None and same_dir_pos_present)
+                and (eff_now - submitted_at) >= _pending_ttl_seconds(pending)
+            )
+            if can_ttl_expire:
+                archived = dict(pending)
+                archived["local_ttl_expiry"] = True
+                archived["expired_at"] = eff_now
+                archived["sync_missing"] = True
+                hist = symbol_state.setdefault("expired_pending_orders", [])
+                if not isinstance(hist, list):
+                    hist = []
+                    symbol_state["expired_pending_orders"] = hist
+                hist.append(archived)
+                if len(hist) > _MAX_EXPIRED_PENDING:
+                    del hist[:-_MAX_EXPIRED_PENDING]
+                symbol_state["pending_order"] = None
+                if p_eff == "OPEN":
+                    symbol_state["ttl_open_cooldown_until"] = max(
+                        float(symbol_state.get("ttl_open_cooldown_until") or 0.0),
+                        eff_now + TTL_OPEN_COOLDOWN_SECONDS,
+                    )
+                else:
+                    symbol_state["ttl_reduce_cooldown_until"] = max(
+                        float(symbol_state.get("ttl_reduce_cooldown_until") or 0.0),
+                        eff_now + TTL_REDUCE_COOLDOWN_SECONDS,
+                    )
+                warnings.append(f"PENDING_TTL_EXPIRED:{cid or contract_id}:{p_eff or 'ORDER'}")
+            elif not oid and not any(w.startswith("PENDING_AMBIGUOUS:") for w in warnings):
+                if p_send_state in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}:
+                    warnings.append(f"PENDING_UNCONFIRMED:{cid or contract_id}")
         else:
             pending["sync_missing"] = False
             pending["order_id"] = order.order_id
@@ -319,9 +470,11 @@ def reconcile_symbol_state(
                 if delta_to_apply > 0 and trading_day:
                     cur_pos = symbol_state.get("position")
                     cur_owned = int(cur_pos.get("owned", 0)) if cur_pos is not None else 0
+                    order_pos_dir = "LONG" if order.side == "SELL" else "SHORT"
                     reduce_needs_sync = (
                         order.offset != "OPEN"
                         and cur_pos is not None
+                        and cur_pos.get("direction") == order_pos_dir
                         and cur_owned >= delta_to_apply
                         and cur_owned == prev_pos_owned
                     )
@@ -385,5 +538,17 @@ def reconcile_symbol_state(
                         update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos),
                     )
                     pending["applied_fill_qty"] = observed_filled
+
+    if account.orders is not None:
+        warnings.extend(
+            _reconcile_late_expired_orders(
+                symbol_state,
+                contract_id,
+                target,
+                account,
+                matching_pos,
+                trading_day=trading_day,
+            )
+        )
 
     return warnings
