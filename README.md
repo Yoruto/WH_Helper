@@ -66,7 +66,7 @@ python -X utf8 release/build_portable.py --tag v0.1.0
 | [testing.md](docs/testing.md) | 静态检查、回归测试矩阵、OnlineTrader 差分对照、架构边界测试与独立验收规范 |
 | [delivery.md](docs/delivery.md) | PyInstaller 便携包、Inno Setup 安装器、自检子模式（`--verify-runtime` / `--smoke-test`）与安全审计 |
 | [diagnostics.md](docs/diagnostics.md) | WH6 只读探测器、运行日志、弹窗与 UI 树诊断及常见排障链路 |
-| [v0.1/README.md](docs/v0.1/README.md) | v0.1 开发规范、自动运行能力重建方案、Bridge 自恢复规范与发布复审清单 |
+| [v0.1/README.md](docs/v0.1/README.md) | 自动运行能力重建方案、Bridge 自恢复规范与发布复审清单（已合并重复草稿） |
 | [wh6-operation-manual.md](docs/wh6-operation-manual.md) | WH6 Ver6.8.964 模拟版现场操作手册 |
 | [wh6-ui-tree.md](docs/wh6-ui-tree.md) | WH6 模拟版 UI 空间树与控件映射依据 |
 | [tools/wh6_inspector/README.md](tools/wh6_inspector/README.md) | WH6 只读 Win32 / UIA 控件树探测与连续监控工具 |

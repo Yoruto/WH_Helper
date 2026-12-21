@@ -537,11 +537,11 @@ T01–T25 可按需要组合 Mock、故障注入和 Windows 实机验证；实�
 | 文件 | 修改要求 |
 |---|---|
 | `docs/v0.1/README.md` | 将无人值守连续运行、自连接和自恢复列为首要目标；链接本方案 |
-| `docs/v0.1/architecture.md` | 强化模块责任、账户事实来源、恢复与执行许可分离 |
-| `docs/v0.1/runtime.md` | 明确自动状态同步、UNKNOWN 分类、局部限制与保护持续性 |
+| `docs/architecture.md`（原 `v0.1/architecture.md` 已合并） | 强化模块责任、账户事实来源、恢复与执行许可分离 |
+| `docs/runtime.md`（原 `v0.1/runtime.md` 已合并） | 明确自动状态同步、UNKNOWN 分类、局部限制与保护持续性 |
 | `docs/v0.1/bridge-recovery.md` | 恢复优先；重试耗尽后退避重试；人工认证例外；普通异常不永久暂停 |
-| `docs/v0.1/delivery-testing.md` | 加入持续运行、误暂停、人工干预及故障恢复验收 |
-| `docs/v0.1/review-remediation.md` | 撤销无差别全局隔离、强制人工核对与统一门禁要求；保留必要的交易事实确认 |
+| `docs/testing.md` 与 `docs/delivery.md`（原 `v0.1/delivery-testing.md` 已合并） | 加入持续运行、误暂停、人工干预及故障恢复验收 |
+| `docs/v0.1/README.md`（原 `v0.1/review-remediation.md` 已精简归档） | 撤销无差别全局隔离、强制人工核对与统一门禁要求；保留必要的交易事实确认 |
 | `docs/v0.1/review-release-checklist.md` | 将完整模拟交易日、实际恢复证据、无人值守与正常路径效率设为发布条件 |
 
 新增功能/修复/Review 首先质疑其必要性（奥卡姆剃刀原则）。尤其对新的暂停、人工确认或复杂状态，应在提交说明中回答：

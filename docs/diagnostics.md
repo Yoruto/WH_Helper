@@ -41,3 +41,8 @@
 ### 2.5 账户身份不匹配或无法登录
 - 核对 `.local/wh6_credentials.json` 与 `config/runtime.json` 中 `bridges.wh6.expected_account` 是否与当前打开的文华 6 模拟账户一致。
 - 若触发验证码或服务端认证要求，由用户在 WH6 模拟端手动完成认证，程序不会绕过。
+
+### 2.6 WH6 模拟端实机高频常见现象（`2026-12-21` 上午盘记录）
+- **`S04_PRICE:PRICE_DRIFT:actual='对手价'`**：止盈平仓首次执行时，WH6 点击持仓行会将价格框重置为 `'对手价'`。已在 `executor.py` `S05_ACTION` 增加“已选中则跳过重复点击”修复（待下午盘实机复验）。
+- **下单/平仓确认弹窗响应慢或 `UNKNOWN_NO_CONFIRM_DIALOG`**：已在 `S07_CONFIRM` 将轮询降至 `15ms`、移除固定 `0.15s` 等待、补全 `下单确认/平仓确认/委托确认` 标题并增加无弹窗委托表快速探测（待下午盘实机复验）。
+- **`UNKNOWN_NO_ORDER_ID:已发`**：`au2702` / `sc2702` 实机报单后常先落入该瞬态，再由自动协调在数秒内绑定为 `SUBMITTED` / `FILLED`（无重复单、无卡死）；后续可结合 `reconcile_after_submit` 采样窗口继续优化。

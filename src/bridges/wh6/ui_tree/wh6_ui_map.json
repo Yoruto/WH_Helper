@@ -99,7 +99,7 @@
     {
       "name": "order_confirm",
       "category": "EXPECTED_CONFIRM",
-      "title_keywords": ["操作确认", "撤单确认", "改单确认"],
+      "title_keywords": ["操作确认", "下单确认", "平仓确认", "委托确认", "撤单确认", "改单确认"],
       "body_keywords": [],
       "dismiss_buttons": ["取消"]
     },

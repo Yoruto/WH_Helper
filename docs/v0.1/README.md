@@ -2,8 +2,8 @@
 
 > **首要交付目标与规范优先级（V01-AUTO-RECOVERY）**：V0.1 首要目标为**用户明确启动策略后的无人值守连续运行、自动连接与心跳、自动数据查询及常见故障自动恢复**。详见 [自动运行能力重建方案](automatic-runtime-recovery.md)；当历史文档中的全局隔离、强制人工解除暂停或统一启动门禁要求与该方案冲突时，以 [automatic-runtime-recovery.md](automatic-runtime-recovery.md) 为准。
 
-状态：核心能力与自动运行重建已在提交 `6d48e96`（2026-12-19）落地，待完成完整日盘/夜盘模拟端浸泡与发布验收。
-代码基线：`6d48e96`（基于早期审查基线 [fe1636f](https://github.com/Yoruto/WH_Helper/commit/fe1636f61bb4c77f659d23a9f49a11eb6dcb6ddf) 演进）。
+状态：核心能力与自动运行重建已在提交 `6d48e96`（2026-12-19）落地，`v0.2` 修复已推进至 `28c7c4d`；`2026-12-21` 上午完成 72 分钟 WH6 模拟盘实测并修复 `S05_ACTION` 持仓行重置价格与 `S07_CONFIRM` 确认弹窗提速问题，待完成下午盘复验、完整日盘/夜盘浸泡与发布验收。
+代码基线：`28c7c4d` 之后（基于早期审查基线 [fe1636f](https://github.com/Yoruto/WH_Helper/commit/fe1636f61bb4c77f659d23a9f49a11eb6dcb6ddf) 与复审基线 `c0db8f8` 演进）。
 全局权威文档导航见 [docs/HANDOVER.md](../HANDOVER.md) 与 [AGENTS.md](../../AGENTS.md)。
 目标：个人使用的 Windows 文华6模拟交易工作台，可脱离开发环境运行。按奥卡姆剃刀原则，优先完善现有链路，不扩张产品范围。
 
@@ -26,12 +26,12 @@
 
 ## 2. 文档导航
 
-- [架构与数据流](architecture.md)：职责边界、数据权威、系统图。
-- [运行时与交易流程](runtime.md)：启动、行情、交易、状态协调、停止与恢复的执行合同。
-- [Bridge 自恢复](bridge-recovery.md)：UI 步骤、前后校验、最早失效点回退、安全发送边界、异常矩阵。
-- [实施与验收](delivery-testing.md)：代码整改、测试映射、打包、发布门槛。
-- [发布前复审整改](review-remediation.md)：基于 c0db8f8 的缺陷复审、最小修复与延期裁决。
-- [复审回归与发布清单](review-release-checklist.md)：新增回归、实际 EXE 行情与模拟端验收；全部待执行。
+> 与顶层文档重复的早期草稿 `docs/v0.1/architecture.md`、`runtime.md`、`delivery-testing.md` 及基于 `c0db8f8` 的旧复审过程稿 `review-remediation.md` 已合并精简并删除，现行规范统一以顶层文档与本目录保留合同为准：
+
+- [自动运行能力重建方案](automatic-runtime-recovery.md)：**最高优先级行为合同**（V01-AUTO-RECOVERY）。
+- [Bridge 自恢复](bridge-recovery.md)：UI 步骤、前后校验、最早失效点回退、安全发送边界、异常矩阵与 `2026-12-21` 现场修复。
+- [复审回归与发布清单](review-release-checklist.md)：定向回归 `RR01`–`RR11`、便携包验收门槛与 `2026-12-21` 实测记录。
+- [架构与模块边界](../architecture.md) · [运行时与自动恢复](../runtime.md) · [测试与验收](../testing.md) · [打包与交付](../delivery.md) · [诊断与排障](../diagnostics.md)。
 - [既有 WH6 操作手册](../wh6-operation-manual.md) 与 [UI 空间树](../wh6-ui-tree.md)：现场控件及操作依据，不重复维护控件 ID。
 
 若旧说明与本规范冲突，v0.1 开发以本目录的行为要求为准；WH6 控件事实仍以现场验证为准。策略语义以确认的 OnlineTrader 基准为准，不从 UI 恢复机制反推策略规则。

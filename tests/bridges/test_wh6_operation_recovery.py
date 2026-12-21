@@ -1408,6 +1408,147 @@ class ReviewRemediationWH6Tests(unittest.TestCase):
             release.set()
             t.join(timeout=2.0)
 
+    def test_close_row_click_always_resets_price_to_opponent_recovers_without_loop(self) -> None:
+        """Real WH6 resets price_edit to '对手价' every time a position row is clicked."""
+        ui = _FakeWH6UI(
+            contract_edit="au2702",
+            panel_contract="au2702",
+            lots_edit="1",
+            price_edit="790.08",
+            positions=[{"合约": "au2702", "方向": "多", "总仓": "1", "可用": "1"}],
+        )
+        select_calls = {"n": 0}
+
+        def _always_reset_price(fake_ui: _FakeWH6UI) -> None:
+            select_calls["n"] += 1
+            fake_ui.price_edit = "对手价"
+
+        ui.on_select_pos_row = _always_reset_price
+        ui.confirm_texts_queue.append((["平仓确认", "au2702, 790.08, 卖, 平今, 1手"], {"确定": 9001, "取消": 9002}))
+        ui.on_confirm_click = lambda u: u.orders.append(
+            {"合同号": "ORD-AU-CLS", "合约": "au2702", "买卖": "卖", "开平": "平今", "委托量": "1", "状态": "全成"}
+        )
+
+        executor = WH6Executor(pid=5001)
+        intent = WH6OrderIntent(contract="au2702", action="SELL_CLOSE", lots=1, price_mode="LIMIT", price="790.08")
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, executor, ui)
+            res = executor.submit_order(intent)
+
+        self.assertTrue(res.ok, res.reason)
+        self.assertEqual(res.reconciled_status, "ORDER:全成:ORD-AU-CLS")
+        self.assertEqual(ui.price_edit, "790.08")
+        self.assertEqual(select_calls["n"], 1)
+        self.assertEqual(ui.confirm_clicks, 1)
+
+    def test_confirm_dialog_extended_titles_and_fast_render_retry(self) -> None:
+        """Extended titles ('下单确认'/'委托确认'/'平仓确认') verify strictly and retry briefly while rendering."""
+        executor = WH6Executor(pid=5001)
+        for title in ("下单确认", "平仓确认", "委托确认"):
+            ui = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+            intent = WH6OrderIntent(contract="IF2701", action="BUY_OPEN", lots=1, price_mode="LIMIT", price="3520.0")
+            reads = {"n": 0}
+
+            def _delayed_render(_h: int, _t: str = title, _r: dict[str, int] = reads):
+                _r["n"] += 1
+                if _r["n"] == 1:
+                    return ([_t], {})
+                return (
+                    [_t, "合约：IF2701", "方向：买开", "手数：1手", "委托价：3520.0"],
+                    {"确定": 9001, "取消": 9002},
+                )
+
+            def _trade_click(fake_ui: _FakeWH6UI, active_confirm: dict, _t: str = title) -> None:
+                dlg = DialogObservation(
+                    hwnd=8800,
+                    title=_t,
+                    class_name="#32770",
+                    body_texts=("合约：IF2701", "方向：买开", "手数：1手", "委托价：3520.0"),
+                    buttons={"确定": 9001, "取消": 9002},
+                )
+                active_confirm["hwnd"] = dlg.hwnd
+                active_confirm["texts"] = [dlg.title, *dlg.body_texts]
+                active_confirm["buttons"] = dlg.buttons
+                fake_ui.confirm_dialog_visible = True
+                fake_ui.dialogs.append(dlg)
+
+            ui.on_trade_click = _trade_click
+            with ExitStack() as stack:
+                _bind_fake_ui(stack, executor, ui)
+                stack.enter_context(patch("bridges.wh6.executor._read_dialog_texts", side_effect=_delayed_render))
+                res = executor.submit_order(intent)
+
+            self.assertTrue(res.ok, f"title={title} reason={res.reason}")
+            self.assertEqual(reads["n"], 2)
+            self.assertEqual(ui.confirm_clicks, 1)
+
+        # Populated mismatch MUST abort & cancel immediately on the first read (no retry loop).
+        ui_bad = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+        bad_reads = {"n": 0}
+
+        def _mismatch_read(_h: int):
+            bad_reads["n"] += 1
+            return (
+                ["下单确认", "合约：rb2705", "方向：买开", "手数：1手", "委托价：3520.0"],
+                {"确定": 9001, "取消": 9002},
+            )
+
+        def _trade_click_bad(fake_ui: _FakeWH6UI, active_confirm: dict) -> None:
+            dlg = DialogObservation(
+                hwnd=8801,
+                title="下单确认",
+                class_name="#32770",
+                body_texts=("合约：rb2705", "方向：买开", "手数：1手", "委托价：3520.0"),
+                buttons={"确定": 9001, "取消": 9002},
+            )
+            active_confirm["hwnd"] = dlg.hwnd
+            active_confirm["texts"] = [dlg.title, *dlg.body_texts]
+            active_confirm["buttons"] = dlg.buttons
+            fake_ui.confirm_dialog_visible = True
+            fake_ui.dialogs.append(dlg)
+
+        ui_bad.on_trade_click = _trade_click_bad
+        intent_bad = WH6OrderIntent(contract="IF2701", action="BUY_OPEN", lots=1, price_mode="LIMIT", price="3520.0")
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, executor, ui_bad)
+            stack.enter_context(patch("bridges.wh6.executor._read_dialog_texts", side_effect=_mismatch_read))
+            res_bad = executor.submit_order(intent_bad)
+
+        self.assertFalse(res_bad.ok)
+        self.assertIn("CONFIRM_CONTRACT_MISMATCH", res_bad.reason)
+        self.assertEqual(bad_reads["n"], 1)
+        self.assertEqual(ui_bad.confirm_clicks, 0)
+        self.assertEqual(ui_bad.cancel_clicks, 1)
+
+    def test_s07_no_dialog_short_circuits_on_confirmed_new_order(self) -> None:
+        """When WH6 has '不再提示' enabled, S07 returns CONFIRMED_NO_DIALOG as soon as the new order appears."""
+        ui = _FakeWH6UI(contract_edit="IF2701", panel_contract="IF2701", lots_edit="1", price_edit="3520.0")
+        clock = {"t": 100.0}
+
+        def _direct_submit(fake_ui: _FakeWH6UI, _active_confirm: dict) -> None:
+            fake_ui.orders.append(
+                {"合同号": "ORD-FAST-1", "合约": "IF2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "全挂"}
+            )
+
+        def _fake_monotonic() -> float:
+            clock["t"] += 0.1
+            return clock["t"]
+
+        ui.on_trade_click = _direct_submit
+        executor = WH6Executor(pid=5001)
+        intent = WH6OrderIntent(contract="IF2701", action="BUY_OPEN", lots=1, price_mode="LIMIT", price="3520.0")
+        with ExitStack() as stack:
+            _bind_fake_ui(stack, executor, ui)
+            stack.enter_context(patch("bridges.wh6.executor.time.monotonic", side_effect=_fake_monotonic))
+            with patch.object(
+                executor, "reconcile_after_submit", side_effect=AssertionError("should short-circuit in S07")
+            ):
+                res = executor.submit_order(intent)
+
+        self.assertTrue(res.ok, res.reason)
+        self.assertEqual(res.reason, "CONFIRMED_NO_DIALOG")
+        self.assertEqual(res.reconciled_status, "ORDER:全挂:ORD-FAST-1")
+
 
 if __name__ == "__main__":
     unittest.main()

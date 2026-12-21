@@ -27,10 +27,10 @@
 
 ## 未决事项
 
-- **完整日盘 + 夜盘实机浸泡验收**：提交 `6d48e96` 已落地 V01-AUTO-RECOVERY 与夜盘缺陷修复，需在文华 6 模拟版完成完整交易日连续运行及故障注入验收（清单见 [review-release-checklist.md](v0.1/review-release-checklist.md) 与 [automatic-runtime-recovery.md §11](v0.1/automatic-runtime-recovery.md#11-测试矩阵与验收标准)）。
+- **完整日盘 + 夜盘实机浸泡验收**：提交 `6d48e96` 已落地 V01-AUTO-RECOVERY 与夜盘缺陷修复，`v0.2` 修复已推进至 `28c7c4d`；`2026-12-21` 上午已完成 72 分钟 WH6 模拟盘实测（`soak_02`，新增 `87` 笔成交、`0` `STATE_DRIFT`），待 `13:30` 下午盘继续复验 `S05_ACTION` 持仓行重置价格修复、`S07_CONFIRM` 确认弹窗提速修复，以及 `SHFE.au2702` 上午收盘边界 `UNKNOWN` 自动协调与 `UNKNOWN_NO_ORDER_ID`（82 次）根因排查（清单见 [review-release-checklist.md](v0.1/review-release-checklist.md) 与 [automatic-runtime-recovery.md §11](v0.1/automatic-runtime-recovery.md#11-测试矩阵与验收标准)）。
 - **可选同账户只读查询 API 评估**：当前 CTP Worker 仅创建 `MdApi`；若模拟柜台支持同账户只读查询且验证一致性无冲突，再考虑作为补充核对来源。
 - **安装器与凭证管理**：`release/WH_Helper.iss` 已就绪，需确认发布时是否默认内置模拟凭证及对应的私有分发渠道约束。
-- **v0.1 阶段历史文档对齐**：`docs/v0.1/` 中旧复审记录保留历史上下文；现行行为一律以本目录核心文档与 [automatic-runtime-recovery.md](v0.1/automatic-runtime-recovery.md) 为准。
+- **v0.1 文档整合**：已删除/合并与顶层文档重复的 `docs/v0.1/{architecture,runtime,delivery-testing,review-remediation}.md`，现行规范统一以 `docs/*.md`、`docs/v0.1/automatic-runtime-recovery.md`、`docs/v0.1/bridge-recovery.md` 与 `docs/v0.1/review-release-checklist.md` 为准。
 
 ## 核实版本与交付状态
 

@@ -524,6 +524,59 @@ class WH6Executor:
                 return
         raise WH6SafetyError(f"价格回读校验失败: 期望 {price}, 实际 {readback!r}")
 
+    def _read_and_verify_confirm_dialog(
+        self,
+        dialog_hwnd: int,
+        intent: OrderIntent,
+        *,
+        deadline: float,
+        max_render_wait: float = 0.25,
+    ) -> tuple[list[str], dict[str, int], bool, OperationStep | None, str, ConfirmDialogFields]:
+        """Read and verify an order confirm dialog immediately, retrying briefly only while controls render."""
+        render_deadline = min(time.monotonic() + max_render_wait, deadline)
+        while True:
+            texts, buttons = _read_dialog_texts(dialog_hwnd)
+            verified, mismatch_step, verify_detail, parsed = verify_confirm_dialog(texts, intent)
+            if verified and buttons.get("确定") is not None:
+                return texts, buttons, True, None, verify_detail, parsed
+            still_rendering = (
+                not texts
+                or buttons.get("确定") is None
+                or (mismatch_step == OperationStep.S02_CONTRACT and parsed.contract is None)
+                or (mismatch_step == OperationStep.S03_QUANTITY and parsed.lots is None)
+                or (
+                    mismatch_step == OperationStep.S04_PRICE
+                    and parsed.price_value is None
+                    and parsed.price_mode is None
+                )
+                or (mismatch_step == OperationStep.S05_ACTION and (parsed.direction is None or parsed.offset is None))
+            )
+            if not still_rendering or time.monotonic() >= render_deadline:
+                return texts, buttons, verified, mismatch_step, verify_detail, parsed
+            time.sleep(0.02)
+
+    def _read_and_verify_cancel_confirm_dialog(
+        self,
+        dialog_hwnd: int,
+        contract_no: str,
+        *,
+        deadline: float | None = None,
+        max_render_wait: float = 0.25,
+    ) -> tuple[list[str], dict[str, int], bool, str]:
+        """Read and verify a cancel confirm dialog immediately, retrying briefly only while controls render."""
+        render_deadline = time.monotonic() + max_render_wait
+        if deadline is not None:
+            render_deadline = min(render_deadline, deadline)
+        while True:
+            texts, buttons = _read_dialog_texts(dialog_hwnd)
+            cancel_ok, cancel_detail = verify_cancel_confirm_dialog(texts, contract_no)
+            if cancel_ok and buttons.get("确定") is not None:
+                return texts, buttons, True, cancel_detail
+            still_rendering = not texts or buttons.get("确定") is None
+            if not still_rendering or time.monotonic() >= render_deadline:
+                return texts, buttons, cancel_ok, cancel_detail
+            time.sleep(0.02)
+
     def reconcile_after_submit(
         self,
         pid: int,
@@ -1243,15 +1296,22 @@ class WH6Executor:
                         if not has_pos:
                             raise WH6SafetyError(f"未找到 {intent.contract} {target_dir} 仓，拒绝平仓")
                         pos_table_aid = self._aid("positions_table", 2410)
-                        if not _select_list_row(
-                            ctx.pid,
-                            ctx.account_hwnd,
-                            pos_table_aid,
-                            lambda r, _td=target_dir: (
-                                (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == _td
-                            ),
-                        ):
-                            raise WH6SafetyError(f"无法在持仓表中选中 {intent.contract} {target_dir} 行")
+                        cur_sel = _read_selected_list_row(ctx.pid, ctx.account_hwnd, pos_table_aid)
+                        already_selected = bool(
+                            cur_sel is not None
+                            and (cur_sel.get("合约") or "").upper() == intent.contract.upper()
+                            and cur_sel.get("方向") == target_dir
+                        )
+                        if not already_selected:
+                            if not _select_list_row(
+                                ctx.pid,
+                                ctx.account_hwnd,
+                                pos_table_aid,
+                                lambda r, _td=target_dir: (
+                                    (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == _td
+                                ),
+                            ):
+                                raise WH6SafetyError(f"无法在持仓表中选中 {intent.contract} {target_dir} 行")
                     button_aid = self._target_button_aid(intent.action)
                     found_btn = _find_child_by_aid(ctx.account_hwnd, button_aid)
                     if found_btn is None:
@@ -1379,8 +1439,11 @@ class WH6Executor:
                         pass
                 _focus_child_by_click(btn_hwnd)
 
-                confirm_wait_until = min(time.monotonic() + 2.0, ctx.deadline)
+                confirm_wait_start = time.monotonic()
+                confirm_wait_until = min(confirm_wait_start + 2.0, ctx.deadline)
+                next_order_probe = confirm_wait_start + 0.25
                 dialog_hwnd = None
+                early_reconciled: str | None = None
                 while time.monotonic() < confirm_wait_until:
                     dialogs = collect_dialogs(ctx.pid, self.ui_map, exclude_hwnds={ctx.account_hwnd})
                     if dialogs:
@@ -1439,7 +1502,44 @@ class WH6Executor:
                                 )
                         if dialog_hwnd is not None:
                             break
-                    time.sleep(0.05)
+                    # Fast path when user disabled WH6 confirm dialogs ("不再提示"):
+                    # probe orders table after a short grace period instead of waiting full 2.0s.
+                    now_mono = time.monotonic()
+                    if now_mono >= next_order_probe:
+                        next_order_probe = now_mono + 0.20
+                        try:
+                            probe_snap = read_account_snapshot(ctx.pid, account_hwnd=ctx.account_hwnd)
+                        except Exception:
+                            probe_snap = None
+                        if probe_snap is not None and probe_snap.orders is not None:
+                            assigned_rows, _excess = _find_new_matching_rows(
+                                probe_snap.orders,
+                                contract=intent.contract,
+                                baseline=baseline,
+                                intent=intent,
+                            )
+                            if len(assigned_rows) == 1:
+                                row = assigned_rows[0]
+                                cno = (row.get("合同号") or "").strip()
+                                st_txt = str(row.get("状态") or "").strip()
+                                if parse_wh6_order_status(st_txt) == OrderStatus.REJECTED:
+                                    early_reconciled = f"REJECTED:{st_txt}:{row.get('状态说明', '')}".rstrip(":")
+                                    break
+                                if cno:
+                                    early_reconciled = f"ORDER:{st_txt or 'UNKNOWN'}:{cno}"
+                                    break
+                    time.sleep(0.015)
+
+                if early_reconciled is not None:
+                    ctx.step = OperationStep.S09_RECONCILE
+                    return self._classify_submit_reconcile_result(
+                        ctx,
+                        early_reconciled,
+                        texts=[],
+                        contract_rb=contract_rb,
+                        baseline_ids=baseline_ids,
+                        success_reason="CONFIRMED_NO_DIALOG",
+                    )
 
                 if dialog_hwnd is None:
                     # Missing confirm dialog is NOT proof of not-sent -> reconcile against S06 baseline (R10/R11/FIX-R01)
@@ -1464,9 +1564,11 @@ class WH6Executor:
                         timeout_reason="UNKNOWN_NO_CONFIRM_DIALOG",
                     )
 
-                time.sleep(0.15)
-                texts, buttons = _read_dialog_texts(dialog_hwnd)
-                verified, _mismatch_step, verify_detail, _parsed = verify_confirm_dialog(texts, intent)
+                texts, buttons, verified, _mismatch_step, verify_detail, _parsed = self._read_and_verify_confirm_dialog(
+                    dialog_hwnd,
+                    intent,
+                    deadline=ctx.deadline,
+                )
 
                 # Re-check account identity immediately before confirming
                 if verified:
@@ -1984,9 +2086,10 @@ class WH6Executor:
                     send_possible=True,
                 )
 
-            time.sleep(0.15)
-            texts, buttons = _read_dialog_texts(dialog_hwnd)
-            cancel_ok, cancel_detail = verify_cancel_confirm_dialog(texts, target_no)
+            texts, buttons, cancel_ok, cancel_detail = self._read_and_verify_cancel_confirm_dialog(
+                dialog_hwnd,
+                target_no,
+            )
             cancel_hwnd = buttons.get("取消")
             confirm_hwnd = buttons.get("确定")
             if not cancel_ok or confirm_hwnd is None:
