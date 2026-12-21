@@ -172,6 +172,14 @@ class ReadOnlyMarketFeedClient(Protocol):
 
     def update_subscriptions(self, contracts: Iterable[str]) -> None: ...
 
+    def _schedule_reconnect_locked(self, reason: str) -> None:
+        backoff = self.config.reconnect_backoff_seconds
+        delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
+        self._reconnect_attempts += 1
+        self._state = "RECONNECTING"
+        self._reason = reason
+        self._next_reconnect_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
+
     def poll_supervision(self, now_mono_ns: int | None = None) -> None:
         del now_mono_ns
 
@@ -248,6 +256,14 @@ class InMemoryAuxMarketFeedClient:
         )
         self.inject_snapshot(snap)
         return snap
+
+    def _schedule_reconnect_locked(self, reason: str) -> None:
+        backoff = self.config.reconnect_backoff_seconds
+        delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
+        self._reconnect_attempts += 1
+        self._state = "RECONNECTING"
+        self._reason = reason
+        self._next_reconnect_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
 
     def poll_supervision(self, now_mono_ns: int | None = None) -> None:
         del now_mono_ns
@@ -375,8 +391,7 @@ class SubprocessCtpMarketClient:
         except OSError as exc:
             self._proc = None
             self._ctrl_queue = None
-            self._state = "DEGRADED"
-            self._reason = f"WORKER_SPAWN_FAILED:{type(exc).__name__}"
+            self._schedule_reconnect_locked(f"WORKER_SPAWN_FAILED:{type(exc).__name__}")
             return
         epoch = self._worker_epoch
         ctrl_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=16)
@@ -520,8 +535,7 @@ class SubprocessCtpMarketClient:
         except OSError:
             with self._lock:
                 if epoch == self._worker_epoch and not self._stopped and self._state != "STOPPED":
-                    self._state = "DEGRADED"
-                    self._reason = "WORKER_IPC_WRITE_FAILED"
+                    self._schedule_reconnect_locked("WORKER_IPC_WRITE_FAILED")
         finally:
             try:
                 stdin.close()
@@ -636,6 +650,14 @@ class SubprocessCtpMarketClient:
                             self._state = "READY"
                         self._reconnect_attempts = 0
             self._mailbox.publish(snap)
+
+    def _schedule_reconnect_locked(self, reason: str) -> None:
+        backoff = self.config.reconnect_backoff_seconds
+        delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
+        self._reconnect_attempts += 1
+        self._state = "RECONNECTING"
+        self._reason = reason
+        self._next_reconnect_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
 
     def poll_supervision(self, now_mono_ns: int | None = None) -> None:
         now_ns = self._clock_mono_ns() if now_mono_ns is None else int(now_mono_ns)

@@ -27,8 +27,9 @@ _RISK_RE = re.compile(r"资金使用率\s*[:：]\s*([+-]?[0-9,]+(?:\.[0-9]+)?)%?
 class WH6SafetyError(RuntimeError):
     """Raised when the target process or window cannot be verified as a WH6 simulation terminal."""
 
-    def __init__(self, message: str, *, send_possible: bool = False) -> None:
+    def __init__(self, message: str, *, code: str = "E_WH6_SAFETY", send_possible: bool = False) -> None:
         super().__init__(message)
+        self.code = code
         self.send_possible = send_possible
 
 
@@ -367,9 +368,11 @@ def verify_simulation_process(
     if pid is None:
         candidates = _find_wh6_pids()
         if not candidates:
-            raise WH6SafetyError("未找到运行中的 mytrader_wh.exe 进程")
+            raise WH6SafetyError("未找到运行中的 mytrader_wh.exe 进程", code="E_WH6_NO_PROCESS")
         if len(candidates) > 1:
-            raise WH6SafetyError(f"发现多个 mytrader_wh.exe 进程 {candidates}，请显式指定 pid")
+            raise WH6SafetyError(
+                f"发现多个 mytrader_wh.exe 进程 {candidates}，请显式指定 pid", code="E_WH6_AMBIGUOUS_PROCESS"
+            )
         pid = candidates[0]
 
     try:
@@ -401,13 +404,20 @@ def verify_simulation_process(
     win32gui.EnumWindows(_enum_cb, None)
     if not matches:
         if sim_main_windows:
-            raise WH6SafetyError(f"进程 {pid} 已打开 WH6 模拟主窗口，但尚未登录用户交易账户")
-        raise WH6SafetyError(f"进程 {pid} 未找到带“模拟”标志与版本号的 WH6 主窗口，拒绝继续")
+            raise WH6SafetyError(
+                f"进程 {pid} 已打开 WH6 模拟主窗口，但尚未登录用户交易账户", code="E_WH6_NOT_LOGGED_IN"
+            )
+        raise WH6SafetyError(
+            f"进程 {pid} 未找到带“模拟”标志与版本号的 WH6 主窗口，拒绝继续", code="E_WH6_NOT_SIMULATION"
+        )
 
     main_hwnd, caption_text, parsed = matches[0]
     masked_account = str(parsed["masked_account"])
     if expected_account and not _masked_account_matches(masked_account, expected_account):
-        raise WH6SafetyError(f"进程 {pid} 模拟账号 {masked_account} 与预期账号不匹配，拒绝继续")
+        raise WH6SafetyError(
+            f"进程 {pid} 模拟账号 {masked_account} 与预期账号不匹配，拒绝继续",
+            code="E_WH6_ACCOUNT_MISMATCH",
+        )
     return WH6ProcessInfo(
         pid=pid,
         exe_path=exe_path,

@@ -448,7 +448,10 @@ class V01AutoRecoveryTests(unittest.TestCase):
         # Manual account mismatch must NOT start watchdog loop, and marks auth_blocked
         bridge2 = WH6Bridge(pid=4242, auto_start_watchdog=True)
         with (
-            patch("bridges.wh6.bridge.verify_simulation_process", side_effect=WH6SafetyError("账号不匹配")),
+            patch(
+                "bridges.wh6.bridge.verify_simulation_process",
+                side_effect=WH6SafetyError("账号不匹配", code="E_WH6_ACCOUNT_MISMATCH"),
+            ),
             patch.object(bridge2._watchdog, "start") as start_wd2,
         ):
             with self.assertRaises(BridgeError) as ctx2:

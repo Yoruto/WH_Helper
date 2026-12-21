@@ -167,9 +167,17 @@ def ctp_time_to_utc_z(
 
     date_str = action_day.strip()
     if not _DATE_RE.match(date_str):
-        # Only fall back to TradingDay during standard daytime hours when ActionDay is absent.
         if 8 <= hour < 16 and _DATE_RE.match(trading_day.strip()):
             date_str = trading_day.strip()
+        elif hour >= 18 or hour < 8:
+            # Night-session ticks may omit ActionDay; infer Beijing calendar date safely around midnight.
+            now_bj = datetime.now(_BEIJING)
+            inferred_date = now_bj.date()
+            if hour >= 18 and now_bj.hour < 6:
+                inferred_date = inferred_date - timedelta(days=1)
+            elif hour < 6 and now_bj.hour >= 18:
+                inferred_date = inferred_date + timedelta(days=1)
+            date_str = inferred_date.strftime("%Y%m%d")
         else:
             return None
     date_match = _DATE_RE.match(date_str)

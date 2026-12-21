@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
+import threading
 import time
 from typing import Any, Sequence
 
@@ -26,8 +27,7 @@ from bridges.wh6.window import ensure_account_window, find_account_window
 
 _BEIJING = timezone(timedelta(hours=8))
 
-_UIA = None
-_UIA_CLIENT = None
+_UIA_LOCAL = threading.local()
 _UI_MAP: WH6UIMap | None = None
 
 
@@ -44,12 +44,22 @@ def _ctrl_id(ui_map: WH6UIMap, name: str, default: str) -> str:
 
 
 def _get_uia():
-    global _UIA, _UIA_CLIENT
-    if _UIA is None:
-        _UIA = comtypes.client.GetModule("UIAutomationCore.dll")
-    if _UIA_CLIENT is None:
-        _UIA_CLIENT = comtypes.client.CreateObject(_UIA.CUIAutomation, interface=_UIA.IUIAutomation)
-    return _UIA, _UIA_CLIENT
+    """Return thread-local UIA module and client after initializing COM on the calling thread."""
+    uia = getattr(_UIA_LOCAL, "uia", None)
+    client = getattr(_UIA_LOCAL, "client", None)
+    if uia is None or client is None:
+        if not getattr(_UIA_LOCAL, "com_initialized", False):
+            try:
+                comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            except OSError:
+                # Thread may already be initialized as STA (e.g. Qt main thread); reuse existing apartment.
+                pass
+            _UIA_LOCAL.com_initialized = True
+        uia = comtypes.client.GetModule("UIAutomationCore.dll")
+        client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+        _UIA_LOCAL.uia = uia
+        _UIA_LOCAL.client = client
+    return uia, client
 
 
 @dataclass
@@ -126,7 +136,8 @@ def _extract_table(uia, table_el) -> tuple[list[dict[str, str]] | None, bool]:
             if headers and len(cells) == len(headers):
                 rows.append(dict(zip(headers, cells)))
             else:
-                rows.append({f"col_{idx}": val for idx, val in enumerate(cells)})
+                # Mismatched cell/header count means unrendered or shifted columns; never mark complete.
+                return None, False
     # A valid SysListView32 exposes column headers even when empty; missing headers + no rows means unrendered.
     if not headers and not rows:
         return None, False

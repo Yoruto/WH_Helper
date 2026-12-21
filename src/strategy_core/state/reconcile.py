@@ -451,6 +451,9 @@ def apply_order_fill_to_state(
             if remaining <= 0:
                 symbol_state["position"] = None
                 symbol_state["position_cycle_id"] = None
+                p_cur = symbol_state.get("pending_order")
+                if not (isinstance(p_cur, dict) and str(p_cur.get("effect") or "").upper() == "OPEN"):
+                    symbol_state["last_open_target"] = None
             else:
                 pos["actual_qty"] = remaining
                 pos["target_max_qty"] = min(position_target_max_qty(pos), remaining)
@@ -629,19 +632,29 @@ def _reconcile_late_expired_orders(
             # OnlineTrader parity: block chasing extra opens after a late OPEN rebind while keeping SL/TP/close active.
             symbol_state["day_stop"] = True
             symbol_state["day_stop_reason"] = "迟到回报重绑禁追开"
-        if not is_terminal_order_status(order.status) and symbol_state.get("pending_order") is None:
-            rebound = dict(entry)
-            rebound.pop("local_ttl_expiry", None)
-            rebound.pop("expired_at", None)
-            rebound["order_id"] = order.order_id
-            rebound["native_id"] = order.order_id
-            rebound["status"] = order.status.value
-            rebound["filled_qty"] = observed_filled
-            rebound["reported_fill_qty"] = observed_filled
-            rebound["send_state"] = SendState.NATIVE_SEEN.value
-            rebound["broker_state"] = _map_order_status_to_broker_state(order.status)
-            rebound["sync_missing"] = False
-            symbol_state["pending_order"] = rebound
+        if not is_terminal_order_status(order.status):
+            if symbol_state.get("pending_order") is None:
+                rebound = dict(entry)
+                rebound.pop("local_ttl_expiry", None)
+                rebound.pop("expired_at", None)
+                rebound["order_id"] = order.order_id
+                rebound["native_id"] = order.order_id
+                rebound["status"] = order.status.value
+                rebound["filled_qty"] = observed_filled
+                rebound["reported_fill_qty"] = observed_filled
+                rebound["send_state"] = SendState.NATIVE_SEEN.value
+                rebound["broker_state"] = _map_order_status_to_broker_state(order.status)
+                rebound["sync_missing"] = False
+                symbol_state["pending_order"] = rebound
+            else:
+                # Keep tracking non-terminal late order when another pending_order occupies the active slot.
+                entry["order_id"] = order.order_id
+                entry["native_id"] = order.order_id
+                entry["status"] = order.status.value
+                entry["filled_qty"] = observed_filled
+                entry["reported_fill_qty"] = observed_filled
+                entry["sync_missing"] = False
+                remaining.append(entry)
     symbol_state["expired_pending_orders"] = remaining
     return warnings
 
@@ -691,6 +704,8 @@ def reconcile_symbol_state(
             symbol_state["position"] = None
             symbol_state["position_cycle_id"] = None
             symbol_state["same_dir_excess_confirm_count"] = 0
+            if not pending_is_open:
+                symbol_state["last_open_target"] = None
         else:
             actual_qty = int(matched[0].total_qty)
             prev_actual = position_actual_qty(pos)

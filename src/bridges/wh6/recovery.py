@@ -33,6 +33,7 @@ _MANUAL_AUTH_ERROR_CODES = frozenset(
         "E_WH6_AMBIGUOUS_PROCESS",
         "E_WH6_ACCOUNT_MISMATCH",
         "E_INVALID_CREDENTIALS",
+        "E_WH6_LOGIN_FAILED",
     }
 )
 _BACKOFF_LADDER: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
@@ -260,7 +261,7 @@ class WH6RecoveryManager:
                 snapshot_ready = False
                 self.state.last_error = str(exc)
             except WH6SafetyError as exc:
-                if "不匹配" in str(exc):
+                if exc.code == "E_WH6_ACCOUNT_MISMATCH":
                     return self._pause(
                         f"WH6 恢复后账号不匹配，需要人工确认: {exc}",
                         manual=True,
@@ -332,7 +333,7 @@ class WH6RecoveryManager:
             if pid_changed and self._on_process_rebound is not None:
                 self._on_process_rebound(proc)
         except WH6SafetyError as exc:
-            if "不匹配" in str(exc):
+            if exc.code == "E_WH6_ACCOUNT_MISMATCH":
                 return self._pause(f"WH6 账号不匹配，需要人工确认: {exc}", manual=True, auth_blocked=True)
             if self.config.non_trading_silent and not trading_active:
                 self.state.healthy = True

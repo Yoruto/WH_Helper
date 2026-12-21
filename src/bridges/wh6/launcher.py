@@ -428,7 +428,7 @@ def launch_and_login_wh6(
     try:
         return verify_simulation_process(pid, expected_account=expected_acct)
     except WH6SafetyError as exc:
-        if "不匹配" in str(exc):
+        if exc.code == "E_WH6_ACCOUNT_MISMATCH":
             raise BridgeError(str(exc), code="E_WH6_ACCOUNT_MISMATCH") from exc
 
     if creds is None:
@@ -488,7 +488,7 @@ def launch_and_login_wh6(
             try:
                 return verify_simulation_process(verify_pid, expected_account=expected_acct)
             except WH6SafetyError as exc:
-                if "不匹配" in str(exc):
+                if exc.code == "E_WH6_ACCOUNT_MISMATCH":
                     raise BridgeError(str(exc), code="E_WH6_ACCOUNT_MISMATCH") from exc
 
         wins = _enum_visible_windows(pids)

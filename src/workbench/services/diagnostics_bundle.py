@@ -197,7 +197,7 @@ def export_diagnostics_bundle(
             "diagnostics_snapshot.json",
             {
                 "rows": sanitized_diag_rows,
-                "feed_status": dict(feed_status or {}),
+                "feed_status": _sanitize_value("feed_status", dict(feed_status or {}), redacted_fields),
                 "extra_meta": _sanitize_value("extra_meta", dict(extra_meta or {}), redacted_fields),
             },
         )

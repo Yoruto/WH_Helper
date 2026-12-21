@@ -489,7 +489,7 @@ class WH6Bridge:
                     expected_account=self._resolve_expected_account(),
                 )
             except WH6SafetyError as exc:
-                code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_SAFETY"
+                code = "E_WH6_ACCOUNT_MISMATCH" if exc.code == "E_WH6_ACCOUNT_MISMATCH" else "E_WH6_SAFETY"
                 if code == "E_WH6_ACCOUNT_MISMATCH":
                     self._recovery._pause(f"WH6 账号不匹配，需要人工确认: {exc}", manual=True, auth_blocked=True)
                 else:
@@ -850,7 +850,7 @@ class WH6Bridge:
         except WH6SafetyError as exc:
             self._process = None
             self._executor = None
-            code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_SAFETY"
+            code = "E_WH6_ACCOUNT_MISMATCH" if exc.code == "E_WH6_ACCOUNT_MISMATCH" else "E_WH6_SAFETY"
             raise BridgeError(str(exc), code=code) from exc
         if (
             snap.process.masked_account
@@ -1038,7 +1038,7 @@ class WH6Bridge:
                         code="E_WH6_SEND_UNCERTAIN",
                         send_possible=True,
                     ) from exc
-                code = "E_WH6_ACCOUNT_MISMATCH" if "不匹配" in str(exc) else "E_WH6_PRE_SEND"
+                code = "E_WH6_ACCOUNT_MISMATCH" if exc.code == "E_WH6_ACCOUNT_MISMATCH" else "E_WH6_PRE_SEND"
                 raise BridgeError(str(exc), code=code, send_possible=False) from exc
             finally:
                 was_timed_out = self._watchdog.mark_operation_end()

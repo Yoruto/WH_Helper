@@ -31,12 +31,27 @@ ALLOWED_CONFIG_FILES = (
 FORBIDDEN_PACKAGED_NAMES = (
     ".local",
     "wh6_credentials.json",
+    "wh6_credentials_release.json",
     "dingtalk.json",
+    "alerts.json",
     "state.json",
     "workbench_runtime.log",
     "ctp_worker.log",
     "crash.log",
 )
+
+
+def _is_forbidden_packaged_name(name: str) -> bool:
+    name_lower = name.lower()
+    if name_lower == "wh6_credentials.example.json":
+        return False
+    if name_lower in {bad.lower() for bad in FORBIDDEN_PACKAGED_NAMES}:
+        return True
+    if name_lower.startswith("wh6_credentials") and name_lower.endswith(".json"):
+        return True
+    if name_lower.endswith(".bak") or ".bak." in name_lower:
+        return True
+    return False
 FORBIDDEN_CONFIG_SUBSTRINGS = (
     "D:\\wh6模拟版",
     "E:\\online-trader",
@@ -85,10 +100,8 @@ def _sha256_file(path: Path) -> str:
 
 def _audit_portable_tree(pkg_dir: Path) -> None:
     for item in pkg_dir.rglob("*"):
-        name_lower = item.name.lower()
-        for bad in FORBIDDEN_PACKAGED_NAMES:
-            if name_lower == bad.lower():
-                raise RuntimeError(f"便携包隐私/状态泄露审计失败，发现禁止文件: {item}")
+        if _is_forbidden_packaged_name(item.name):
+            raise RuntimeError(f"便携包隐私/状态泄露审计失败，发现禁止文件: {item}")
 
     cfg_dir = pkg_dir / "config"
     for fname in ALLOWED_CONFIG_FILES:

@@ -1508,7 +1508,11 @@ class WH6Executor:
                     if now_mono >= next_order_probe:
                         next_order_probe = now_mono + 0.20
                         try:
-                            probe_snap = read_account_snapshot(ctx.pid, account_hwnd=ctx.account_hwnd)
+                            probe_snap = read_account_snapshot(
+                                ctx.pid,
+                                account_hwnd=ctx.account_hwnd,
+                                expected_account=self.expected_account,
+                            )
                         except Exception:
                             probe_snap = None
                         if probe_snap is not None and probe_snap.orders is not None:

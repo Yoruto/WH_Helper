@@ -249,6 +249,10 @@ def _roll_day_if_needed(
     state["open_half_reached"] = False
     state["need_hyst"] = False
     state["hyst_armed"] = False
+    pending_cur = state.get("pending_order")
+    has_open_pending = isinstance(pending_cur, dict) and str(pending_cur.get("effect") or "").upper() == "OPEN"
+    if state.get("position") is None and not has_open_pending:
+        state["last_open_target"] = None
 
 
 def _update_night_reference(
