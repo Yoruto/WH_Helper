@@ -345,7 +345,7 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
         )
         self.assertEqual(out3["decision"]["reason"], "PENDING_TIMEOUT_CANCEL")
         self.assertEqual(res3.status, OrderStatus.CANCELED)
-        self.assertEqual(st["position"]["owned"], 1)
+        self.assertEqual(st["position"]["actual_qty"], 1)
         self.assertTrue(any(f["effect"] == "REDUCE" and f["quantity"] == 1 for f in st["fills"]))
 
     def test_intraday_bar_consumption_and_net_loss_day_stop(self) -> None:
@@ -1980,7 +1980,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 assert wh_res3 is not None
                 self.assertEqual(wh_res3.status, OrderStatus.CANCELED)
                 self.assertIsNone(wh_state["pending_order"])
-                self.assertEqual(wh_state["position"]["owned"], 1)
+                self.assertEqual(wh_state["position"]["actual_qty"], 1)
 
                 terminal_facts = [
                     {
@@ -2047,8 +2047,8 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                         }
                     )
                 ot_sym = ot_sess.snapshot()["symbols"]["SHFE.rb2701"]
-                self.assertEqual(wh_state["position"]["owned"], ot_sym["position"]["owned"])
-                self.assertEqual(wh_state["position"]["owned"], 1)
+                self.assertEqual(wh_state["position"]["actual_qty"], ot_sym["position"]["owned"])
+                self.assertEqual(wh_state["position"]["actual_qty"], 1)
                 self.assertEqual(len(wh_state["fills"]), 1)
                 self.assertEqual(wh_state["fills"][0]["quantity"], 1)
             finally:

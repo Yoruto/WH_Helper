@@ -1287,7 +1287,7 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
                 all_states={"SHFE.rb2701": reloaded},
             )
             self.assertIsNone(reloaded["pending_order"])
-            self.assertEqual(reloaded["position"]["owned"], 2)
+            self.assertEqual(reloaded["position"]["actual_qty"], 2)
             self.assertEqual(sum(f["quantity"] for f in reloaded["fills"]), 2)
 
     def test_rr06_stop_strategy_blocks_all_automatic_open_close_scheduled_cancel_and_split_legs(self) -> None:

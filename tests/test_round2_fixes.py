@@ -432,7 +432,7 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
         self.assertEqual(st["fills"][0]["quantity"], 3)
         self.assertIsNotNone(st["position"])
         self.assertEqual(st["position"]["direction"], "LONG")
-        self.assertEqual(st["position"]["owned"], 3)
+        self.assertEqual(st["position"]["actual_qty"], 3)
         self.assertEqual(st["position"]["theory"], "3500")
         self.assertEqual(st["position"]["stop"], "10")
         self.assertEqual(st["position"]["profit"], "30")
@@ -470,7 +470,7 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
         self.assertEqual(len(st["fills"]), 1)
         self.assertEqual(st["fills"][0]["quantity"], 1)
         self.assertIsNotNone(st["position"])
-        self.assertEqual(st["position"]["owned"], 1)
+        self.assertEqual(st["position"]["actual_qty"], 1)
         self.assertEqual(st["position"]["stop"], "10")
 
     def test_t01_03_delayed_position_refresh_preserves_target_and_blocks_duplicate_open(self) -> None:
@@ -533,7 +533,7 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
         self.assertEqual(out_next["decision"]["reason"], "HOLD_PROTECT")
         self.assertIsNone(res_next)
         self.assertEqual(len(bridge.submitted_intents), 0)
-        self.assertEqual(reloaded["position"]["owned"], 3)
+        self.assertEqual(reloaded["position"]["actual_qty"], 3)
         self.assertEqual(reloaded["position"]["theory"], "3500")
         self.assertEqual(reloaded["position"]["stop"], "10")
         self.assertEqual(reloaded["position"]["profit"], "30")
@@ -571,7 +571,7 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
             session_window=self._session(),
             contract_id="SHFE.rb2701",
         )
-        self.assertEqual(st["position"]["owned"], 3)
+        self.assertEqual(st["position"]["actual_qty"], 3)
         self.assertEqual(sum(f["quantity"] for f in st["fills"]), 3)
 
         # Case B: duplicate terminal reconciliation after restart -> idempotent
@@ -605,7 +605,7 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
             ),
             trading_day="2026-12-18",
         )
-        self.assertEqual(st["position"]["owned"], 3)
+        self.assertEqual(st["position"]["actual_qty"], 3)
         self.assertEqual(len(st["fills"]), 1)
         self.assertEqual(st["fills"][0]["quantity"], 3)
 
@@ -720,7 +720,7 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
         )
         self.assertIsNone(st["pending_order"])
         self.assertIsNotNone(st["position"])
-        self.assertEqual(st["position"]["owned"], 1)
+        self.assertEqual(st["position"]["actual_qty"], 1)
         self.assertEqual(st["position"]["exit_target"], 0)
         self.assertTrue(any(f["effect"] == "REDUCE" and f["quantity"] == 1 for f in st["fills"]))
 
@@ -1427,7 +1427,7 @@ class Fix05TradingDayAndCalendarTests(unittest.TestCase):
         # Reconciliation STILL ran during break and reconciled the filled order & position!
         self.assertIsNone(st["pending_order"])
         self.assertIsNotNone(st["position"])
-        self.assertEqual(st["position"]["owned"], 1)
+        self.assertEqual(st["position"]["actual_qty"], 1)
 
         # 4) Monday morning 2026-12-21 09:05 -> still 2026-12-21, night_reference preserved and now complete
         st["position"] = None

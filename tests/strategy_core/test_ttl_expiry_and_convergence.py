@@ -194,7 +194,8 @@ class TTLExpiryAndConvergenceTests(unittest.TestCase):
         self.assertEqual(st["expired_pending_orders"], [])
         self.assertIsNotNone(st["position"])
         self.assertEqual(st["position"]["direction"], "LONG")
-        self.assertEqual(st["position"]["owned"], 1)
+        self.assertEqual(st["position"]["actual_qty"], 1)
+        self.assertEqual(st["position"]["target_max_qty"], 1)
         self.assertTrue(st["day_stop"])
 
     def test_bound_order_id_call_returned_does_not_ttl_expire(self) -> None:

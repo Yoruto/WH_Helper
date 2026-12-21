@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import time
 from typing import Any
 
 from contracts import (
@@ -194,6 +195,15 @@ class MockBridge:
             positions=self.get_positions(),
             orders=self.get_orders(),
             trades=self.get_trades(),
+            extra={
+                "source": "mock_bridge",
+                "account_id": self.account_id,
+                "captured_mono": time.monotonic(),
+                "stale": False,
+                "positions_complete": True,
+                "orders_complete": True,
+                "trades_complete": True,
+            },
         )
 
     def get_positions(self) -> list[Position]:

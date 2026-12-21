@@ -928,9 +928,9 @@ class WH6Bridge:
                 "account_id": raw.process.masked_account,
                 "account_window_open": raw.account_hwnd is not None,
                 "account_window_minimized": raw.account_window_minimized,
-                "positions_complete": positions is not None and bool(getattr(raw, "positions_complete", True)),
-                "orders_complete": orders is not None and bool(getattr(raw, "orders_complete", True)),
-                "trades_complete": trades is not None and bool(getattr(raw, "trades_complete", True)),
+                "positions_complete": positions is not None and bool(getattr(raw, "positions_complete", False)),
+                "orders_complete": orders is not None and bool(getattr(raw, "orders_complete", False)),
+                "trades_complete": trades is not None and bool(getattr(raw, "trades_complete", False)),
             }
             snap = AccountSnapshot(
                 captured_at=raw.captured_at,

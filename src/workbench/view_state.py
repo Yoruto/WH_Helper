@@ -441,6 +441,20 @@ class SymbolsTableProjection:
     summary_text: str
 
 
+def _format_pos_qty(pos: Mapping[str, Any]) -> str:
+    """Format position quantity using actual_qty (fallback owned/target_max_qty), surfacing cap drift."""
+    actual = (
+        int(pos["actual_qty"])
+        if pos.get("actual_qty") is not None
+        else int(pos.get("owned", pos.get("target_max_qty", 0)) or 0)
+    )
+    if pos.get("target_max_qty") is not None:
+        cap = int(pos["target_max_qty"])
+        if cap != actual:
+            return f"{actual}/{cap}"
+    return str(actual)
+
+
 def derive_symbol_row_update(
     spec: Mapping[str, Any],
     ev: Mapping[str, Any],
@@ -464,7 +478,7 @@ def derive_symbol_row_update(
         day_stop=bool(st.get("day_stop")),
         protected=bool(pos and pos.get("protected")),
     )
-    pos_text = f"{'多' if pos.get('direction') == 'LONG' else '空'} {pos.get('owned', 0)}" if pos else "0"
+    pos_text = f"{'多' if pos.get('direction') == 'LONG' else '空'} {_format_pos_qty(pos)}" if pos else "0"
     return (
         fmt_price(last_val),
         fmt_focus(last_val, triggers, spec),
@@ -513,7 +527,7 @@ def derive_symbols_tables(
         )
         if pos:
             side_cn = "多" if pos.get("direction") == "LONG" else "空"
-            pos_text = f"{side_cn} {pos.get('owned', 0)}"
+            pos_text = f"{side_cn} {_format_pos_qty(pos)}"
         else:
             pos_text = "0"
 
@@ -622,7 +636,7 @@ def derive_selected_explanation(
     if pos:
         side_cn = "多" if pos.get("direction") == "LONG" else "空"
         pos_field = (
-            f"{side_cn}{pos.get('owned')}手 @ {fmt_price(pos.get('theory'))} | "
+            f"{side_cn}{_format_pos_qty(pos)}手 @ {fmt_price(pos.get('theory'))} | "
             f"止{pos.get('stop')} / 盈{pos.get('profit')}"
         )
     else:
@@ -678,7 +692,7 @@ def derive_strategy_state_rows(
         pos = st.get("position")
         if pos:
             side_cn = "多" if pos.get("direction") == "LONG" else "空"
-            pos_txt = f"{side_cn} {pos.get('owned', 0)} 手"
+            pos_txt = f"{side_cn} {_format_pos_qty(pos)} 手"
             theory_txt = fmt_price(pos.get("theory"))
             sl_tp_txt = f"止损 {pos.get('stop')} / 止盈 {pos.get('profit')}"
             peak_txt = fmt_price(pos.get("peak"))

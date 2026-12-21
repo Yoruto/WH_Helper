@@ -89,6 +89,9 @@ def default_symbol_state() -> dict[str, Any]:
         "pending_order": None,
         "fills": [],
         "fill_seq": 0,
+        "seen_trade_keys": [],
+        "external_open_cancels": {},
+        "same_dir_excess_confirm_count": 0,
         "daily_orders_date": None,
         "daily_orders_count": 0,
         "position_cycle_id": None,
@@ -189,6 +192,22 @@ def migrate_state_payload(
         version += 1
 
     normalized = {str(k): (default_symbol_state() | v) for k, v in symbols.items() if isinstance(v, dict)}
+    for st in normalized.values():
+        pos = st.get("position")
+        if isinstance(pos, dict) and ("owned" in pos or "target_max_qty" not in pos or "actual_qty" not in pos):
+            actual = (
+                int(pos["actual_qty"])
+                if pos.get("actual_qty") is not None
+                else int(pos.get("owned", pos.get("target_max_qty", 0)) or 0)
+            )
+            target_max = (
+                int(pos["target_max_qty"])
+                if pos.get("target_max_qty") is not None
+                else int(pos.get("owned", actual) or 0)
+            )
+            pos["target_max_qty"] = max(0, target_max)
+            pos["actual_qty"] = max(0, actual)
+            pos.pop("owned", None)
     return version, normalized
 
 

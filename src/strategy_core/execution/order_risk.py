@@ -41,9 +41,9 @@ def terminal(order: Mapping[str, Any]) -> bool:
 def locally_ttl_expired(order: Mapping[str, Any]) -> bool:
     """Return True when an unconfirmed order's short local TTL expired without forging broker facts."""
     expiry = order.get("local_ttl_expiry")
+    valid_expiry = expiry is True or (isinstance(expiry, dict) and not expiry.get("superseded_by_native"))
     return (
-        isinstance(expiry, dict)
-        and not expiry.get("superseded_by_native")
+        valid_expiry
         and order.get("native_id") is None
         and order.get("broker_state") in {None, "NOT_SEEN"}
         and not order.get("filled_qty")

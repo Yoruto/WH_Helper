@@ -281,6 +281,8 @@ def _run_fd03_read_timeout_no_unknown(tmp_dir: Path) -> ScenarioResult:
 
     caught_read_timeouts = 0
     for _ in range(4):
+        # Advance past M6 read-failure backoff between simulated steps so all 3 injected timeouts fire.
+        runner._account_sync_next_retry_mono = 0.0
         try:
             runner.step(now=now)
         except BridgeError as exc:

@@ -193,6 +193,7 @@ def _record_order_outcome(
             target_meta=target_meta,
             entry_kind=entry_kind,
             is_night=is_night,
+            order_id=res.order_id,
         )
         return
 
@@ -402,6 +403,62 @@ def _submit_order_with_boundary(
     return res
 
 
+def _collect_active_close_orders(
+    *,
+    account: AccountSnapshot,
+    contract_id: str,
+    direction: str,
+    trading_day: str,
+    cycle_id: str | None,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Collect active close order reservations for (contract_id, position direction).
+
+    Returns ``(close_route_orders, reserved_total, reserved_today, reserved_historical)``.
+    """
+    norm_target = contract_id.strip().upper()
+    exp_dir = direction.strip().upper()
+    orders: list[dict[str, Any]] = []
+    reserved_total = 0
+    reserved_today = 0
+    reserved_hist = 0
+    for o in account.orders or []:
+        if o.contract.strip().upper() != norm_target:
+            continue
+        if o.offset == "OPEN":
+            continue
+        if is_terminal_order_status(o.status):
+            continue
+        pos_dir = "LONG" if o.side == "SELL" else "SHORT"
+        if pos_dir != exp_dir:
+            continue
+        orig_qty = int(o.quantity or 0)
+        filled_qty = int(o.filled_quantity or 0)
+        remaining = max(0, orig_qty - filled_qty)
+        if remaining <= 0:
+            continue
+        is_today = o.offset == "CLOSE_TODAY"
+        reserved_total += remaining
+        if is_today:
+            reserved_today += remaining
+        else:
+            reserved_hist += remaining
+        row: dict[str, Any] = {
+            "contract_id": contract_id,
+            "direction": direction,
+            "original_qty": orig_qty,
+            "filled_qty": filled_qty,
+            "reported_fill_qty": filled_qty,
+            "terminal_confirmed": False,
+            "send_state": SendState.UNKNOWN.value if o.status == OrderStatus.UNKNOWN else SendState.NATIVE_SEEN.value,
+            "trading_day": trading_day,
+            "native_offset": "CLOSETODAY" if is_today else "CLOSE",
+        }
+        if cycle_id is not None:
+            row["position_cycle_id"] = cycle_id
+        orders.append(row)
+    return orders, reserved_total, reserved_today, reserved_hist
+
+
 def _plan_close_offsets(
     *,
     state: dict[str, Any],
@@ -411,7 +468,7 @@ def _plan_close_offsets(
     account: AccountSnapshot,
     close_lots: int,
 ) -> list[tuple[Offset, int]]:
-    """Compute exact close offsets via close_routes when fills/native positions allow, else fallback."""
+    """Compute exact close offsets via close_routes deducting active close reservations."""
     pos_rec = next(
         (
             p
@@ -423,6 +480,31 @@ def _plan_close_offsets(
     if pos_rec is None:
         return [("CLOSE", close_lots)]
 
+    cycle_id = state.get("position_cycle_id")
+    active_close_orders, reserved_total, reserved_today, _reserved_hist = _collect_active_close_orders(
+        account=account,
+        contract_id=contract_id,
+        direction=direction,
+        trading_day=trading_day,
+        cycle_id=cycle_id,
+    )
+    available_total = max(0, int(pos_rec.total_qty) - reserved_total)
+    effective_close_lots = min(max(0, int(close_lots)), available_total)
+    if effective_close_lots <= 0:
+        return []
+
+    def _fallback_routes() -> list[tuple[Offset, int]]:
+        if contract_id.split(".")[0].upper() in {"SHFE", "INE"} and pos_rec.today_qty > 0:
+            today_avail = max(0, int(pos_rec.today_qty) - reserved_today)
+            take_today = min(effective_close_lots, today_avail)
+            routes: list[tuple[Offset, int]] = []
+            if take_today > 0:
+                routes.append(("CLOSE_TODAY", take_today))
+            if effective_close_lots > take_today:
+                routes.append(("CLOSE", effective_close_lots - take_today))
+            return routes
+        return [("CLOSE", effective_close_lots)]
+
     native = {
         "today": pos_rec.today_qty,
         "historical": pos_rec.yesterday_qty,
@@ -432,13 +514,7 @@ def _plan_close_offsets(
         f for f in state.get("fills", []) if f.get("contract_id") == contract_id and f.get("direction") == direction
     ]
     if not fills:
-        if contract_id.split(".")[0].upper() in {"SHFE", "INE"} and pos_rec.today_qty > 0:
-            take_today = min(close_lots, pos_rec.today_qty)
-            routes: list[tuple[Offset, int]] = [("CLOSE_TODAY", take_today)]
-            if close_lots > take_today:
-                routes.append(("CLOSE", close_lots - take_today))
-            return routes
-        return [("CLOSE", close_lots)]
+        return _fallback_routes()
 
     try:
         plan = close_routes(
@@ -447,18 +523,22 @@ def _plan_close_offsets(
             current_day=trading_day,
             fills=fills,
             native=native,
-            orders=[],
+            orders=active_close_orders,
             target_quantity=close_lots,
-            position_cycle_id=state.get("position_cycle_id"),
+            position_cycle_id=cycle_id,
             allow_external=True,
         )
         mapped: list[tuple[Offset, int]] = []
         for r in plan.get("routes", []):
             off: Offset = "CLOSE_TODAY" if r["native_offset"] == "CLOSETODAY" else "CLOSE"
             mapped.append((off, int(r["quantity"])))
-        return mapped or [("CLOSE", close_lots)]
+        if mapped:
+            return mapped
+        if "TARGET_COVERED_BY_PENDING" in (plan.get("routing_reasons") or []):
+            return []
+        return _fallback_routes()
     except TraderError:
-        return [("CLOSE", close_lots)]
+        return _fallback_routes()
 
 
 _URGENT_CLOSE_REASONS = frozenset(

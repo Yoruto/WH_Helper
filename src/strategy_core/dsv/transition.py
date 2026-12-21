@@ -489,7 +489,11 @@ def _ordinary_target(
 
 def protect(position, tick, settings, spec):
     """Evaluate one current quote in the source protection order."""
-    owned = position["owned"]
+    owned = (
+        int(position["actual_qty"])
+        if "actual_qty" in position and position["actual_qty"] is not None
+        else int(position.get("owned") or position.get("target_max_qty") or 0)
+    )
     if not owned or position["exit_target"] == 0 or price_value(tick.get("last")) is None:
         return position, []
     last = float(tick["last"])

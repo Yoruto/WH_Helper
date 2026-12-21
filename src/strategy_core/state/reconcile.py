@@ -4,10 +4,279 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import time
-from typing import Any
+from typing import Any, Mapping
 
-from contracts import AccountSnapshot, OrderStatus, is_terminal_order_status
+from contracts import AccountSnapshot, Order, OrderStatus, is_terminal_order_status
 from strategy_core.execution.types import BrokerOrderState, SendState
+
+
+def position_actual_qty(pos: Mapping[str, Any] | None) -> int:
+    """Return latest reconciled actual account quantity for a strategy position."""
+    if not isinstance(pos, Mapping):
+        return 0
+    if "actual_qty" in pos and pos["actual_qty"] is not None:
+        return max(0, int(pos["actual_qty"]))
+    if "owned" in pos and pos["owned"] is not None:
+        return max(0, int(pos["owned"]))
+    if "target_max_qty" in pos and pos["target_max_qty"] is not None:
+        return max(0, int(pos["target_max_qty"]))
+    return 0
+
+
+def position_target_max_qty(pos: Mapping[str, Any] | None) -> int:
+    """Return strategy-allowed maximum quantity for a position (upper cap, never auto-adds)."""
+    if not isinstance(pos, Mapping):
+        return 0
+    if "target_max_qty" in pos and pos["target_max_qty"] is not None:
+        return max(0, int(pos["target_max_qty"]))
+    if "owned" in pos and pos["owned"] is not None:
+        return max(0, int(pos["owned"]))
+    if "actual_qty" in pos and pos["actual_qty"] is not None:
+        return max(0, int(pos["actual_qty"]))
+    return 0
+
+
+def normalize_position_quantities(pos: dict[str, Any]) -> dict[str, Any]:
+    """Migrate legacy position['owned'] into explicit target_max_qty and actual_qty."""
+    if "target_max_qty" not in pos:
+        pos["target_max_qty"] = position_target_max_qty(pos)
+    if "actual_qty" not in pos:
+        pos["actual_qty"] = position_actual_qty(pos)
+    pos.pop("owned", None)
+    return pos
+
+
+def _snapshot_extra(account: AccountSnapshot) -> dict[str, Any]:
+    return account.extra if isinstance(account.extra, dict) else {}
+
+
+def is_positions_complete(account: AccountSnapshot) -> bool:
+    """Return True when account.positions is present and not explicitly marked incomplete/stale."""
+    if account.positions is None:
+        return False
+    extra = _snapshot_extra(account)
+    if extra.get("positions_complete") is False or extra.get("stale") is True:
+        return False
+    return True
+
+
+def is_orders_complete(account: AccountSnapshot) -> bool:
+    """Return True when account.orders is present and not explicitly marked incomplete/stale."""
+    if account.orders is None:
+        return False
+    extra = _snapshot_extra(account)
+    if extra.get("orders_complete") is False or extra.get("stale") is True:
+        return False
+    return True
+
+
+def is_trades_complete(account: AccountSnapshot) -> bool:
+    """Return True when account.trades is present and not explicitly marked incomplete/stale."""
+    if account.trades is None:
+        return False
+    extra = _snapshot_extra(account)
+    if extra.get("trades_complete") is False or extra.get("stale") is True:
+        return False
+    return True
+
+
+def is_stable_trade_id(trade_id: str | None) -> bool:
+    """Return True only for real broker trade IDs (excluding WH6 row-index fallbacks)."""
+    tid = (trade_id or "").strip()
+    if not tid:
+        return False
+    if tid.startswith("wh6-trd-"):
+        return False
+    return True
+
+
+def build_trade_key(account_id: str | None, trading_day: str, trade_id: str) -> str:
+    """Build an idempotent key for a verified broker trade record."""
+    acct = (account_id or "").strip()
+    tid = trade_id.strip()
+    if acct:
+        return f"trd:{acct}:{trading_day}:{tid}"
+    return f"trd:{trading_day}:{tid}"
+
+
+_MAX_SEEN_TRADE_KEYS = 200
+
+
+def _order_fill_qty_in_fills(
+    fills: list[dict[str, Any]],
+    *,
+    order_id: str,
+    effect: str,
+    real_only: bool = False,
+    synthetic_only: bool = False,
+) -> int:
+    oid = order_id.strip()
+    if not oid:
+        return 0
+    synth_prefix = f"ord-{oid}"
+    total = 0
+    for f in fills:
+        if f.get("effect") != effect:
+            continue
+        tk = str(f.get("trade_key") or "")
+        is_real = tk.startswith("trd:") and str(f.get("order_id") or "").strip() == oid
+        is_synth = tk == synth_prefix or tk.startswith(f"{synth_prefix}-")
+        if real_only and not is_real:
+            continue
+        if synthetic_only and not is_synth:
+            continue
+        if not real_only and not synthetic_only and not (is_real or is_synth):
+            continue
+        total += int(f.get("quantity") or 0)
+    return total
+
+
+def _remember_seen_trade_key(symbol_state: dict[str, Any], trade_key: str) -> None:
+    seen = symbol_state.setdefault("seen_trade_keys", [])
+    if not isinstance(seen, list):
+        seen = []
+        symbol_state["seen_trade_keys"] = seen
+    if trade_key in seen:
+        return
+    seen.append(trade_key)
+    if len(seen) > _MAX_SEEN_TRADE_KEYS:
+        del seen[:-_MAX_SEEN_TRADE_KEYS]
+
+
+def active_open_orders_for_contract(account: AccountSnapshot, contract_id: str) -> list[Order]:
+    """Return all non-terminal OPEN broker orders with remaining quantity for contract_id."""
+    if account.orders is None:
+        return []
+    target = _normalize_contract(contract_id)
+    result: list[Order] = []
+    for o in account.orders:
+        if _normalize_contract(o.contract) != target:
+            continue
+        if o.offset != "OPEN":
+            continue
+        if is_terminal_order_status(o.status):
+            continue
+        remaining = max(0, int(o.quantity or 0) - int(o.filled_quantity or 0))
+        if remaining > 0:
+            result.append(o)
+    return result
+
+
+def unmatched_active_open_orders(
+    account: AccountSnapshot,
+    contract_id: str,
+    pending: Mapping[str, Any] | None,
+) -> list[Order]:
+    """Return active OPEN broker orders for contract_id that do not match local pending_order."""
+    active_opens = active_open_orders_for_contract(account, contract_id)
+    if not isinstance(pending, Mapping):
+        return active_opens
+    p_oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
+    p_cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
+    out: list[Order] = []
+    for o in active_opens:
+        o_oid = (o.order_id or "").strip()
+        o_cid = (o.client_order_id or "").strip()
+        if (p_oid and o_oid == p_oid) or (p_cid and o_cid == p_cid):
+            continue
+        out.append(o)
+    return out
+
+
+def sync_account_trades(
+    symbol_state: dict[str, Any],
+    contract_id: str,
+    account: AccountSnapshot,
+    *,
+    trading_day: str | None,
+) -> list[str]:
+    """Independently import broker trades with stable trade IDs, deduplicating against ord-* fills."""
+    if not trading_day or not is_trades_complete(account):
+        return []
+    assert account.trades is not None
+    target = _normalize_contract(contract_id)
+    acct_id = str(_snapshot_extra(account).get("account_id") or "").strip() or None
+    fills: list[dict[str, Any]] = symbol_state.setdefault("fills", [])
+    seen_keys = symbol_state.setdefault("seen_trade_keys", [])
+    if not isinstance(seen_keys, list):
+        seen_keys = []
+        symbol_state["seen_trade_keys"] = seen_keys
+    seen_set = set(seen_keys) | {str(f.get("trade_key") or "") for f in fills}
+    pending = symbol_state.get("pending_order")
+    pending_oid = (
+        str(pending.get("order_id") or pending.get("native_id") or "").strip() if isinstance(pending, dict) else ""
+    )
+    warnings: list[str] = []
+    for trd in account.trades:
+        if _normalize_contract(trd.contract) != target:
+            continue
+        if not is_stable_trade_id(trd.trade_id):
+            continue
+        qty = int(trd.quantity or 0)
+        if qty <= 0:
+            continue
+        trade_key = build_trade_key(acct_id, trading_day, trd.trade_id)
+        if trade_key in seen_set:
+            continue
+        effect = "OPEN" if trd.offset == "OPEN" else "REDUCE"
+        pos_dir = (
+            ("LONG" if trd.side == "BUY" else "SHORT")
+            if effect == "OPEN"
+            else ("LONG" if trd.side == "SELL" else "SHORT")
+        )
+        offset_kind = (
+            "CLOSE_TODAY"
+            if trd.offset == "CLOSE_TODAY"
+            else ("CLOSE_YESTERDAY" if trd.offset == "CLOSE_YESTERDAY" else "CLOSE")
+        )
+        oid = (trd.order_id or "").strip()
+        if oid:
+            synth_qty = _order_fill_qty_in_fills(fills, order_id=oid, effect=effect, synthetic_only=True)
+            real_qty = _order_fill_qty_in_fills(fills, order_id=oid, effect=effect, real_only=True)
+            if synth_qty >= real_qty + qty:
+                _remember_seen_trade_key(symbol_state, trade_key)
+                seen_set.add(trade_key)
+                continue
+        managed = bool(oid and pending_oid and oid == pending_oid)
+        record_fill_from_order(
+            symbol_state,
+            contract_id=contract_id,
+            direction=pos_dir,
+            effect=effect,
+            offset_kind=offset_kind,
+            quantity=qty,
+            trading_day=trading_day,
+            trade_key=trade_key,
+            position_cycle_id=symbol_state.get("position_cycle_id"),
+            order_id=oid or None,
+            managed=managed,
+        )
+        _remember_seen_trade_key(symbol_state, trade_key)
+        seen_set.add(trade_key)
+        warnings.append(f"TRADE_SYNCED:{trd.trade_id}:{effect}:{qty}")
+    return warnings
+
+
+def active_close_reserved_qty(account: AccountSnapshot, contract_id: str, direction: str) -> int:
+    """Return total remaining quantity reserved by active close orders for (contract_id, position direction)."""
+    if account.orders is None:
+        return 0
+    target = _normalize_contract(contract_id)
+    exp_dir = direction.strip().upper()
+    total = 0
+    for o in account.orders:
+        if _normalize_contract(o.contract) != target:
+            continue
+        if o.offset == "OPEN":
+            continue
+        if is_terminal_order_status(o.status):
+            continue
+        pos_dir = "LONG" if o.side == "SELL" else "SHORT"
+        if pos_dir != exp_dir:
+            continue
+        remaining = max(0, int(o.quantity or 0) - int(o.filled_quantity or 0))
+        total += remaining
+    return total
 
 
 def _normalize_contract(value: str) -> str:
@@ -41,6 +310,8 @@ def record_fill_from_order(
     trading_day: str,
     trade_key: str,
     position_cycle_id: str | None = None,
+    order_id: str | None = None,
+    managed: bool = True,
 ) -> None:
     """Append an idempotent fill record to symbol_state['fills'] for close_routes."""
     if quantity <= 0:
@@ -58,7 +329,10 @@ def record_fill_from_order(
         "quantity": int(quantity),
         "effect": effect,
         "trade_key": trade_key,
+        "managed": bool(managed),
     }
+    if order_id:
+        row["order_id"] = str(order_id).strip()
     if effect == "REDUCE":
         row["offset_kind"] = offset_kind
     if position_cycle_id is not None:
@@ -99,6 +373,8 @@ def apply_order_fill_to_state(
     entry_kind: str | None = None,
     is_night: bool = False,
     update_position: bool = True,
+    order_id: str | None = None,
+    managed: bool = True,
 ) -> None:
     """Apply an observed fill (OPEN or REDUCE) idempotently to fills and strategy position."""
     if filled_qty <= 0:
@@ -118,18 +394,29 @@ def apply_order_fill_to_state(
             if entry_kind:
                 meta["entry_kind"] = entry_kind
             symbol_state["last_open_target"] = meta
-    already_recorded = any(f.get("trade_key") == trade_key for f in symbol_state.get("fills", []))
-    record_fill_from_order(
-        symbol_state,
-        contract_id=contract_id,
-        direction=pos_dir,
-        effect=effect,
-        offset_kind=offset_kind,
-        quantity=int(filled_qty),
-        trading_day=trading_day,
-        trade_key=trade_key,
-        position_cycle_id=symbol_state.get("position_cycle_id"),
-    )
+    fills: list[dict[str, Any]] = symbol_state.setdefault("fills", [])
+    already_recorded = any(f.get("trade_key") == trade_key for f in fills)
+    oid_clean = (order_id or "").strip()
+    skip_synth_lot = False
+    if not already_recorded and trade_key.startswith("ord-") and oid_clean:
+        real_qty = _order_fill_qty_in_fills(fills, order_id=oid_clean, effect=effect, real_only=True)
+        synth_qty = _order_fill_qty_in_fills(fills, order_id=oid_clean, effect=effect, synthetic_only=True)
+        if real_qty >= synth_qty + int(filled_qty):
+            skip_synth_lot = True
+    if not skip_synth_lot:
+        record_fill_from_order(
+            symbol_state,
+            contract_id=contract_id,
+            direction=pos_dir,
+            effect=effect,
+            offset_kind=offset_kind,
+            quantity=int(filled_qty),
+            trading_day=trading_day,
+            trade_key=trade_key,
+            position_cycle_id=symbol_state.get("position_cycle_id"),
+            order_id=oid_clean or None,
+            managed=managed,
+        )
     if already_recorded:
         return
     if effect == "OPEN" and is_night:
@@ -141,7 +428,8 @@ def apply_order_fill_to_state(
         if pos is None:
             symbol_state["position"] = {
                 "direction": pos_dir,
-                "owned": int(filled_qty),
+                "target_max_qty": int(filled_qty),
+                "actual_qty": int(filled_qty),
                 "theory": str(target_meta["theory"]),
                 "stop": str(target_meta["stop"]),
                 "profit": str(target_meta["profit"]),
@@ -152,15 +440,20 @@ def apply_order_fill_to_state(
                 "entry_kind": entry_kind or target_meta.get("entry_kind") or "NORMAL_ENTRY",
             }
         elif pos.get("direction") == pos_dir:
-            pos["owned"] = int(pos.get("owned", 0)) + int(filled_qty)
+            normalize_position_quantities(pos)
+            pos["target_max_qty"] = position_target_max_qty(pos) + int(filled_qty)
+            pos["actual_qty"] = position_actual_qty(pos) + int(filled_qty)
     elif effect == "REDUCE" and symbol_state.get("position") is not None:
         pos = symbol_state["position"]
-        remaining = int(pos.get("owned", 0)) - int(filled_qty)
-        if remaining <= 0:
-            symbol_state["position"] = None
-            symbol_state["position_cycle_id"] = None
-        else:
-            pos["owned"] = remaining
+        normalize_position_quantities(pos)
+        if pos.get("direction") == pos_dir:
+            remaining = position_actual_qty(pos) - int(filled_qty)
+            if remaining <= 0:
+                symbol_state["position"] = None
+                symbol_state["position_cycle_id"] = None
+            else:
+                pos["actual_qty"] = remaining
+                pos["target_max_qty"] = min(position_target_max_qty(pos), remaining)
 
 
 # OnlineTrader-aligned short anti-dup TTLs for unconfirmed orders absent from a fresh complete snapshot.
@@ -290,6 +583,7 @@ def _reconcile_late_expired_orders(
                 trade_key=f"ord-{order.order_id or cid}-late-{observed_filled}",
                 target_meta=entry.get("target"),
                 update_position=update_pos,
+                order_id=order.order_id or None,
             )
             entry["applied_fill_qty"] = observed_filled
         if str(entry.get("effect") or "").upper() == "OPEN" and (
@@ -325,14 +619,27 @@ def reconcile_symbol_state(
 ) -> list[str]:
     """Reconcile persisted DSV position & pending order against normalized account data."""
     warnings: list[str] = []
-    if account.positions is None:
-        return ["POSITIONS_UNAVAILABLE"]
+    # Independent broker trade sync runs even if positions table is temporarily unavailable.
+    warnings.extend(sync_account_trades(symbol_state, contract_id, account, trading_day=trading_day))
+    if not is_positions_complete(account):
+        warnings.insert(0, "POSITIONS_UNAVAILABLE")
+        return warnings
+    assert account.positions is not None
+    orders_complete = is_orders_complete(account)
 
     target = _normalize_contract(contract_id)
     matching_pos = [p for p in account.positions if _normalize_contract(p.contract) == target]
 
+    # Determine whether this contract has any active or unconfirmed OPEN order before shrinking/converging.
+    pending_before = symbol_state.get("pending_order")
+    pending_is_open = isinstance(pending_before, dict) and str(pending_before.get("effect") or "").upper() == "OPEN"
+    active_opens = active_open_orders_for_contract(account, contract_id) if orders_complete else []
+    has_open_in_flight = pending_is_open or bool(active_opens)
+
     pos = symbol_state.get("position")
-    prev_pos_owned = int(pos.get("owned", 0)) if pos is not None else 0
+    if isinstance(pos, dict):
+        normalize_position_quantities(pos)
+    prev_pos_owned = position_actual_qty(pos)
     prev_cycle_id = symbol_state.get("position_cycle_id")
     drift_no_pos_warning: str | None = None
     if pos is not None:
@@ -343,21 +650,50 @@ def reconcile_symbol_state(
             warnings.append(drift_no_pos_warning)
             symbol_state["position"] = None
             symbol_state["position_cycle_id"] = None
+            symbol_state["same_dir_excess_confirm_count"] = 0
         else:
             actual_qty = int(matched[0].total_qty)
-            if actual_qty != int(pos.get("owned", 0)):
-                warnings.append(f"QTY_SYNC:{pos.get('owned')}->{actual_qty}")
-                pos["owned"] = actual_qty
+            prev_actual = position_actual_qty(pos)
+            target_max = position_target_max_qty(pos)
+            if actual_qty != prev_actual:
+                warnings.append(f"QTY_SYNC:{prev_actual}->{actual_qty}")
+                pos["actual_qty"] = actual_qty
+            if actual_qty < target_max:
+                if orders_complete and not has_open_in_flight:
+                    # External/manual reduction shrinks strategy upper cap so we never auto-reopen.
+                    pos["target_max_qty"] = actual_qty
+                    warnings.append(f"TARGET_MAX_SHRUNK:{target_max}->{actual_qty}")
+                symbol_state["same_dir_excess_confirm_count"] = 0
+            elif actual_qty > target_max:
+                # Never inflate target_max_qty to match broker excess; confirm across consecutive snapshots.
+                warnings.append(f"SAME_DIR_EXCESS:actual={actual_qty}>target_max={target_max}")
+                if orders_complete and not has_open_in_flight:
+                    symbol_state["same_dir_excess_confirm_count"] = (
+                        int(symbol_state.get("same_dir_excess_confirm_count") or 0) + 1
+                    )
+                else:
+                    symbol_state["same_dir_excess_confirm_count"] = 0
+            else:
+                symbol_state["same_dir_excess_confirm_count"] = 0
     elif matching_pos:
+        symbol_state["same_dir_excess_confirm_count"] = 0
         target_meta = symbol_state.get("last_open_target") or (symbol_state.get("pending_order") or {}).get("target")
         adopted = next(
             (p for p in matching_pos if target_meta and p.direction == target_meta.get("direction")),
             None,
         )
         if adopted is not None and target_meta is not None:
+            adopted_actual = int(adopted.total_qty)
+            try:
+                adopted_cap = max(1, int(target_meta.get("quantity") or adopted_actual))
+            except (TypeError, ValueError):
+                adopted_cap = adopted_actual
+            # Never inflate target_max_qty past the strategy's intended entry quantity.
+            adopted_target_max = min(adopted_actual, adopted_cap) if adopted_actual > adopted_cap else adopted_actual
             symbol_state["position"] = {
                 "direction": adopted.direction,
-                "owned": int(adopted.total_qty),
+                "target_max_qty": adopted_target_max,
+                "actual_qty": adopted_actual,
                 "theory": str(target_meta["theory"]),
                 "stop": str(target_meta["stop"]),
                 "profit": str(target_meta["profit"]),
@@ -371,6 +707,8 @@ def reconcile_symbol_state(
                 symbol_state["position_cycle_id"] = f"cyc-{contract_id}"
         else:
             warnings.append(f"UNTRACKED_POS:{contract_id}:{len(matching_pos)}")
+    else:
+        symbol_state["same_dir_excess_confirm_count"] = 0
 
     pending = symbol_state.get("pending_order")
     if pending is not None and bool(pending.get("definitely_not_sent")):
@@ -379,7 +717,7 @@ def reconcile_symbol_state(
         warnings.append(f"PENDING_CLEARED_NOT_SENT:{cid}")
         pending = None
 
-    if pending is not None and account.orders is None:
+    if pending is not None and not orders_complete:
         pending["sync_missing"] = True
         warnings.append(f"ORDERS_UNAVAILABLE:{contract_id}")
     elif pending is not None and account.orders is not None:
@@ -409,6 +747,8 @@ def reconcile_symbol_state(
             can_ttl_expire = (
                 not oid
                 and has_timestamp
+                and orders_complete
+                and is_positions_complete(account)
                 and ambig_count == 0
                 and p_send_state
                 in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value, SendState.CALL_RETURNED.value}
@@ -469,7 +809,7 @@ def reconcile_symbol_state(
                 delta_to_apply = max(0, effective_filled - already_applied)
                 if delta_to_apply > 0 and trading_day:
                     cur_pos = symbol_state.get("position")
-                    cur_owned = int(cur_pos.get("owned", 0)) if cur_pos is not None else 0
+                    cur_owned = position_actual_qty(cur_pos)
                     order_pos_dir = "LONG" if order.side == "SELL" else "SHORT"
                     reduce_needs_sync = (
                         order.offset != "OPEN"
@@ -495,6 +835,7 @@ def reconcile_symbol_state(
                         target_meta=pending.get("target"),
                         update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos)
                         or reduce_needs_sync,
+                        order_id=order.order_id or None,
                     )
                     pending["applied_fill_qty"] = effective_filled
                     if restored_cycle and symbol_state.get("position") is None:
@@ -536,10 +877,11 @@ def reconcile_symbol_state(
                         else f"ord-{order.order_id or cid}-partial-{observed_filled}",
                         target_meta=pending.get("target"),
                         update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos),
+                        order_id=order.order_id or None,
                     )
                     pending["applied_fill_qty"] = observed_filled
 
-    if account.orders is not None:
+    if orders_complete:
         warnings.extend(
             _reconcile_late_expired_orders(
                 symbol_state,
