@@ -127,6 +127,7 @@ class LoadedConfig:
     symbols_wrapped: bool = True
     trade_file_ref: str | None = None
     symbols_file_ref: str | None = None
+    inline_trade_keys: frozenset[str] = frozenset()
 
     @property
     def is_split(self) -> bool:
@@ -186,6 +187,7 @@ def load_app_config(
 
     raw_trade_file = raw.get("trade_file")
     trade_file_ref = str(raw_trade_file) if raw_trade_file else None
+    inline_trade_keys: frozenset[str] = frozenset()
     effective.pop("trade_file", None)
     if raw_trade_file:
         trade_path = resolve_app_path(str(raw_trade_file), base=anchor_dir)
@@ -203,6 +205,7 @@ def load_app_config(
         # Inline overrides in runtime.json (if any) layer cleanly over trade_file
         inline_trade = raw.get("trade")
         if isinstance(inline_trade, dict):
+            inline_trade_keys = frozenset(inline_trade.keys())
             trade_dict.update(inline_trade)
         effective["trade"] = trade_dict
     else:
@@ -235,16 +238,42 @@ def load_app_config(
         symbols_wrapped=symbols_wrapped,
         trade_file_ref=trade_file_ref,
         symbols_file_ref=symbols_file_ref,
+        inline_trade_keys=inline_trade_keys,
     )
 
 
 def save_trade_config(loaded: LoadedConfig, trade: Mapping[str, Any]) -> None:
-    """Persist ``trade`` settings to ``trade.json`` (split mode) or the monolithic config file."""
+    """Persist ``trade`` settings respecting ownership in split, single-file, and mixed modes."""
     snapshot = dict(trade)
-    loaded.config["trade"] = snapshot
     if loaded.trade_path is not None:
-        _atomic_write_json(loaded.trade_path, snapshot)
+        if not loaded.inline_trade_keys:
+            loaded.config["trade"] = snapshot
+            _atomic_write_json(loaded.trade_path, snapshot)
+            return
+        # Mixed mode: write inline-owned keys back to runtime.json and remaining keys to trade_file
+        # with best-effort rollback if the second write fails.
+        orig_trade_raw = loaded.trade_path.read_text(encoding="utf-8-sig") if loaded.trade_path.exists() else None
+        orig_rt_raw = loaded.config_path.read_text(encoding="utf-8-sig") if loaded.config_path.exists() else None
+        rt_doc = _read_json_file(loaded.config_path, label="主配置文件")
+        if not isinstance(rt_doc, dict):
+            raise ValueError(f"主配置文件格式无效（期望 JSON 对象）: {loaded.config_path}")
+        file_trade = {k: v for k, v in snapshot.items() if k not in loaded.inline_trade_keys}
+        inline_trade = {k: v for k, v in snapshot.items() if k in loaded.inline_trade_keys}
+        rt_doc["trade"] = inline_trade
+        if loaded.trade_file_ref:
+            rt_doc["trade_file"] = loaded.trade_file_ref
+        _atomic_write_json(loaded.trade_path, file_trade)
+        try:
+            _atomic_write_json(loaded.config_path, rt_doc)
+        except Exception:
+            if orig_trade_raw is not None:
+                loaded.trade_path.write_text(orig_trade_raw, encoding="utf-8")
+            if orig_rt_raw is not None:
+                loaded.config_path.write_text(orig_rt_raw, encoding="utf-8")
+            raise
+        loaded.config["trade"] = snapshot
         return
+    loaded.config["trade"] = snapshot
     _atomic_write_json(loaded.config_path, loaded.config)
 
 
@@ -260,11 +289,15 @@ def save_symbols_config(loaded: LoadedConfig, symbols: list[dict[str, Any]]) -> 
 
 
 def save_runtime_config(loaded: LoadedConfig) -> None:
-    """Persist runtime config (stripping inline trade/symbols when backed by split files)."""
+    """Persist runtime config (preserving mixed-mode inline trade overrides when present)."""
     if loaded.is_split:
         runtime_doc = dict(loaded.config)
         if loaded.trade_path is not None:
-            runtime_doc.pop("trade", None)
+            if loaded.inline_trade_keys:
+                cur_trade = loaded.config.get("trade") or {}
+                runtime_doc["trade"] = {k: cur_trade[k] for k in loaded.inline_trade_keys if k in cur_trade}
+            else:
+                runtime_doc.pop("trade", None)
             if loaded.trade_file_ref:
                 runtime_doc["trade_file"] = loaded.trade_file_ref
         if loaded.symbols_path is not None:

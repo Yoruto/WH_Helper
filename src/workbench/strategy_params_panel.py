@@ -767,20 +767,6 @@ class StrategyParametersPanel(QWidget):
                     tooltip="仅在开盘追价窗口内生效，上限 = max(1, round(open_offset × 该比例))；OnlineTrader 默认 0.05",
                 ),
                 self._make_input(
-                    "no_chase_tolerance",
-                    "不追价容差（预留）",
-                    "decimal",
-                    card,
-                    tooltip="预留兼容字段：当前 WH_Helper 策略核心未读取该值",
-                ),
-                self._make_input(
-                    "open_gap_max_ratio",
-                    "开盘价差比例（预留）",
-                    "ratio",
-                    card,
-                    tooltip="预留兼容字段：当前 WH_Helper 策略核心未读取该值",
-                ),
-                self._make_input(
                     "limit_fallback_ratio",
                     "限价保护偏移比例",
                     "ratio",
@@ -820,12 +806,6 @@ class StrategyParametersPanel(QWidget):
                     "激进自动算量模式",
                     card,
                     tooltip="仅在自动算量（下单手数 = 0）时生效：忽略全账户总预算限制，仅受单品种预算与风控阈值约束",
-                ),
-                self._make_switch(
-                    "chase_base_now",
-                    "追价以现价为基准（预留）",
-                    card,
-                    tooltip="预留兼容字段：当前 WH_Helper 策略核心未读取该值",
                 ),
             ],
         )

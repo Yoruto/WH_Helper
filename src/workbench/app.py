@@ -1317,24 +1317,35 @@ class StrategyWorkbench(QMainWindow):
             return False
 
         from strategy_core.state import StateStore, reconcile_symbol_state
+        import json as _json
+        import time as _time
 
         store = StateStore(self._config_service.state_file_path())
-        states = store.load()
-        changed = False
+        try:
+            states = store.load()
+        except Exception as exc:
+            self.append_log(f"[ERROR] 状态文件读取失败，已中止核对且未覆盖原文件: {exc}")
+            return False
+        before_json = _json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         resolved: list[str] = []
+        now_ts = _time.time()
         for cid, st in states.items():
             if not isinstance(st, dict) or st.get("pending_order") is None:
                 continue
             had_pending = True
-            warns = reconcile_symbol_state(st, cid, snap, trading_day=st.get("trading_day"))
+            warns = reconcile_symbol_state(st, cid, snap, trading_day=st.get("trading_day"), now_ts=now_ts)
             if had_pending and (st.get("pending_order") is None or any(w.startswith("PENDING_BOUND:") for w in warns)):
                 resolved.append(cid)
-                changed = True
             if warns:
                 self._latest_warnings[cid] = list(warns)
-        if changed:
-            store.save(states)
-            self._saved_states = states
+        after_json = _json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if after_json != before_json:
+            try:
+                store.save_if_dirty(states)
+                self._saved_states = states
+            except Exception as exc:
+                self.append_log(f"[ERROR] 自动核对结果保存失败，责任未解除: {exc}")
+                return False
         notify_fn = getattr(self._bridge, "notify_core_reconciled", None)
         if callable(notify_fn):
             has_remaining = any(

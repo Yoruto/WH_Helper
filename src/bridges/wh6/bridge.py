@@ -298,6 +298,11 @@ class WH6Bridge:
             else RecoveryConfig.from_dict(recovery_config)
         )
         self._lock_wait_timeout = max(1.0, min(5.0, float(self._recovery_config.operation_timeout_seconds)))
+        self._cached_orders_filter_mode: str | None = None
+        self._last_filter_probe_mono: float = 0.0
+        self._filter_probe_failures: int = 0
+        self._filter_probe_next_retry_mono: float = 0.0
+        self._filter_probe_min_interval_seconds: float = 15.0
         self._recovery = WH6RecoveryManager(
             config=self._recovery_config,
             exe_path=self.exe_path,
@@ -619,6 +624,50 @@ class WH6Bridge:
                 self._watchdog.start()
             return self.get_status()
 
+    def _reset_orders_filter_cache(self) -> None:
+        self._cached_orders_filter_mode = None
+        self._last_filter_probe_mono = 0.0
+        self._filter_probe_failures = 0
+        self._filter_probe_next_retry_mono = 0.0
+
+    def refresh_orders_filter_mode(
+        self,
+        orders_hwnd: int,
+        *,
+        acct_hwnd: int | None = None,
+        force: bool = False,
+    ) -> str | None:
+        """On-demand cooldown-guarded wrapper around reader.probe_orders_filter_mode (never per-tick)."""
+        now_mono = time.monotonic()
+        if not force:
+            if now_mono < self._filter_probe_next_retry_mono:
+                return self._cached_orders_filter_mode
+            if (
+                self._last_filter_probe_mono > 0.0
+                and (now_mono - self._last_filter_probe_mono) < self._filter_probe_min_interval_seconds
+            ):
+                return self._cached_orders_filter_mode
+        self._acquire_ui_lock_bounded("probe_orders_filter_mode")
+        try:
+            from bridges.wh6.reader import probe_orders_filter_mode
+
+            self._last_filter_probe_mono = time.monotonic()
+            mode = probe_orders_filter_mode(orders_hwnd, acct_hwnd=acct_hwnd)
+            if mode in {"ALL", "CANCELABLE", "CANCELED"}:
+                self._cached_orders_filter_mode = mode
+                self._filter_probe_failures = 0
+                self._filter_probe_next_retry_mono = 0.0
+            else:
+                self._cached_orders_filter_mode = None
+                self._filter_probe_failures += 1
+                backoff = min(
+                    60.0, self._filter_probe_min_interval_seconds * (2 ** min(self._filter_probe_failures - 1, 2))
+                )
+                self._filter_probe_next_retry_mono = time.monotonic() + backoff
+            return self._cached_orders_filter_mode
+        finally:
+            self._ui_lock.release()
+
     def disconnect(self, timeout: float = 2.0) -> bool:
         if not self._watchdog.stop(timeout=timeout):
             return False
@@ -628,6 +677,7 @@ class WH6Bridge:
             self._process = None
             self._executor = None
             self._last_account_report = None
+            self._reset_orders_filter_cache()
             return True
         finally:
             self._ui_lock.release()
@@ -1029,6 +1079,7 @@ class WH6Bridge:
                 "orders_complete": orders_complete,
                 "trades_complete": trades_complete,
                 "order_fill_trades": order_fill_trades,
+                "orders_filter_mode": getattr(self, "_cached_orders_filter_mode", None),
             }
             snap = AccountSnapshot(
                 captured_at=raw.captured_at,
