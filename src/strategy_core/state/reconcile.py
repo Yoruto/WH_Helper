@@ -571,6 +571,39 @@ def _pending_ttl_seconds(pending: dict[str, Any]) -> float:
     return UNCONFIRMED_PENDING_TTL_SECONDS
 
 
+def _sync_open_target_max_from_order_fill(
+    symbol_state: dict[str, Any],
+    *,
+    pending: dict[str, Any],
+    order_side: str,
+    confirmed_filled: int,
+    warnings: list[str],
+) -> None:
+    """Advance same-direction position.target_max_qty for additional confirmed fills of this OPEN order.
+
+    Idempotent and strictly bounded by ``min(confirmed_filled, original_qty)`` so partial fills
+    that later complete never get misclassified as ``SAME_DIR_EXCESS``, while genuine broker
+    excess above the strategy's intended order quantity continues to trigger convergence.
+    """
+    cur_pos = symbol_state.get("position")
+    if not isinstance(cur_pos, dict):
+        return
+    open_pos_dir = "LONG" if order_side == "BUY" else "SHORT"
+    if cur_pos.get("direction") != open_pos_dir:
+        return
+    normalize_position_quantities(cur_pos)
+    intended_qty = _pending_original_qty(pending)
+    capped_fill = min(int(confirmed_filled), intended_qty) if intended_qty > 0 else int(confirmed_filled)
+    if capped_fill <= 0:
+        return
+    old_target = position_target_max_qty(cur_pos)
+    if capped_fill > old_target:
+        cur_pos["target_max_qty"] = capped_fill
+    if position_actual_qty(cur_pos) <= position_target_max_qty(cur_pos):
+        symbol_state["same_dir_excess_confirm_count"] = 0
+        warnings[:] = [w for w in warnings if not w.startswith("SAME_DIR_EXCESS:")]
+
+
 def _reconcile_late_expired_orders(
     symbol_state: dict[str, Any],
     contract_id: str,
@@ -910,6 +943,14 @@ def reconcile_symbol_state(
                         or reduce_needs_sync,
                         order_id=order.order_id or None,
                     )
+                    if order.offset == "OPEN":
+                        _sync_open_target_max_from_order_fill(
+                            symbol_state,
+                            pending=pending,
+                            order_side=order.side,
+                            confirmed_filled=effective_filled,
+                            warnings=warnings,
+                        )
                     pending["applied_fill_qty"] = effective_filled
                     if restored_cycle and symbol_state.get("position") is None:
                         symbol_state["position_cycle_id"] = None
@@ -952,6 +993,14 @@ def reconcile_symbol_state(
                         update_position=(order.offset == "OPEN" and cur_pos is None and not matching_pos),
                         order_id=order.order_id or None,
                     )
+                    if order.offset == "OPEN":
+                        _sync_open_target_max_from_order_fill(
+                            symbol_state,
+                            pending=pending,
+                            order_side=order.side,
+                            confirmed_filled=observed_filled,
+                            warnings=warnings,
+                        )
                     pending["applied_fill_qty"] = observed_filled
 
     if orders_complete:

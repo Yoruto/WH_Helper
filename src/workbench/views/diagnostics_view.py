@@ -141,6 +141,11 @@ class DiagnosticsSectionView(QTabWidget):
 
     def set_resume_pause_enabled(self, enabled: bool) -> None:
         self.resume_pause_btn.setEnabled(enabled)
+        self.resume_pause_btn.setToolTip(
+            "重新读取账户快照并在确认后解除暂停隔离"
+            if enabled
+            else "当前无需人工解除暂停（自动恢复类状态无需人工操作）"
+        )
 
     def dingtalk_form_values(self) -> dict[str, object]:
         return {

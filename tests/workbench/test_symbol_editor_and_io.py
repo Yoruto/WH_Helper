@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -23,12 +24,19 @@ from contracts import AccountSnapshot, Position
 from workbench.instrument_identity import (
     ContractIdentityError,
     default_tick_and_multiplier,
+    match_product_candidates,
     product_display_name,
     resolve_contract,
+    resolve_product,
     suggest_contracts,
     validate_configured_contract,
 )
 from workbench.services.config_service import WorkbenchConfigService
+from workbench.services.main_contract_service import (
+    MainContractLookupError,
+    MainContractResolver,
+    parse_sina_main_contract,
+)
 from workbench.services.symbol_io import (
     SymbolIoError,
     export_symbols_csv_bytes,
@@ -72,6 +80,78 @@ class TestInstrumentIdentity(unittest.TestCase):
         matches, ok = suggest_contracts("豆油", today=date(2026, 12, 18))
         self.assertTrue(ok)
         self.assertTrue(any(m.startswith("DCE.y") for m in matches))
+        self.assertEqual(resolve_product("ag"), ("SHFE", "ag"))
+        self.assertEqual(resolve_product("y"), ("DCE", "y"))
+        self.assertEqual(resolve_product("棕榈"), ("DCE", "p"))
+        self.assertEqual(resolve_product("SHFE.ag"), ("SHFE", "ag"))
+        self.assertIsNone(resolve_product("DCE.ag"))
+        self.assertEqual(match_product_candidates("y"), [("DCE", "y")])
+
+
+class TestMainContractService(unittest.TestCase):
+    def test_parse_commodity_prefers_main_flag_and_normalizes_czce(self) -> None:
+        ref = date(2026, 12, 21)
+        ag_payload = "\n".join(
+            [
+                'var hq_str_nf_AG0="白银连续,150000,10175,10463,10085,10263,10259,10263,10263,10239,10351,3,5,278353,803209,沪,白银,2026-12-21,1,0";',
+                'var hq_str_nf_AG2701="白银2701,150000,10180,10458,10083,10254,10230,10259,10254,10252,10347,1,1,17691,22411,沪,白银,2026-12-21,0,0";',
+                'var hq_str_nf_AG2702="白银2702,150000,10175,10463,10085,10263,10259,10263,10263,10239,10351,3,5,278353,803209,沪,白银,2026-12-21,1,0";',
+                'var hq_str_nf_AG2704="白银2704,150000,10150,10479,10102,10277,10276,10281,10277,10258,10365,7,10,999999,999999,沪,白银,2026-12-21,0,0";',
+            ]
+        )
+        self.assertEqual(parse_sina_main_contract(ag_payload, "SHFE", "ag", today=ref), "SHFE.ag2702")
+
+        oi_payload = "\n".join(
+            [
+                'var hq_str_nf_OI0="菜油连续,150000,9195,9385,9195,9300,9299,9300,9300,9299,9262,8,177,213136,201934,郑,菜油,2026-12-21,1,0";',
+                'var hq_str_nf_OI2701="菜油2701,150000,9559,9739,9558,9634,9634,9635,9634,9646,9636,1,2,34176,19935,郑,菜油,2026-12-21,0,0";',
+                'var hq_str_nf_OI2705="菜油2705,150000,9195,9385,9195,9300,9299,9300,9300,9299,9262,8,177,213136,201934,郑,菜油,2026-12-21,1,0";',
+            ]
+        )
+        self.assertEqual(parse_sina_main_contract(oi_payload, "CZCE", "OI", today=ref), "CZCE.OI705")
+
+    def test_parse_cffex_matches_continuous_quote_and_skips_expired(self) -> None:
+        ref = date(2026, 12, 21)
+
+        def _row(o: str, h: str, l: str, c: str, vol: str, oi: str, d: str) -> str:
+            fields = [o, h, l, c, vol, "0", oi] + ["0"] * 29 + [d]
+            return ",".join(fields)
+
+        payload = "\n".join(
+            [
+                f'var hq_str_nf_IC0="{_row("6330", "6504", "6325", "6445", "90896", "152731", "2026-12-21")}";',
+                f'var hq_str_nf_IC2611="{_row("6330", "6504", "6325", "6445", "90896", "152731", "2026-12-21")}";',
+                f'var hq_str_nf_IC2701="{_row("6436", "6594", "6436", "6539", "42126", "65530", "2026-12-21")}";',
+                f'var hq_str_nf_IC2703="{_row("6330", "6504", "6325", "6445", "90896", "152731", "2026-12-21")}";',
+            ]
+        )
+        self.assertEqual(parse_sina_main_contract(payload, "CFFEX", "IC", today=ref), "CFFEX.IC2703")
+
+    def test_resolver_caches_and_raises_on_failure(self) -> None:
+        ref = date(2026, 12, 21)
+        calls: list[str] = []
+        now = [100.0]
+        payload = (
+            'var hq_str_nf_AG2702="白银2702,150000,10175,10463,10085,10263,10259,10263,10263,'
+            '10239,10351,3,5,278353,803209,沪,白银,2026-12-21,1,0";'
+        )
+
+        def _fake_fetch(url: str, timeout: float) -> str:
+            del timeout
+            calls.append(url)
+            if "nf_Y" in url:
+                raise TimeoutError("offline")
+            return payload
+
+        resolver = MainContractResolver(fetcher=_fake_fetch, cache_ttl_seconds=60.0, clock=lambda: now[0])
+        self.assertEqual(resolver.resolve("ag", today=ref), "SHFE.ag2702")
+        self.assertEqual(resolver.resolve("SHFE.ag", today=ref), "SHFE.ag2702")
+        self.assertEqual(len(calls), 1)
+        now[0] += 61.0
+        self.assertEqual(resolver.resolve("ag", today=ref), "SHFE.ag2702")
+        self.assertEqual(len(calls), 2)
+        with self.assertRaises(MainContractLookupError):
+            resolver.resolve("y", today=ref)
 
 
 class TestSymbolCsvAndXlsxIo(unittest.TestCase):
@@ -142,13 +222,38 @@ class TestSymbolCsvAndXlsxIo(unittest.TestCase):
 
 class TestSymbolEditorDialogAndBatchService(unittest.TestCase):
     def test_dialog_autocomplete_and_validation(self) -> None:
-        _ensure_qapp()
+        app = _ensure_qapp()
+        main_map = {
+            "SHFE.ag": "SHFE.ag2702",
+            "DCE.p": "DCE.p2705",
+            "DCE.y": "DCE.y2705",
+        }
         dlg = SymbolEditorDialog(
             existing_contracts=["DCE.y2705"],
-            contract_catalog=["DCE.y2705", "DCE.p2705", "CZCE.OI705", "CFFEX.IC2703"],
+            contract_catalog=["SHFE.ag2701", "SHFE.ag2702", "SHFE.ag2704", "DCE.y2705", "DCE.p2705", "CZCE.OI705"],
+            main_contract_resolver=lambda key: main_map[key],
         )
-        # Type Chinese alias to trigger suggestions
+
+        # Typing 'ag' only shows the single main contract option, not other delivery months.
+        dlg._refresh_contract_suggestions("ag")
+        dlg._lookup_timer.stop()
+        dlg._start_main_contract_lookup()
+        deadline = time.monotonic() + 2.0
+        while dlg.suggestion_list.count() == 0 and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(dlg.suggestion_list.count(), 1)
+        self.assertIn("SHFE.ag2702", dlg.suggestion_list.item(0).text())
+        self.assertIn("主连", dlg.suggestion_list.item(0).text())
+
+        # Type Chinese alias to trigger single main contract suggestion
         dlg._refresh_contract_suggestions("棕榈")
+        dlg._lookup_timer.stop()
+        dlg._start_main_contract_lookup()
+        deadline = time.monotonic() + 2.0
+        while dlg.suggestion_list.count() == 0 and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
         self.assertEqual(dlg.suggestion_list.count(), 1)
         dlg._on_suggestion_selected(dlg.suggestion_list.item(0))
         self.assertEqual(dlg.fields["code"].text(), "DCE.p2705")
@@ -156,6 +261,11 @@ class TestSymbolEditorDialogAndBatchService(unittest.TestCase):
         self.assertEqual(dlg.fields["wh6_code"].text(), "p2705")
         self.assertEqual(dlg.fields["tick_size"].text(), "2")
         self.assertEqual(dlg.fields["multiplier"].text(), "10")
+
+        # Partial month input hides suggestions and prompts completing digits.
+        dlg._refresh_contract_suggestions("ag27")
+        self.assertEqual(dlg.suggestion_list.count(), 0)
+        self.assertIn("继续输入完整月份", dlg.contract_hint.text())
 
         # Set offsets, auto volume, 45% half close, and rollover target
         dlg.fields["open_offset"].setText("74")
@@ -172,6 +282,25 @@ class TestSymbolEditorDialogAndBatchService(unittest.TestCase):
         self.assertEqual(dlg.result_spec["order_volume"], 0)
         self.assertEqual(dlg.result_spec["half_close_ratio"], "0.45")
         self.assertEqual(dlg.result_spec["code_new"], "DCE.p2709")
+        dlg.close()
+
+    def test_dialog_main_contract_lookup_failure_falls_back_cleanly(self) -> None:
+        app = _ensure_qapp()
+
+        def _boom(product_key: str) -> str:
+            raise RuntimeError(f"network error for {product_key}")
+
+        dlg = SymbolEditorDialog(main_contract_resolver=_boom)
+        dlg._refresh_contract_suggestions("ag")
+        dlg._lookup_timer.stop()
+        dlg._start_main_contract_lookup()
+        deadline = time.monotonic() + 2.0
+        while "未能获取" not in dlg.contract_hint.text() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(dlg.suggestion_list.count(), 0)
+        self.assertIn("未能获取", dlg.contract_hint.text())
+        self.assertIn("完整合约代码", dlg.contract_hint.text())
         dlg.close()
 
     def test_dialog_rejects_duplicate_contract(self) -> None:

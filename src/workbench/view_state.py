@@ -16,7 +16,19 @@ from contracts import (
 )
 from strategy_core.runtime import resolve_contract_id
 from strategy_core.scheduling import TradingCalendar, resolve_session_window
-from workbench.reasons import format_reason_text, status_badge_for_decision
+from workbench.error_catalog import (
+    translate_feed_state,
+    translate_offset,
+    translate_order_status,
+    translate_side,
+)
+from workbench.reasons import (
+    format_account_state_label,
+    format_reason_text,
+    format_recovery_detail,
+    format_warning_text,
+    status_badge_for_decision,
+)
 
 ACCOUNT_STATE_LABELS: dict[AccountConnectionState, str] = {
     AccountConnectionState.CONNECTED: "已连接 (CONNECTED)",
@@ -185,10 +197,10 @@ def derive_bridge_banner(
 ) -> BridgeBannerState:
     """Derive top-bar bridge connection pill display state."""
     if error is not None:
-        text = f"Bridge: {status.bridge_name.upper()} 未连接"
+        text = f"终端: {status.bridge_name.upper()} 未连接"
         return BridgeBannerState(text=text, tooltip=f"{text} ({error})", dot_state="error")
     focus = snapshot.current_contract if snapshot is not None else None
-    text = f"Bridge: 已连接 | 焦点合约={focus or '--'}"
+    text = f"终端: 已连接 | 焦点合约={focus or '--'}"
     return BridgeBannerState(
         text=text,
         tooltip=status.message or text,
@@ -206,8 +218,11 @@ def derive_feed_banner(feed_status: Mapping[str, Any]) -> FeedBannerState:
     """Derive top-bar market feed status pill display state."""
     state = str(feed_status.get("state", "UNKNOWN"))
     recv = (feed_status.get("mailbox") or {}).get("received_count", 0)
-    dot_state = "ok" if state in {"CONNECTED", "SUBSCRIBED", "RUNNING"} else ("idle" if state == "STOPPED" else "warn")
-    return FeedBannerState(text=f"行情: {state} (ticks={recv})", dot_state=dot_state)
+    dot_state = (
+        "ok" if state in {"CONNECTED", "SUBSCRIBED", "RUNNING", "READY"} else ("idle" if state == "STOPPED" else "warn")
+    )
+    state_cn = translate_feed_state(state)
+    return FeedBannerState(text=f"行情: {state_cn} ({recv} 笔)", dot_state=dot_state)
 
 
 @dataclass(frozen=True)
@@ -231,6 +246,31 @@ class AlertBannerState:
     unknown_contracts: tuple[str, ...] = ()
 
 
+def _is_contract_market_closed(
+    contract_id: str,
+    latest_events: Mapping[str, Mapping[str, Any]] | None,
+    now: datetime | None,
+) -> bool:
+    """Return True when the contract appears closed or in a trading break."""
+    ev = (latest_events or {}).get(contract_id)
+    if isinstance(ev, Mapping):
+        decision = (ev.get("outcome") or {}).get("decision") if isinstance(ev.get("outcome"), Mapping) else None
+        if isinstance(decision, Mapping) and str(decision.get("reason") or "") in {"OUTSIDE_SESSION", "TRADING_BREAK"}:
+            return True
+    try:
+        ref = now or datetime.now().astimezone()
+        win = resolve_session_window(contract_id, ref)
+        if win.is_break:
+            return True
+        open_dt = datetime.fromisoformat(win.session_open)
+        close_dt = datetime.fromisoformat(win.session_close)
+        if not (open_dt <= ref < close_dt):
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def derive_alert_banner(
     *,
     status: BridgeStatus,
@@ -240,6 +280,7 @@ def derive_alert_banner(
     saved_states: Mapping[str, Mapping[str, Any]] | None = None,
     latest_events: Mapping[str, Mapping[str, Any]] | None = None,
     engine_running: bool = False,
+    now: datetime | None = None,
 ) -> AlertBannerState:
     """Derive 4-state user-facing runtime banner (zero Qt dependencies)."""
     wd = (status.details or {}).get("watchdog") or {}
@@ -262,7 +303,7 @@ def derive_alert_banner(
             text=f"需要人工介入（账号不匹配）：{report.message}",
             tooltip=report.message,
             can_resume_pause=True,
-            can_reconcile_now=True,
+            can_reconcile_now=False,
         )
 
     if auth_blocked or (paused and requires_manual):
@@ -274,7 +315,7 @@ def derive_alert_banner(
             text=f"需要人工介入：{detail}",
             tooltip=detail,
             can_resume_pause=True,
-            can_reconcile_now=True,
+            can_reconcile_now=False,
         )
 
     # Collect UNKNOWN / uncertain pending orders and reconciliation warnings across contracts
@@ -304,7 +345,10 @@ def derive_alert_banner(
             ):
                 unknown_contracts.append(cid)
 
+    warning_texts: list[str] = []
+    warning_tips: list[str] = []
     for cid, warns in (warnings_by_contract or {}).items():
+        market_closed: bool | None = None
         for w in warns:
             if w.startswith(
                 (
@@ -315,7 +359,11 @@ def derive_alert_banner(
                     "STATE_PERSIST_FAILED:",
                 )
             ):
-                untracked_warnings.append(f"{cid}({w})")
+                if market_closed is None and w.startswith("UNTRACKED_POS:"):
+                    market_closed = _is_contract_market_closed(cid, latest_events, now)
+                disp, tip = format_warning_text(cid, w, is_market_closed=bool(market_closed))
+                warning_texts.append(disp)
+                warning_tips.append(tip)
 
     # 2. DEGRADED (部分功能受限): localized UNKNOWN pending or untracked warnings
     if unknown_contracts:
@@ -324,48 +372,52 @@ def derive_alert_banner(
             visible=True,
             level="warn",
             runtime_state="DEGRADED",
-            text=f"部分功能受限（正在自动核对委托）：{joined} — 其他合规合约继续运行",
-            tooltip=f"待自动核对合约: {joined}",
+            text=f"部分功能受限：[W104] {joined} 有委托待确认，系统正在自动核对（其他合规合约继续运行）",
+            tooltip=f"[W104] 待自动核对合约: {joined}（策略运行中内核会持续自动核对，无需人工操作）",
             can_resume_pause=False,
-            can_reconcile_now=True,
+            can_reconcile_now=not engine_running and tracked_pending > 0,
             can_clear_unknown_orders=False,
             unknown_contracts=tuple(unknown_contracts),
         )
 
-    if untracked_warnings:
-        joined = "; ".join(untracked_warnings[:4])
+    if warning_texts:
+        joined = "；".join(warning_texts[:3])
+        if len(warning_texts) > 3:
+            joined += f"（另有 {len(warning_texts) - 3} 条，悬停查看）"
         return AlertBannerState(
             visible=True,
             level="warn",
             runtime_state="DEGRADED",
             text=f"部分功能受限：{joined}",
-            tooltip="; ".join(untracked_warnings),
+            tooltip="\n".join(warning_tips),
             can_resume_pause=False,
-            can_reconcile_now=True,
+            can_reconcile_now=False,
         )
 
     # 3. RECOVERING (自动恢复中): transient reconnect, snapshot pending, read timeout, or Core reconciling
     if auto_recovering or snapshot_pending or read_degraded or reconcile_req or in_flight_unc:
-        detail = str(wd.get("last_error") or wd.get("last_action") or "正在自动恢复连接与账户状态")
+        raw_detail = str(wd.get("last_error") or wd.get("last_action") or "")
+        detail = format_recovery_detail(raw_detail)
         return AlertBannerState(
             visible=True,
             level="warn",
             runtime_state="RECOVERING",
             text=f"自动恢复中：{detail}（无需人工操作，恢复后自动清除）",
-            tooltip=detail,
+            tooltip=f"{detail} | 原始状态：{raw_detail}" if raw_detail and raw_detail != detail else detail,
             can_resume_pause=False,
-            can_reconcile_now=True,
+            can_reconcile_now=False,
         )
 
     if report is not None and not report.trading_ready and engine_running:
+        state_cn = format_account_state_label(report.state.value)
         return AlertBannerState(
             visible=True,
             level="warn",
             runtime_state="RECOVERING",
-            text=f"自动恢复中 ({report.state.value})：{report.message}",
-            tooltip=report.message,
+            text=f"自动恢复中（{state_cn}）：{report.message}",
+            tooltip=f"{state_cn} ({report.state.value}): {report.message}",
             can_resume_pause=False,
-            can_reconcile_now=True,
+            can_reconcile_now=False,
         )
 
     # 4. NORMAL (with stopped-engine protection reminder when positions/pending exist)
@@ -848,9 +900,9 @@ def derive_order_rows(snapshot: AccountSnapshot) -> list[tuple[str, ...]] | None
         (
             order.submitted_at or "--",
             order.contract,
-            order.status.value,
-            order.side,
-            order.offset,
+            translate_order_status(order.status),
+            translate_side(order.side),
+            translate_offset(order.offset),
             str(order.price or "--"),
             f"{order.quantity}/{order.filled_quantity}",
             order.order_id,
@@ -866,8 +918,8 @@ def derive_trade_rows(snapshot: AccountSnapshot) -> list[tuple[str, ...]] | None
         (
             tr.traded_at or "--",
             tr.contract,
-            tr.side,
-            tr.offset,
+            translate_side(tr.side),
+            translate_offset(tr.offset),
             str(tr.price),
             str(tr.quantity),
             tr.trade_id,

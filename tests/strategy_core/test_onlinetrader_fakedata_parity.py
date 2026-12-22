@@ -356,7 +356,7 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
             "contract_id": "DCE.y2701",
             "tick_size": "2",
             "multiplier": "10",
-            "open_offset": "20",
+            "open_offset": "30",
             "stop_offset": "10",
             "profit_offset": "30",
             "order_volume": 1,

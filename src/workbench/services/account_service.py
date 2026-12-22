@@ -17,6 +17,8 @@ from contracts import (
     TradingBridge,
     WatchlistBridge,
 )
+from workbench.error_catalog import translate_exception, translate_order_status
+from workbench.reasons import format_account_state_label
 from workbench.factory import create_bridge
 from workbench.services.models import (
     AccountRefreshOutcome,
@@ -139,29 +141,31 @@ def evaluate_start_gate(report: AccountConnectionReport) -> StartGateDecision:
     auth_blocked = bool(details.get("auth_blocked"))
     candidate_pids = details.get("candidate_pids") or []
     if report.state == AccountConnectionState.ACCOUNT_MISMATCH:
+        state_cn = format_account_state_label(report.state.value)
         return StartGateDecision(
             action=StartGateAction.BLOCK,
             report=report,
             title="交易账号不匹配",
             message=(
                 f"当前终端登录账号与配置账号不匹配，已阻止启动策略。\n\n"
-                f"状态: {report.state.value}\n原因: {report.message}\n\n"
+                f"状态: {state_cn}\n原因: {report.message}\n\n"
                 "请切换到预期模拟账户后再启动策略。"
             ),
-            log_line=f"[ERROR] 交易账号不匹配 ({report.state.value})，已阻止启动策略: {report.message}",
+            log_line=f"[ERROR] 交易账号不匹配（{state_cn}），已阻止启动策略: {report.message}",
             event_text=f"启动被拦截: {report.message}",
         )
     if report.state == AccountConnectionState.UNHEALTHY and (auth_blocked or len(candidate_pids) > 1):
+        state_cn = format_account_state_label(report.state.value)
         return StartGateDecision(
             action=StartGateAction.BLOCK,
             report=report,
             title="需要人工认证或进程消歧",
             message=(
                 f"检测到需要人工确认的身份/进程异常，暂不可启动策略。\n\n"
-                f"状态: {report.state.value}\n原因: {report.message}\n\n"
+                f"状态: {state_cn}\n原因: {report.message}\n\n"
                 "请先完成验证码/凭证认证或关闭多余终端进程后再启动。"
             ),
-            log_line=f"[ERROR] 账户存在人工阻断 ({report.state.value})，已阻止启动策略: {report.message}",
+            log_line=f"[ERROR] 账户存在人工阻断（{state_cn}），已阻止启动策略: {report.message}",
             event_text=f"启动被拦截: {report.message}",
         )
     # DISCONNECTED / NOT_LOGGED_IN / PARTIAL / recoverable UNHEALTHY:
@@ -178,7 +182,8 @@ def detect_account_state_transition(
     if prev_state == report.state:
         return None, None
     level = "INFO" if report.account_connected and report.trading_ready else "WARN"
-    log_line = f"[账户检测/{level}] {report.state.value}: {report.message}"
+    state_cn = format_account_state_label(report.state.value)
+    log_line = f"[账户检测/{level}] {state_cn} ({report.state.value}): {report.message}"
     if (
         prev_state in {AccountConnectionState.CONNECTED, AccountConnectionState.PARTIAL}
         and not report.account_connected
@@ -215,7 +220,14 @@ class AccountService:
                 "旧 Bridge 尚未完成安全断开（后台线程/锁仍占用），已拒绝切换 Bridge",
                 code="E_BRIDGE_SWITCH_BLOCKED",
             )
-        self.bridge = create_bridge(bridge_name, dict(config), pid=pid, dry_run=False, base_dir=base_dir)
+        self.bridge = create_bridge(
+            bridge_name,
+            dict(config),
+            pid=pid,
+            dry_run=False,
+            base_dir=base_dir,
+            auto_relaunch_enabled=False,
+        )
         return self.bridge
 
     def fetch_snapshot(self, *, timeout: float = 0.05) -> AccountRefreshOutcome:
@@ -325,12 +337,13 @@ class AccountService:
         try:
             status = self.bridge.launch_and_login()
         except BridgeError as exc:
+            msg = translate_exception(exc)
             return ActionResult(
                 ok=False,
                 level=ActionLevel.WARN,
                 title="启动终端失败",
-                message=str(exc),
-                log_line=f"[ERROR] 一键启动终端失败: {exc}",
+                message=msg,
+                log_line=f"[ERROR] 一键启动终端失败: {msg}",
             )
         return ActionResult(
             ok=True,
@@ -380,7 +393,7 @@ class AccountService:
             data=res,
             log_line=f"手动平仓 [{contract} {direction}]: {res}",
             event_contract=contract,
-            event_text=f"手动平仓 {quantity} 手 ({direction}): {res.status.value}",
+            event_text=f"手动平仓 {quantity} 手（{direction}）: {translate_order_status(res.status)}",
         )
 
     def cancel_order(self, order_id: str, *, engine_running: bool = False) -> ActionResult:
@@ -407,7 +420,7 @@ class AccountService:
             data=res,
             log_line=f"手动撤单 [{order_id}]: {res}",
             event_contract="委托",
-            event_text=f"手动撤单 {order_id}: {res.status.value}",
+            event_text=f"手动撤单 {order_id}: {translate_order_status(res.status)}",
         )
 
     def reconcile_and_resume_pause(self, *, note: str = "人工核对完成") -> ActionResult:
@@ -427,12 +440,13 @@ class AccountService:
                 snap = confirm_fn(note=note)
             reset_fn()
         except BridgeError as exc:
+            msg = translate_exception(exc)
             return ActionResult(
                 ok=False,
                 level=ActionLevel.WARN,
                 title="解除暂停失败",
-                message=str(exc),
-                log_line=f"[WARN] 解除 Bridge 暂停失败: {exc}",
+                message=msg,
+                log_line=f"[WARN] 解除暂停失败: {msg}",
             )
         return ActionResult(
             ok=True,

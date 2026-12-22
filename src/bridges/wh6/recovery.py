@@ -77,6 +77,7 @@ class RecoveryConfig:
     enabled: bool = True
     check_interval_seconds: float = 2.0
     max_retries: int = 3
+    max_launch_failures: int = 3
     retry_cooldown_seconds: float = 5.0
     operation_timeout_seconds: float = 25.0
     non_trading_silent: bool = True
@@ -88,6 +89,7 @@ class RecoveryConfig:
             enabled=bool(data.get("enabled", True)),
             check_interval_seconds=max(0.2, float(data.get("check_interval_seconds", 2.0))),
             max_retries=max(1, int(data.get("max_retries", 3))),
+            max_launch_failures=max(1, int(data.get("max_launch_failures", 3))),
             retry_cooldown_seconds=max(0.0, float(data.get("retry_cooldown_seconds", 5.0))),
             operation_timeout_seconds=max(1.0, float(data.get("operation_timeout_seconds", 25.0))),
             non_trading_silent=bool(data.get("non_trading_silent", True)),
@@ -111,6 +113,8 @@ class RecoveryState:
     last_action: str = "NONE"
     last_error: str | None = None
     retry_count: int = 0
+    launch_failure_count: int = 0
+    launch_exhausted: bool = False
     backoff_step: int = 0
     last_retry_at: float = 0.0
     next_retry_at: float = 0.0
@@ -158,11 +162,13 @@ class WH6RecoveryManager:
         now_fn: Callable[[], datetime] = lambda: datetime.now(_BEIJING),
         on_process_rebound: Callable[[Any], None] | None = None,
         verify_account_fn: Callable[[int], bool] | None = None,
+        auto_relaunch_enabled: bool = True,
     ) -> None:
         self.config = config or RecoveryConfig()
         self.exe_path = exe_path
         self.credentials_file = credentials_file
         self.pid = pid
+        self.auto_relaunch_enabled = bool(auto_relaunch_enabled)
         self.ui_map = ui_map or load_ui_map()
         self._verify = verify_fn
         self._launch = launch_fn
@@ -237,6 +243,31 @@ class WH6RecoveryManager:
             self.state.record_alert(alert)
         return "RETRY_SCHEDULED"
 
+    def record_launch_success(self) -> None:
+        """Reset consecutive launch failure counter after a successful launch/login."""
+        self.state.launch_failure_count = 0
+
+    def record_launch_failure(self, exc: Exception) -> tuple[bool, str]:
+        """Record a launch/relaunch failure and latch exhaustion for the workbench lifetime."""
+        limit = max(1, int(self.config.max_launch_failures))
+        self.state.launch_failure_count += 1
+        if self.state.launch_failure_count >= limit:
+            msg = (
+                f"WH6 自动拉起已连续失败 {self.state.launch_failure_count}/{limit} 次，"
+                f"本次工作台运行期间不再尝试拉起；请检查终端或关闭并重新打开工作台后重试（最后错误: {exc}）"
+            )
+            self.state.launch_exhausted = True
+            self.state.healthy = False
+            self.state.auto_recovering = False
+            self.state.paused = True
+            self.state.requires_manual = True
+            self.state.paused_reason = msg
+            self.state.last_action = "LAUNCH_EXHAUSTED"
+            self.state.last_error = msg
+            self.state.record_alert(msg)
+            return True, msg
+        return False, str(exc)
+
     def _complete_rebound_recovery(
         self,
         proc: Any,
@@ -275,6 +306,7 @@ class WH6RecoveryManager:
         self.state.auth_blocked = False
         self.state.paused_reason = None
         self.state.retry_count = 0
+        self.state.launch_failure_count = 0
         self.state.backoff_step = 0
         self.state.next_retry_at = 0.0
         if not snapshot_ready:
@@ -335,6 +367,17 @@ class WH6RecoveryManager:
         except WH6SafetyError as exc:
             if exc.code == "E_WH6_ACCOUNT_MISMATCH":
                 return self._pause(f"WH6 账号不匹配，需要人工确认: {exc}", manual=True, auth_blocked=True)
+            if self.state.launch_exhausted:
+                self.state.healthy = False
+                self.state.auto_recovering = False
+                self.state.last_action = "LAUNCH_EXHAUSTED"
+                return "LAUNCH_EXHAUSTED"
+            if not self.auto_relaunch_enabled:
+                self.state.healthy = False
+                self.state.auto_recovering = False
+                self.state.last_action = "IDLE_WAIT_STRATEGY_START"
+                self.state.last_error = str(exc)
+                return "IDLE_WAIT_STRATEGY_START"
             if self.config.non_trading_silent and not trading_active:
                 self.state.healthy = True
                 self.state.auto_recovering = False
@@ -370,6 +413,9 @@ class WH6RecoveryManager:
                         manual=True,
                         auth_blocked=True,
                     )
+                exhausted, _msg = self.record_launch_failure(launch_exc)
+                if exhausted:
+                    return "LAUNCH_EXHAUSTED"
                 return self._schedule_backoff_retry(
                     now_mono,
                     action="RELAUNCH_FAILED",
@@ -388,7 +434,12 @@ class WH6RecoveryManager:
                 if dec.category == PopupCategory.CRITICAL_ALERT:
                     joined = f"{dlg.title} {' '.join(dlg.body_texts)}"
                     is_disconnect = any(tok in joined for tok in _RECONNECT_KEYWORDS)
-                    if is_disconnect and (not self.config.non_trading_silent or trading_active):
+                    if (
+                        is_disconnect
+                        and self.auto_relaunch_enabled
+                        and not self.state.launch_exhausted
+                        and (not self.config.non_trading_silent or trading_active)
+                    ):
                         self.state.healthy = False
                         self.state.snapshot_pending = True
                         btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
@@ -419,6 +470,9 @@ class WH6RecoveryManager:
                                     manual=True,
                                     auth_blocked=True,
                                 )
+                            exhausted, _msg = self.record_launch_failure(rec_exc)
+                            if exhausted:
+                                return "LAUNCH_EXHAUSTED"
                             return self._schedule_backoff_retry(
                                 now_mono,
                                 action="DISCONNECT_RETRY_SCHEDULED",

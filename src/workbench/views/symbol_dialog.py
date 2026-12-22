@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import re
-from typing import Any, Sequence
+import threading
+from typing import Any, Callable, Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -32,14 +33,16 @@ from workbench.instrument_identity import (
     default_active_catalog,
     default_tick_and_multiplier,
     filter_active_contracts,
+    match_product_candidates,
     product_display_name,
     resolve_contract,
-    suggest_contracts,
+    resolve_product,
     validate_configured_contract,
 )
 from workbench.view_state import compute_symbol_metrics
 
 MAX_CONTRACT_SUGGESTIONS = 6
+_LOOKUP_DEBOUNCE_MS = 200
 _NONNEG_NUM_RE = re.compile(r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?\Z")
 
 
@@ -68,7 +71,9 @@ def _fit_dialog(dialog: QDialog, width: int, height: int) -> None:
 
 
 class SymbolEditorDialog(QDialog):
-    """Rich single-contract editor ported from OnlineTrader with live autocomplete & validation."""
+    """Rich single-contract editor ported from OnlineTrader with live main-contract lookup & validation."""
+
+    _main_lookup_done = Signal(int, str, str, str)
 
     def __init__(
         self,
@@ -78,6 +83,7 @@ class SymbolEditorDialog(QDialog):
         contract_id: str | None = None,
         existing_contracts: Sequence[str] | None = None,
         contract_catalog: Sequence[str] | None = None,
+        main_contract_resolver: Callable[[str], str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.adding = initial is None
@@ -88,6 +94,7 @@ class SymbolEditorDialog(QDialog):
             if contract_catalog is not None
             else default_active_catalog()
         )
+        self._main_contract_resolver = main_contract_resolver
         self.result_spec: dict[str, Any] | None = None
 
         defaults = default_symbol_spec()
@@ -162,11 +169,11 @@ class SymbolEditorDialog(QDialog):
             "合约代码 *",
             init_code,
             identity,
-            "支持简称/中文/标准代码，如 y2705、豆油2705、DCE.y2705、OI705、IC2703",
+            "输入品种代码/中文（如 ag、白银、y、豆油）自动匹配主连；也可直填 y2705、SHFE.ag2702",
         )
 
         self.contract_hint = QLabel(
-            "输入品种简称或中文（如 豆油、y、IC）可从下方联想列表点选，名称与合约规格会自动补全。"
+            "输入品种简称或中文（如 ag、白银、豆油、y、IC）仅显示当前主连合约，点选后自动补全名称与规格。"
         )
         self.contract_hint.setWordWrap(True)
         self.contract_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -286,6 +293,14 @@ class SymbolEditorDialog(QDialog):
         self._auto_tick = ""
         self._auto_mult = ""
         self._suggestion_codes: list[str] = []
+        self._lookup_seq = 0
+        self._pending_lookup_product = ""
+        self._closed = False
+        self._lookup_timer = QTimer(self)
+        self._lookup_timer.setSingleShot(True)
+        self._lookup_timer.setInterval(_LOOKUP_DEBOUNCE_MS)
+        self._lookup_timer.timeout.connect(self._start_main_contract_lookup)
+        self._main_lookup_done.connect(self._on_main_lookup_done)
 
         self.cancel_button.clicked.connect(self.reject)
         self.confirm_button.clicked.connect(self.validate_and_accept)
@@ -302,18 +317,25 @@ class SymbolEditorDialog(QDialog):
         _fit_dialog(self, 620, 620)
         self.fields["code" if self.adding else "open_offset"].setFocus()
 
-    def _set_suggestions(self, matches: Sequence[str]) -> None:
+    def done(self, result: int) -> None:
+        self._closed = True
+        self._lookup_seq += 1
+        self._pending_lookup_product = ""
+        self._lookup_timer.stop()
+        super().done(result)
+
+    def _set_suggestions(self, matches: Sequence[str], *, is_main: bool = False) -> None:
         codes = list(matches[:MAX_CONTRACT_SUGGESTIONS])
-        if codes != self._suggestion_codes:
-            self._suggestion_codes = codes
-            self.suggestion_list.clear()
-            for code in codes:
-                base_key = re.sub(r"\d+$", "", code)
-                product = PRODUCT_NAMES.get(base_key, "")
-                label = f"{code}  ·  {product}" if product else code
-                item = QListWidgetItem(label)
-                item.setData(Qt.ItemDataRole.UserRole, code)
-                self.suggestion_list.addItem(item)
+        self._suggestion_codes = codes
+        self.suggestion_list.clear()
+        for code in codes:
+            base_key = re.sub(r"\d+$", "", code)
+            product = PRODUCT_NAMES.get(base_key, "")
+            suffix = "（主连）" if is_main else ""
+            label = f"{code}  ·  {product}{suffix}" if product else f"{code}{suffix}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, code)
+            self.suggestion_list.addItem(item)
         if codes:
             row_h = self.suggestion_list.sizeHintForRow(0)
             if row_h <= 0:
@@ -329,13 +351,44 @@ class SymbolEditorDialog(QDialog):
     def _on_suggestion_selected(self, item: QListWidgetItem | None) -> None:
         if item is None:
             return
+        self._lookup_seq += 1
+        self._pending_lookup_product = ""
+        self._lookup_timer.stop()
         code = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
         self._set_suggestions(())
         self.fields["code"].setText(code)
         self._sync_contract(initial_load=False)
 
+    def _resolve_target_product(self, cleaned: str) -> tuple[tuple[str, str] | None, str]:
+        """Classify partial input into a unique product or a user-facing guidance message."""
+        product = resolve_product(cleaned)
+        if product is not None:
+            return product, ""
+        _, dot, tail = cleaned.partition(".")
+        body = tail if dot else cleaned
+        raw_prefix = body.rstrip("0123456789")
+        num_part = body[len(raw_prefix) :]
+        if num_part and raw_prefix and resolve_product(cleaned[: len(cleaned) - len(num_part)]) is not None:
+            return None, f"继续输入完整月份（如 {raw_prefix}2705），或删除数字以查询主连合约。"
+        candidates = match_product_candidates(cleaned, limit=MAX_CONTRACT_SUGGESTIONS)
+        if len(candidates) == 1:
+            return candidates[0], ""
+        if len(candidates) > 1:
+            return None, "匹配到多个品种，请输入更完整的简称或中文名称（如 ag、白银、豆油、y）。"
+        return None, "未匹配到内置品种，请直接输入带月份的完整合约代码（例如 SHFE.ag2702 或 ag2702）。"
+
     def _refresh_contract_suggestions(self, text: str) -> None:
+        self._lookup_seq += 1
+        self._pending_lookup_product = ""
+        self._lookup_timer.stop()
+
         cleaned = text.strip()
+        if not cleaned:
+            self._set_suggestions(())
+            self.contract_hint.setText(
+                "输入品种简称或中文（如 ag、白银、豆油、y、IC）仅显示当前主连合约，点选后自动补全名称与规格。"
+            )
+            return
         try:
             resolve_contract(cleaned)
         except ContractIdentityError:
@@ -343,15 +396,71 @@ class SymbolEditorDialog(QDialog):
         else:
             self._set_suggestions(())
             return
-        matches, _ = suggest_contracts(cleaned, self._contract_catalog, limit=MAX_CONTRACT_SUGGESTIONS)
-        self._set_suggestions(matches)
-        if matches:
-            self.contract_hint.setText(f"找到 {len(matches)} 个可选合约，点击下方列表即可选中并自动补全规格。")
-        elif cleaned:
-            self.contract_hint.setText("未匹配到内置合约，请直接输入带月份的完整代码（例如 DCE.y2705 或 y2705）。")
-        else:
+
+        product, hint_msg = self._resolve_target_product(cleaned)
+        if product is None:
+            self._set_suggestions(())
+            self.contract_hint.setText(hint_msg)
+            return
+
+        exchange, prod_code = product
+        product_key = f"{exchange}.{prod_code}"
+        disp = PRODUCT_NAMES.get(product_key, prod_code)
+        if self._main_contract_resolver is None:
+            self._set_suggestions(())
             self.contract_hint.setText(
-                "输入品种简称或中文（如 豆油、y、IC）可从下方联想列表点选，名称与合约规格会自动补全。"
+                f"当前未启用主连查询，请直接输入 {disp}({product_key}) 带月份的完整合约代码（如 {prod_code}2705）。"
+            )
+            return
+
+        self._set_suggestions(())
+        self._pending_lookup_product = product_key
+        self.contract_hint.setText(f"正在查询 {disp}({product_key}) 当前主连合约…")
+        self._lookup_timer.start()
+
+    def _start_main_contract_lookup(self) -> None:
+        if self._closed or self._main_contract_resolver is None:
+            return
+        product_key = self._pending_lookup_product
+        seq = self._lookup_seq
+        resolver = self._main_contract_resolver
+        if not product_key:
+            return
+
+        def _worker() -> None:
+            resolved_cid = ""
+            error_msg = ""
+            try:
+                raw_cid = resolver(product_key)
+                resolved_cid = resolve_contract(raw_cid) if raw_cid else ""
+                if not resolved_cid:
+                    error_msg = "未返回有效主力合约"
+            except Exception as exc:
+                error_msg = str(exc)
+            if self._closed:
+                return
+            try:
+                self._main_lookup_done.emit(seq, product_key, resolved_cid, error_msg)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name=f"main-contract-{product_key}").start()
+
+    def _on_main_lookup_done(self, seq: int, product_key: str, contract_id: str, error_msg: str) -> None:
+        del error_msg
+        if self._closed or seq != self._lookup_seq or product_key != self._pending_lookup_product:
+            return
+        prod_code = product_key.split(".", 1)[-1]
+        disp = PRODUCT_NAMES.get(product_key, prod_code)
+        if contract_id:
+            self._set_suggestions((contract_id,), is_main=True)
+            self.contract_hint.setText(
+                f"已匹配主连合约：{contract_id}" + (f"（{disp}）" if disp else "") + "，点击下方选项即可选中。"
+            )
+        else:
+            self._set_suggestions(())
+            self.contract_hint.setText(
+                f"未能获取 {disp}({product_key}) 当前主连合约，请稍后重试或直接输入完整合约代码（如 {prod_code}2705）。"
             )
 
     def _sync_contract(self, *, initial_load: bool = False) -> str | None:
@@ -547,6 +656,7 @@ def open_symbol_dialog(
     contract_id: str | None = None,
     existing_contracts: Sequence[str] | None = None,
     contract_catalog: Sequence[str] | None = None,
+    main_contract_resolver: Callable[[str], str] | None = None,
 ) -> dict[str, Any] | None:
     """Open the OnlineTrader-style add/edit contract dialog and return normalized spec or None."""
     dlg = SymbolEditorDialog(
@@ -555,6 +665,7 @@ def open_symbol_dialog(
         contract_id=contract_id,
         existing_contracts=existing_contracts,
         contract_catalog=contract_catalog,
+        main_contract_resolver=main_contract_resolver,
     )
     if dlg.exec() != QDialog.DialogCode.Accepted:
         return None

@@ -26,11 +26,13 @@ class WorkbenchArchitectureBoundaryTests(unittest.TestCase):
         pure_files = [
             _WORKBENCH_ROOT / "view_state.py",
             _WORKBENCH_ROOT / "reasons.py",
+            _WORKBENCH_ROOT / "error_catalog.py",
             _WORKBENCH_ROOT / "services" / "models.py",
             _WORKBENCH_ROOT / "services" / "config_service.py",
             _WORKBENCH_ROOT / "services" / "params_schema.py",
             _WORKBENCH_ROOT / "services" / "account_service.py",
             _WORKBENCH_ROOT / "services" / "symbol_io.py",
+            _WORKBENCH_ROOT / "services" / "main_contract_service.py",
             _WORKBENCH_ROOT / "services" / "dingtalk.py",
             _WORKBENCH_ROOT / "services" / "diagnostics_bundle.py",
         ]

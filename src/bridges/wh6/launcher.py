@@ -52,7 +52,7 @@ def load_wh6_credentials(path: str | Path) -> WH6Credentials:
     acct = str(raw.get("wh6_account") or "").strip()
     pwd = str(raw.get("wh6_password") or "")
     if not acct or not pwd:
-        raise BridgeError("Credentials file must define wh6_account and wh6_password", code="E_CREDENTIALS_INVALID")
+        raise BridgeError("模拟凭证文件必须填写 wh6_account 与 wh6_password", code="E_CREDENTIALS_INVALID")
     return WH6Credentials(wh6_account=acct, wh6_password=pwd)
 
 
@@ -524,4 +524,4 @@ def launch_and_login_wh6(
 
         time.sleep(0.4)
 
-    raise BridgeError(f"Timed out waiting for WH6 simulation login ({timeout}s)", code="E_WH6_LOGIN_TIMEOUT")
+    raise BridgeError(f"等待 WH6 模拟版登录超时 ({timeout}s)", code="E_WH6_LOGIN_TIMEOUT")

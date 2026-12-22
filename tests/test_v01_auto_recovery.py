@@ -128,20 +128,33 @@ class V01AutoRecoveryTests(unittest.TestCase):
             collect_dialogs_fn=lambda _pid: [],
         )
 
-        # Exhaust more than one retry budget while disconnected: never enters permanent manual pause
-        for _ in range(5):
+        # First two launch failures stay in bounded auto-recovery backoff;
+        # the 3rd consecutive failure latches lifetime launch exhaustion (max_launch_failures=3).
+        for _ in range(2):
             outcome = wd.probe_once()
             self.assertEqual(outcome, "RETRY_SCHEDULED")
             self.assertFalse(mgr.state.paused)
             self.assertFalse(mgr.state.requires_manual)
             self.assertTrue(mgr.state.auto_recovering)
 
-        # Network recovers -> next probe auto-recovers without manual resume
+        self.assertEqual(wd.probe_once(), "LAUNCH_EXHAUSTED")
+        self.assertTrue(mgr.state.launch_exhausted)
+        self.assertTrue(mgr.state.paused)
+        self.assertTrue(mgr.state.requires_manual)
+        self.assertFalse(mgr.state.auto_recovering)
+        self.assertEqual(launch_calls["n"], 3)
+
+        # Further probes while process stays missing do NOT relaunch again in this workbench lifetime.
+        self.assertEqual(wd.probe_once(), "LAUNCH_EXHAUSTED")
+        self.assertEqual(launch_calls["n"], 3)
+
+        # If operator opens WH6 manually later, read-only health monitoring resumes cleanly.
         network_up["ok"] = True
+        mgr._verify = lambda _pid: _fake_proc(5002)
+        wd._verify = lambda _pid: _fake_proc(5002)
         self.assertEqual(wd.probe_once(), "HEALTHY")
         self.assertTrue(mgr.state.healthy)
         self.assertFalse(mgr.state.auto_recovering)
-        self.assertFalse(mgr.state.paused)
 
     def test_d04_rebound_with_unreadable_snapshot_awaits_snapshot_instead_of_pausing(self) -> None:
         readable = {"ok": False}
@@ -351,7 +364,7 @@ class V01AutoRecoveryTests(unittest.TestCase):
         self.assertTrue(b_rec.visible)
         self.assertEqual(b_rec.runtime_state, "RECOVERING")
         self.assertFalse(b_rec.can_resume_pause)
-        self.assertTrue(b_rec.can_reconcile_now)
+        self.assertFalse(b_rec.can_reconcile_now)
 
         # 3) DEGRADED (localized UNKNOWN pending order)
         b_deg = derive_alert_banner(
@@ -362,7 +375,7 @@ class V01AutoRecoveryTests(unittest.TestCase):
         self.assertTrue(b_deg.visible)
         self.assertEqual(b_deg.runtime_state, "DEGRADED")
         self.assertEqual(b_deg.level, "warn")
-        self.assertTrue(b_deg.can_reconcile_now)
+        self.assertFalse(b_deg.can_reconcile_now)
         self.assertFalse(b_deg.can_clear_unknown_orders)
 
         # 4) MANUAL_REQUIRED (auth_blocked)

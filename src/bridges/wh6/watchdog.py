@@ -195,6 +195,16 @@ class WH6Watchdog:
         try:
             proc = self._verify(self.recovery.pid)
         except WH6SafetyError:
+            if self.recovery.state.launch_exhausted:
+                self.recovery.state.healthy = False
+                self.recovery.state.auto_recovering = False
+                self.recovery.state.last_action = "LAUNCH_EXHAUSTED"
+                return "LAUNCH_EXHAUSTED"
+            if not self.recovery.auto_relaunch_enabled:
+                self.recovery.state.healthy = False
+                self.recovery.state.auto_recovering = False
+                self.recovery.state.last_action = "IDLE_WAIT_STRATEGY_START"
+                return "IDLE_WAIT_STRATEGY_START"
             if self.config.non_trading_silent and not is_china_futures_trading_time():
                 self.recovery.state.last_action = "IDLE_NON_TRADING"
                 return "IDLE_NON_TRADING"

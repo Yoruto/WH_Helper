@@ -46,7 +46,7 @@ def classify_popup(
                     category=PopupCategory.CRITICAL_ALERT,
                     rule_name=rule.name,
                     action="BLOCK_AND_ALERT",
-                    reason=f"Critical alert matched rule '{rule.name}': {title} | {body_joined}",
+                    reason=f"命中重要告警弹窗规则 '{rule.name}': {title} | {body_joined}",
                 )
 
     for rule in rules:
@@ -56,7 +56,7 @@ def classify_popup(
                     category=PopupCategory.EXPECTED_CONFIRM,
                     rule_name=rule.name,
                     action="LEAVE_FOR_CONFIRM",
-                    reason=f"Expected confirmation dialog: {title}",
+                    reason=f"检测到预期的交易确认弹窗: {title}",
                 )
 
     for rule in rules:
@@ -68,14 +68,14 @@ def classify_popup(
                     rule_name=rule.name,
                     action="DISMISS",
                     dismiss_button=btn,
-                    reason=f"Safe dismissible popup matched '{rule.name}': {title}",
+                    reason=f"命中可自动关闭提示弹窗规则 '{rule.name}': {title}",
                 )
 
     return PopupDecision(
         category=PopupCategory.UNKNOWN,
         rule_name=None,
         action="BLOCK_AND_ALERT",
-        reason=f"Unknown popup encountered: class={obs.class_name}, title={title}",
+        reason=f"检测到未识别弹窗: 窗口类={obs.class_name}, 标题={title}",
     )
 
 

@@ -1,0 +1,296 @@
+"""Unified user-facing error code catalog and Chinese translators (zero Qt dependencies).
+
+Code ranges:
+- E1xx: Account, credentials, login, and terminal identity
+- E2xx: WH6 terminal process, UI navigation, popups, and locks
+- E3xx: Market data (CTP) and trading calendar
+- E4xx: Order execution, cancellation, position, and risk checks
+- E5xx: Local config, state persistence, IO, and internal schema
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+from typing import Any
+from urllib.error import HTTPError, URLError
+
+
+@dataclass(frozen=True)
+class ErrorInfo:
+    code: str
+    title: str
+    advice: str
+
+
+ERROR_CODES: dict[str, ErrorInfo] = {
+    # --- E1xx: Account / credentials / login / connection ---
+    "ACCOUNT_MISMATCH": ErrorInfo("E101", "交易账号不匹配", "请确认 WH6 模拟版当前登录的账号与绑定账号一致。"),
+    "E_WH6_ACCOUNT_MISMATCH": ErrorInfo("E101", "交易账号不匹配", "请确认 WH6 模拟版当前登录的账号与绑定账号一致。"),
+    "E_WH6_NOT_LOGGED_IN": ErrorInfo("E102", "交易终端尚未登录", "请等待自动登录完成，或在 WH6 模拟版中手动登录。"),
+    "E_WH6_NOT_SIMULATION": ErrorInfo(
+        "E103", "非 WH6 模拟版终端", "本工具仅支持文华财经 6 模拟版，请切换至模拟版终端。"
+    ),
+    "E_CREDENTIALS_MISSING": ErrorInfo("E104", "缺少模拟账号凭证文件", "请检查 .local/wh6_credentials.json 是否存在。"),
+    "E_CREDENTIALS_INVALID": ErrorInfo("E105", "模拟账号凭证格式无效", "请确认凭证文件中已正确填写账号和密码。"),
+    "E_INVALID_CREDENTIALS": ErrorInfo("E105", "模拟账号凭证无效", "请检查账号和密码是否正确。"),
+    "E_CAPTCHA_REQUIRED": ErrorInfo("E106", "登录需要验证码", "请在 WH6 登录窗口手动完成验证码并登录。"),
+    "E_WH6_LOGIN_FAILED": ErrorInfo("E107", "WH6 模拟版登录失败", "请检查账号、密码、网络及终端弹窗提示。"),
+    "E_WH6_LOGIN_TIMEOUT": ErrorInfo("E108", "WH6 模拟版登录超时", "请检查终端窗口是否卡住或网络是否异常，稍后重试。"),
+    "E_NOT_CONNECTED": ErrorInfo("E109", "交易连接未建立", "请先确认交易终端已启动并连接成功。"),
+    "E_WH6_PAUSED": ErrorInfo("E110", "终端需要人工确认后恢复", "请先处理登录/账号/弹窗提示后再继续。"),
+    "E_BRIDGE_SWITCH_BLOCKED": ErrorInfo(
+        "E111", "当前无法切换交易通道", "请先停止策略并等待后台刷新完全退出后再切换。"
+    ),
+    "E_UNKNOWN_BRIDGE": ErrorInfo("E112", "未知的交易通道类型", "请检查 config/runtime.json 中的 bridge 配置。"),
+    "E_BRIDGE": ErrorInfo("E113", "交易通道异常", "请检查终端状态及运行日志。"),
+    "IDENTITY_UNAVAILABLE": ErrorInfo("E114", "账户或委托身份信息缺失", "暂无法确认归属，已停止危险操作等待核对。"),
+    # --- E2xx: WH6 process / UI navigation / popups / locks ---
+    "E_WH6_NO_PROCESS": ErrorInfo("E201", "未找到运行中的 WH6 模拟版进程", "点击启动策略或一键启动终端即可自动拉起。"),
+    "E_WH6_AMBIGUOUS_PROCESS": ErrorInfo("E202", "检测到多个 WH6 进程", "请关闭多余的文华 6 模拟版窗口，只保留一个。"),
+    "E_WH6_EXE_NOT_FOUND": ErrorInfo(
+        "E203", "未找到 WH6 模拟版安装路径", "请先安装文华 6 模拟版，或在 config/runtime.json 指定路径。"
+    ),
+    "E_WH6_DISK_SPACE": ErrorInfo("E204", "磁盘空间不足", "请清理磁盘可用空间后重试。"),
+    "E_WH6_LAUNCH_EXHAUSTED": ErrorInfo(
+        "E205", "自动拉起终端已达失败上限", "请手动检查 WH6 模拟版能否正常打开，然后重启工作台。"
+    ),
+    "LAUNCH_EXHAUSTED": ErrorInfo(
+        "E205", "自动拉起终端已达失败上限", "请手动检查 WH6 模拟版能否正常打开，然后重启工作台。"
+    ),
+    "RELAUNCH_FAILED": ErrorInfo("E206", "自动拉起终端失败", "系统将在冷却后自动重试，若持续失败请检查终端。"),
+    "E_WH6_LOCK_TIMEOUT": ErrorInfo("E207", "终端界面繁忙（等待超时）", "上一笔界面操作尚未完成，稍后自动重试。"),
+    "OPERATION_TIMEOUT": ErrorInfo("E208", "终端操作超时", "系统将自动检查终端状态并重新核对。"),
+    "E_WH6_SAFETY": ErrorInfo("E209", "WH6 安全校验未通过", "为保障账户安全已拦截操作，请查看日志详情。"),
+    "E_UI_BLOCKING_POPUP": ErrorInfo("E210", "终端出现阻断弹窗", "请查看 WH6 窗口中的提示弹窗并手动处理。"),
+    "E_UI_NAV_FAILED": ErrorInfo("E211", "终端界面切换失败", "系统将自动重试或等待界面恢复。"),
+    "E_UI_NO_PATH": ErrorInfo("E212", "无法定位终端目标界面", "请确认 WH6 模拟版界面布局为默认状态。"),
+    "E_UI_UNKNOWN_NODE": ErrorInfo("E213", "未识别的终端界面节点", "请检查 WH6 版本是否受支持。"),
+    "E_UI_UNKNOWN_SCREEN": ErrorInfo("E214", "无法识别当前 WH6 界面", "请将 WH6 模拟版切换到主界面并打开账户窗口。"),
+    "NAV_FAILED": ErrorInfo("E211", "终端界面切换失败", "系统将自动重试或等待界面恢复。"),
+    "NAV_RECOVERY_FAILED": ErrorInfo("E215", "终端界面恢复失败", "系统将自动重试，若持续出现请重启 WH6。"),
+    "BUDGET_EXHAUSTED": ErrorInfo("E216", "单次界面操作耗时耗尽", "已停止继续操作并转入自动核对。"),
+    "RETRIES_EXHAUSTED": ErrorInfo("E217", "界面操作重试次数耗尽", "请检查 WH6 模拟版窗口是否卡顿或被遮挡。"),
+    # --- E3xx: Market data (CTP) / calendar / quotes ---
+    "CTP_BINDING_UNAVAILABLE": ErrorInfo("E301", "行情组件不可用", "请确认运行环境已包含 openctp-ctp 行情依赖。"),
+    "CTP_FRONT_URL_MISSING": ErrorInfo("E302", "缺少行情前置地址", "请检查 config/runtime.json 中的 ctp_front 配置。"),
+    "CTP_UPDATE_TIME_MISSING": ErrorInfo("E303", "行情缺少时间戳", "已丢弃异常报价，等待下一笔有效行情。"),
+    "MARKET_DATA_CONFIG_INVALID": ErrorInfo("E304", "行情配置无效", "请检查 config/runtime.json 中的行情参数。"),
+    "MARKET_DATA_CONFIG_PATH_INVALID": ErrorInfo("E305", "行情配置文件路径无效", "请检查行情配置文件路径是否正确。"),
+    "WORKER_IPC_WRITE_FAILED": ErrorInfo("E306", "行情子进程通信写入失败", "行情子进程可能已退出，系统将自动重启。"),
+    "CALENDAR_COVERAGE_UNKNOWN": ErrorInfo("E307", "交易日历覆盖未知", "暂无法确认交易时段，已暂停开新仓。"),
+    "CONTRACT_COVERAGE_UNKNOWN": ErrorInfo("E308", "合约交易日历覆盖未知", "暂无法确认该合约交易时段，已暂停开新仓。"),
+    "E_CALENDAR_INCOMPLETE": ErrorInfo("E309", "交易日历不完整", "无法安全判断休市/交易时段，请补全交易日历。"),
+    "E_CALENDAR_INPUT": ErrorInfo("E310", "交易日历输入格式错误", "请检查交易日历文件格式。"),
+    "QUOTE_UNAVAILABLE": ErrorInfo("E311", "行情报价不可用", "等待实时有效报价到达。"),
+    "MORNING_OPEN_PRICE_UNAVAILABLE": ErrorInfo("E312", "缺少早盘开盘价", "等待早盘有效开盘行情到达。"),
+    "OFFSETS_UNAVAILABLE": ErrorInfo("E313", "开仓/止损/止盈偏移无效", "请检查该合约参数配置。"),
+    "PRICE_UNAVAILABLE": ErrorInfo("E314", "价格不可用", "当前无有效报价，暂不发单。"),
+    "PRICE_LIMITS_UNKNOWN": ErrorInfo("E315", "涨跌停价格未知", "当前报价缺少涨跌停限制，已暂缓发单。"),
+    "PRICE_LIMITS_INVALID": ErrorInfo("E316", "涨跌停价格异常", "当前涨跌停范围无效，已暂缓发单。"),
+    "TICK_SIZE_UNKNOWN": ErrorInfo("E317", "最小变动价位未知", "请检查该合约的 tick_size 配置。"),
+    "MANUAL_PRICE_UNAVAILABLE": ErrorInfo("E318", "手动定价依据不可用", "请确认当前合约有最新有效行情。"),
+    "LEGAL_REPLACEMENT_PRICE_UNAVAILABLE": ErrorInfo("E319", "无可用合规替代价格", "暂无法生成合法限价单。"),
+    # --- E4xx: Execution / order / position / risk ---
+    "E_WH6_PRE_SEND": ErrorInfo("E401", "下单前校验未通过（未发出）", "本次未向终端发出委托，不会产生未知单。"),
+    "PRE_SEND_REJECTED": ErrorInfo("E401", "下单前校验未通过（未发出）", "本次未向终端发出委托。"),
+    "E_WH6_SEND_UNCERTAIN": ErrorInfo(
+        "E402", "报撤单结果待确认", "请求可能已发出，系统正在持续自动核对，请勿重复下单。"
+    ),
+    "SEND_RESULT_UNKNOWN": ErrorInfo("E402", "报撤单结果待确认", "系统正在自动核对账户委托与持仓。"),
+    "UNKNOWN_TIMEOUT": ErrorInfo("E403", "等待委托结果超时", "系统将自动查询账户核对最终状态。"),
+    "ENTRY_TIMEOUT": ErrorInfo("E404", "开仓委托等待超时", "已按超时规则处理。"),
+    "E_UNSUPPORTED_INTENT": ErrorInfo("E405", "不支持的买卖/开平组合", "已拦截该委托请求。"),
+    "E_ORDER_NOT_FOUND": ErrorInfo("E406", "未找到对应委托", "请刷新账户委托列表确认最新状态。"),
+    "E_ORDER_TERMINAL": ErrorInfo("E407", "委托已结束", "该委托已成交、撤单或拒单，无法再次操作。"),
+    "E_INVALID_FILL": ErrorInfo("E408", "成交数量异常", "已拦截异常成交更新，请查看日志。"),
+    "E_RECONCILE_REQUIRED": ErrorInfo("E409", "尚有未确认委托待核对", "请等待自动核对完成。"),
+    "E_CORE_RECONCILE_PENDING": ErrorInfo("E410", "策略内核核对尚未完成", "请等待核对完成后再试。"),
+    "E_RECONCILE_UNREADABLE": ErrorInfo("E411", "账户状态不可读，暂无法核对", "稍后将自动重试读取。"),
+    "ACCOUNT_READ_FAILED": ErrorInfo("E412", "账户快照读取失败", "稍后将自动重试读取。"),
+    "ORDERS_UNAVAILABLE": ErrorInfo("E413", "委托列表暂不可读", "稍后将自动重试读取。"),
+    "POSITIONS_UNAVAILABLE": ErrorInfo("E414", "持仓列表暂不可读", "稍后将自动重试读取。"),
+    "FUNDS_UNAVAILABLE": ErrorInfo("E415", "账户资金字段不足", "暂无法计算开仓手数，等待完整资金数据。"),
+    "PENDING_UNKNOWN": ErrorInfo("E416", "委托状态暂不明朗", "系统正在自动核对账户。"),
+    "E_FACT_BARRIER": ErrorInfo("E417", "缺少完整事实数据，已拦截危险操作", "等待完整账户与成交快照后再处理。"),
+    "FACT_CONFLICT": ErrorInfo("E418", "账户事实数据存在冲突", "已暂缓操作，等待重新读取核对。"),
+    "E_OWNERSHIP": ErrorInfo("E419", "持仓/委托归属校验未通过", "为避免误操作已拦截该动作。"),
+    "E_RISK": ErrorInfo("E420", "风控校验未通过", "已按风控规则拦截本次委托。"),
+    "E_EXECUTION_INPUT": ErrorInfo("E421", "执行参数不合法", "已拦截该执行请求，请查看日志。"),
+    "E_SCOPE": ErrorInfo("E422", "操作超出允许范围", "已拦截越界操作。"),
+    # --- E5xx: Config / state / IO / schema ---
+    "E_STATE_PERSIST_FAILED": ErrorInfo("E501", "本地状态保存失败", "已暂停新开仓防重复下单，请检查磁盘空间与写权限。"),
+    "STATE_PERSIST_FAILED": ErrorInfo("E501", "本地状态保存失败", "已暂停新开仓防重复下单，请检查磁盘空间与写权限。"),
+    "E_SYMBOL_CODE": ErrorInfo("E502", "合约代码格式无效", "请输入带月份的合法合约代码（如 ag2702、OI705）。"),
+    "E_SYMBOL_EXPIRED": ErrorInfo("E503", "合约已过期", "请改为当前未到期的活跃主力合约。"),
+    "E_DECIMAL": ErrorInfo("E504", "数值格式无效", "请检查输入的数字格式。"),
+    "E_PRICE_ALIGNMENT": ErrorInfo("E505", "价格未按最小变动价位对齐", "请按合约最小变动价位（tick）调整价格。"),
+    "E_QUANTITY": ErrorInfo("E506", "手数不合法", "下单手数必须为正整数。"),
+    "E_ID": ErrorInfo("E507", "标识符格式无效", "请检查配置或内部记录。"),
+    "E_SEQUENCE": ErrorInfo("E508", "数据序号异常", "请查看运行日志详情。"),
+    "E_FRAME": ErrorInfo("E509", "内部数据帧校验失败", "请查看运行日志详情。"),
+    "E_SCHEMA": ErrorInfo("E510", "配置或数据结构不兼容", "请检查配置文件格式是否完整。"),
+    "E_VERSION": ErrorInfo("E511", "数据版本不受支持", "请检查状态文件版本或升级软件。"),
+}
+
+EXEC_REASON_MESSAGES: dict[str, str] = {
+    "CONFIRMED": "已确认",
+    "CONFIRMED_NO_DIALOG": "已确认，无二次弹窗",
+    "CONFIRMED_AFTER_CANCEL_CHECK": "撤单检查后已确认",
+    "CANCELED": "已撤单",
+    "CANCEL_REQUESTED": "已提交撤单请求",
+    "UNKNOWN_NO_CONFIRM_DIALOG": "未检测到确认弹窗，结果待核对",
+    "ok": "正常",
+}
+
+ORDER_STATUS_LABELS: dict[str, str] = {
+    "FILLED": "已成交",
+    "PARTIAL": "部分成交",
+    "SUBMITTED": "已报单",
+    "PENDING_SUBMIT": "待报送",
+    "CANCEL_REQUESTED": "撤单中",
+    "CANCELED": "已撤单",
+    "REJECTED": "已拒单",
+    "UNKNOWN": "待核对",
+    "DRY_RUN": "模拟演练",
+}
+
+SIDE_LABELS: dict[str, str] = {
+    "BUY": "买",
+    "SELL": "卖",
+    "LONG": "多",
+    "SHORT": "空",
+}
+
+OFFSET_LABELS: dict[str, str] = {
+    "OPEN": "开仓",
+    "CLOSE": "平仓",
+    "CLOSE_TODAY": "平今",
+    "CLOSE_YESTERDAY": "平昨",
+    "CLOSETODAY": "平今",
+    "CLOSEYESTERDAY": "平昨",
+}
+
+FEED_STATE_LABELS: dict[str, str] = {
+    "READY": "就绪",
+    "RUNNING": "运行中",
+    "CONNECTED": "已连接",
+    "SUBSCRIBED": "已订阅",
+    "STARTING": "连接中",
+    "RECONNECTING": "重连中",
+    "STOPPED": "已停止",
+    "IDLE": "待机",
+    "DEGRADED": "受限",
+    "DISCONNECTED": "未连接",
+    "ERROR": "异常",
+    "UNKNOWN": "未知",
+}
+
+_ENGLISH_MSG_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
+    (re.compile(r"Credentials file must define", re.I), "E105", "模拟账号凭证格式无效（缺少账号或密码）"),
+    (re.compile(r"Timed out waiting for WH6 simulation login", re.I), "E108", "WH6 模拟版登录超时，请检查窗口或网络"),
+    (re.compile(r"Unsupported side/offset combination", re.I), "E405", "不支持的买卖/开平组合"),
+    (re.compile(r"Cannot classify current WH6 screen", re.I), "E214", "无法识别当前 WH6 界面"),
+    (re.compile(r"Unknown popup encountered", re.I), "E210", "终端出现未识别弹窗"),
+    (re.compile(r"Critical alert matched", re.I), "E210", "终端出现重要告警弹窗"),
+    (re.compile(r"Navigation expected .* landed on", re.I), "E211", "终端界面切换未到达目标页"),
+    (re.compile(r"No UI navigation path", re.I), "E212", "无法定位终端目标界面"),
+    (re.compile(r"Unknown UI node", re.I), "E213", "未识别的终端界面节点"),
+    (re.compile(r"process PID not found", re.I), "E201", "WH6 进程已退出"),
+]
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def translate_error_code(code: str | None) -> ErrorInfo | None:
+    """Look up structured ErrorInfo by internal code."""
+    if not code:
+        return None
+    return ERROR_CODES.get(str(code).strip())
+
+
+def translate_exception(exc: BaseException, *, default_code: str = "E599") -> str:
+    """Format any exception into user-friendly Chinese with a stable error code."""
+    raw_code = getattr(exc, "code", None)
+    raw_msg = str(exc).strip()
+    if raw_code:
+        info = translate_error_code(str(raw_code))
+        if info is not None:
+            if raw_msg and _has_cjk(raw_msg):
+                return f"[{info.code}] {info.title}：{raw_msg}"
+            return f"[{info.code}] {info.title}（{info.advice}）"
+    if isinstance(exc, PermissionError):
+        return f"[E512] 没有访问或写入权限，请检查目录权限或文件是否被占用"
+    if isinstance(exc, FileNotFoundError):
+        return f"[E513] 未找到所需文件，请检查路径是否存在"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"[E514] 配置文件 JSON 格式损坏（第 {exc.lineno} 行）"
+    if isinstance(exc, (TimeoutError,)):
+        return f"[E208] 操作超时，请检查网络或终端是否响应"
+    if isinstance(exc, HTTPError):
+        return f"[E320] 网络请求失败（HTTP {exc.code}），请稍后重试"
+    if isinstance(exc, URLError):
+        return f"[E321] 无法连接行情/网络接口，请检查网络"
+    if isinstance(exc, OSError):
+        return f"[E515] 系统文件或网络错误：{raw_msg or type(exc).__name__}"
+    for pattern, code, cn_msg in _ENGLISH_MSG_PATTERNS:
+        if pattern.search(raw_msg):
+            return f"[{code}] {cn_msg}"
+    if raw_msg and _has_cjk(raw_msg):
+        return raw_msg
+    return f"[{default_code}] 操作异常，请查看诊断日志（{type(exc).__name__}）"
+
+
+def translate_order_status(status: Any) -> str:
+    """Translate OrderStatus enum or string into Chinese."""
+    val = str(getattr(status, "value", status) or "").strip().upper()
+    return ORDER_STATUS_LABELS.get(val, val or "未知")
+
+
+def translate_side(side: Any) -> str:
+    val = str(side or "").strip().upper()
+    return SIDE_LABELS.get(val, str(side or "--"))
+
+
+def translate_offset(offset: Any) -> str:
+    val = str(offset or "").strip().upper()
+    return OFFSET_LABELS.get(val, str(offset or "--"))
+
+
+def translate_feed_state(state: Any) -> str:
+    val = str(state or "").strip().upper()
+    return FEED_STATE_LABELS.get(val, val or "未知")
+
+
+def translate_exec_reason(reason: str | None) -> str:
+    """Translate execution/cancel result reason strings into clear Chinese."""
+    raw = str(reason or "").strip()
+    if not raw:
+        return ""
+    if raw in EXEC_REASON_MESSAGES:
+        return EXEC_REASON_MESSAGES[raw]
+    if raw.startswith("UNKNOWN_STATUS:"):
+        detail = raw.split(":", 1)[1].strip()
+        return f"返回未识别状态「{detail}」，转入自动核对" if detail else "返回未识别状态，转入自动核对"
+    if raw.startswith("UNKNOWN_POPUP:"):
+        detail = raw.split(":", 1)[1].strip()
+        if "title=" in detail:
+            title = detail.split("title=", 1)[1].strip()
+            return f"终端出现未识别弹窗「{title}」"
+        return "终端出现未识别弹窗，请查看 WH6 窗口"
+    if raw.startswith("INTENT_EXPIRED:"):
+        return "操作前意图已过期，未向终端发出"
+    for pattern, _code, cn_msg in _ENGLISH_MSG_PATTERNS:
+        if pattern.search(raw):
+            return cn_msg
+    return raw
+
+
+def translate_exec_result(status: Any, reason: str | None) -> str:
+    """Format execution status + reason into readable Chinese."""
+    st_cn = translate_order_status(status)
+    r_cn = translate_exec_reason(reason)
+    return f"{st_cn}（{r_cn}）" if r_cn else st_cn

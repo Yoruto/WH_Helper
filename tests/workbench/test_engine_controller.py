@@ -251,6 +251,51 @@ class EngineControllerTests(unittest.TestCase):
                 app.processEvents()
                 self.assertEqual(len(spawned), 3)
 
+    def test_start_stop_and_shutdown_toggle_bridge_auto_relaunch(self) -> None:
+        from unittest.mock import patch
+        from workbench.services.engine_controller import WorkbenchEngineController
+
+        class _RelaunchSpyBridge(MockBridge):
+            def __init__(self) -> None:
+                super().__init__(auto_fill=True)
+                self.relaunch_calls: list[bool] = []
+
+            def set_auto_relaunch_enabled(self, enabled: bool) -> None:
+                self.relaunch_calls.append(bool(enabled))
+
+        class _IdleWorker:
+            def isRunning(self) -> bool:
+                return False
+
+            def request_stop(self) -> None:
+                pass
+
+            def wait(self, _ms: int = 0) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = WorkbenchEngineController({}, Path(tmp) / "cfg.json")
+            bridge = _RelaunchSpyBridge()
+
+            def _fake_spawn(_cfg, *, bridge):
+                w = _IdleWorker()
+                ctrl.engine_worker = w  # type: ignore[assignment]
+                return w
+
+            with patch.object(ctrl, "_spawn_worker", side_effect=_fake_spawn):
+                self.assertTrue(ctrl.start_engine({"symbols": [], "trade": {}}, bridge=bridge))
+                self.assertEqual(bridge.relaunch_calls, [True])
+
+                # Stop disables auto-relaunch
+                self.assertTrue(ctrl.stop_engine())
+                self.assertEqual(bridge.relaunch_calls, [True, False])
+
+                # Restart and shutdown also disables auto-relaunch
+                self.assertTrue(ctrl.start_engine({"symbols": [], "trade": {}}, bridge=bridge))
+                res = ctrl.request_shutdown(bridge)
+                self.assertTrue(res.completed)
+                self.assertEqual(bridge.relaunch_calls, [True, False, True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

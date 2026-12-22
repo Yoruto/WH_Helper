@@ -42,7 +42,8 @@ from contracts import (
 from strategy_core.runtime import resolve_contract_id
 from strategy_core.scheduling import TradingCalendar, resolve_session_window
 from workbench.factory import create_bridge
-from workbench.reasons import format_reason_text
+from workbench.error_catalog import translate_exception, translate_exec_result
+from workbench.reasons import format_account_state_label, format_reason_text, format_warning_text
 from workbench.services import (
     AccountService,
     ActionLevel,
@@ -85,6 +86,7 @@ from workbench.views import (
     WorkspaceSectionView,
     repolish,
 )
+from workbench.services.main_contract_service import resolve_main_contract
 from workbench.views.symbol_dialog import open_symbol_dialog
 from workbench.widgets import WorkspaceNavigation
 
@@ -125,6 +127,7 @@ class StrategyWorkbench(QMainWindow):
             pid=pid,
             dry_run=False,
             base_dir=self._config_service.base_dir,
+            auto_relaunch_enabled=False,
         )
         self._account_service = AccountService(active_bridge, custom_bridge=self._custom_bridge)
 
@@ -636,9 +639,10 @@ class StrategyWorkbench(QMainWindow):
                 extra_meta={"bridge_name": self._config_service.active_bridge_name},
             )
         except Exception as exc:
-            self.append_log(f"[ERROR] 导出诊断包失败: {type(exc).__name__}: {exc}")
+            msg = translate_exception(exc)
+            self.append_log(f"[ERROR] 导出诊断包失败: {msg} | 原始: {type(exc).__name__}: {exc}")
             if self._is_interactive_ui(None):
-                QMessageBox.critical(self, "导出失败", f"无法导出诊断包：{exc}")
+                QMessageBox.critical(self, "导出失败", f"无法导出诊断包：{msg}")
             return None
         self.append_log(
             f"已导出脱敏诊断包: {report.output_path} ({len(report.included_files)} 个文件, {report.total_bytes} 字节)"
@@ -845,7 +849,11 @@ class StrategyWorkbench(QMainWindow):
             QMessageBox.warning(self, "已锁定", "策略运行期间锁定合约增删，请先停止策略")
             return
         existing_cids = [resolve_contract_id(s) for s in self.config.get("symbols", [])]
-        spec = open_symbol_dialog(self, existing_contracts=existing_cids)
+        spec = open_symbol_dialog(
+            self,
+            existing_contracts=existing_cids,
+            main_contract_resolver=resolve_main_contract,
+        )
         if spec is None:
             return
         if not self.add_symbol(spec):
@@ -868,6 +876,7 @@ class StrategyWorkbench(QMainWindow):
             initial=existing,
             contract_id=cid,
             existing_contracts=existing_cids,
+            main_contract_resolver=resolve_main_contract,
         )
         if updated is not None:
             res = self._config_service.edit_symbol(
@@ -940,7 +949,7 @@ class StrategyWorkbench(QMainWindow):
         try:
             saved = save_symbols_file(self.config.get("symbols", []), path)
         except Exception as exc:
-            QMessageBox.warning(self, "导出失败", f"导出合约清单失败：{exc}")
+            QMessageBox.warning(self, "导出失败", f"导出合约清单失败：{translate_exception(exc)}")
             return
         self.append_log(f"已导出合约清单至: {saved}")
         QMessageBox.information(self, "导出成功", f"已导出 {len(self.config.get('symbols', []))} 个合约至：\n{saved}")
@@ -1070,7 +1079,7 @@ class StrategyWorkbench(QMainWindow):
             if acquired_temp_lock is not None:
                 acquired_temp_lock.release()
             self._restore_bridge_combo(prev_bridge_name)
-            self.append_log(f"[ERROR] 切换 Bridge 失败: {exc}")
+            self.append_log(f"[ERROR] 切换交易通道失败: {translate_exception(exc)}")
             return
         if acquired_temp_lock is not None:
             self._wh6_terminal_lock = acquired_temp_lock
@@ -1297,7 +1306,7 @@ class StrategyWorkbench(QMainWindow):
             ok = self._engine_ctrl.request_reconcile()
             if ok:
                 self.append_log("已请求策略内核立即执行一次账户与未确认委托自动核对")
-                self._record_important_event("核对", "已触发 Core 立即自动核对")
+                self._record_important_event("核对", "已触发策略内核立即自动核对")
             return ok
 
         # Engine stopped: fetch fresh account snapshot and run Core reconcile_symbol_state() read-verified path
@@ -1460,9 +1469,9 @@ class StrategyWorkbench(QMainWindow):
 
             exec_res = ev.get("exec_result")
             if exec_res is not None:
-                msg = f"触发执行: {format_reason_text(reason)} -> {exec_res.status.value} ({exec_res.reason})"
+                msg = f"触发执行: {format_reason_text(reason)} -> {translate_exec_result(exec_res.status, exec_res.reason)}"
                 self._record_important_event(cid, msg, event_type=f"exec:{reason}:{exec_res.status.value}")
-                self.append_log(f"[{cid}] {msg}")
+                self.append_log(f"[{cid}] {msg} | 原始: {exec_res.status.value} ({exec_res.reason})")
             elif reason in {"PROTECTION_ACTIVATED", "DAY_STOP", "FIRST_MINUTE_JUMP_DAY_STOP"}:
                 if self._last_logged_reason.get(cid) != reason:
                     self._last_logged_reason[cid] = reason
@@ -1476,7 +1485,8 @@ class StrategyWorkbench(QMainWindow):
                 if self._last_logged_warnings.get(cid) != warn_key:
                     self._last_logged_warnings[cid] = warn_key
                     warn_text = ", ".join(warns)
-                    self.append_log(f"[WARN] [{cid}] 状态协调告警: {warn_text}")
+                    translated = [format_warning_text(cid, w)[0] for w in warns]
+                    self.append_log(f"[WARN] [{cid}] 状态协调告警: {'；'.join(translated)} | 原始: {warn_text}")
                     if any(
                         w.startswith(
                             (
@@ -1508,7 +1518,8 @@ class StrategyWorkbench(QMainWindow):
             return
         report = self.check_account_connection(attempt_connect=True, blocking=True)
         if not report.trading_ready:
-            self.append_log(f"[WARN] 手动平仓被拦截，账户未就绪 ({report.state.value}): {report.message}")
+            state_cn = format_account_state_label(report.state.value)
+            self.append_log(f"[WARN] 手动平仓被拦截，账户未就绪（{state_cn}）: {report.message}")
             if self._is_interactive_ui(None):
                 QMessageBox.warning(self, "账户未就绪", f"无法执行平仓：{report.message}")
             return
@@ -1529,7 +1540,8 @@ class StrategyWorkbench(QMainWindow):
             return
         report = self.check_account_connection(attempt_connect=True, blocking=True)
         if not report.trading_ready:
-            self.append_log(f"[WARN] 手动撤单被拦截，账户未就绪 ({report.state.value}): {report.message}")
+            state_cn = format_account_state_label(report.state.value)
+            self.append_log(f"[WARN] 手动撤单被拦截，账户未就绪（{state_cn}）: {report.message}")
             if self._is_interactive_ui(None):
                 QMessageBox.warning(self, "账户未就绪", f"无法执行撤单：{report.message}")
             return

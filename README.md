@@ -1,6 +1,6 @@
 # WH_Helper
 
-独立的 Windows 文华财经 6（WH6）模拟交易工作台、DSV 策略核心与桌面 UI 桥接项目（`v0.1.0`）。采用**策略核心、终端桥接与桌面工作台解耦**架构，默认仅面向 WH6 模拟版账户与 CTP 只读行情。
+独立的 Windows 文华财经 6（WH6）模拟交易工作台、DSV 策略核心与桌面 UI 桥接项目（`v0.3.0`）。采用**策略核心、终端桥接与桌面工作台解耦**架构，默认仅面向 WH6 模拟版账户与 CTP 只读行情。
 
 ---
 
@@ -45,10 +45,10 @@ python -X utf8 -c "import contracts, strategy_core, bridges.mock, bridges.wh6, w
 在安装了 `PySide6`、`pywin32`、`comtypes`、`psutil`、`openctp-ctp` 与 `pyinstaller` 的独立虚拟环境中执行：
 
 ```powershell
-python -X utf8 release/build_portable.py --tag v0.1.0
+python -X utf8 release/build_portable.py --tag v0.3.0
 ```
 
-产出位于 `dist/WH_Helper_v0.1.0/` 及 `dist/WH_Helper_v0.1.0-win64.zip`（附 `.sha256` 校验文件），不包含任何 `.local/` 凭证、状态或开发机路径。如需打包 Inno Setup 安装器，可使用 [release/WH_Helper.iss](release/WH_Helper.iss)。
+产出位于 `dist/WH_Helper_v0.3.0/` 及 `dist/WH_Helper_v0.3.0-win64.zip`（附 `.sha256` 校验文件），不包含任何 `.local/` 凭证、状态或开发机路径。如需打包 Inno Setup 安装器，可使用 [release/WH_Helper.iss](release/WH_Helper.iss)。
 
 ---
 

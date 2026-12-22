@@ -95,6 +95,7 @@ def default_symbol_state() -> dict[str, Any]:
         "daily_orders_date": None,
         "daily_orders_count": 0,
         "position_cycle_id": None,
+        "startup_inferred_day": None,
     }
 
 

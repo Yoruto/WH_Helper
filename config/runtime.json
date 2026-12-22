@@ -3,8 +3,6 @@
   "ctp_front": "tcp://182.254.243.31:30011",
   "broker_id": "9999",
   "state_file": ".local/wh6-bridge/state.json",
-  "trade_file": "config/trade.json",
-  "symbols_file": "config/symbols.json",
   "bridges": {
     "wh6": {
       "exe_path": "",
@@ -19,5 +17,7 @@
         "non_trading_silent": true
       }
     }
-  }
+  },
+  "trade_file": "config/trade.json",
+  "symbols_file": "config/symbols.json"
 }

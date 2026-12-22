@@ -140,15 +140,17 @@ _DEFAULT_TRADE_SETTINGS: dict[str, Any] = {
     "max_volume": 30,
     "min_one_lot_fallback": True,
     "max_daily_orders": 200,
-    "max_net_loss_stops": 0,
-    "month_stop_days": 0,
+    "max_net_loss_stops": 2,
+    "consecutive_loss_stop_enabled": True,
+    "max_consecutive_loss_stops": 2,
+    "month_stop_days": 4,
     "max_symbols_enabled": False,
-    "max_symbols_on": 6,
+    "max_symbols_on": 4,
     "participate_auction": False,
-    "no_open_after_open": False,
+    "no_open_after_open": True,
     "no_open_after_open_minutes": "5",
     "no_open_before_close_minutes": "10",
-    "close_before_seconds": 20,
+    "close_before_seconds": 90,
     "max_quote_age_seconds": "0",
     "min_days_to_expiry": 5,
     "geometry_filter_enabled": True,
@@ -164,16 +166,16 @@ _DEFAULT_TRADE_SETTINGS: dict[str, Any] = {
     "stop_cooldown_enabled": False,
     "stop_cooldown_minutes": 5,
     "require_trigger_update": False,
-    "no_chase_after_act": False,
+    "no_chase_after_act": True,
     "chase_window_minutes": "1",
-    "chase_slip_ratio": "0.5",
-    "entry_slip_ratio": "0.5",
+    "chase_slip_ratio": "0.05",
+    "entry_slip_ratio": "0.03",
     "open_jump_block_ratio": "0.8",
     "protect_80_enabled": True,
     "protect_80_ratio": "0.8",
     "protect_keep_ratio": "0.5",
-    "protect_stop_day": False,
-    "stop_day_on_trailing": False,
+    "protect_stop_day": True,
+    "stop_day_on_trailing": True,
     "stop_day_on_profit": True,
     "half_close_enabled": False,
     "half_stage2": False,
@@ -181,10 +183,10 @@ _DEFAULT_TRADE_SETTINGS: dict[str, Any] = {
     "half_pullback_close": False,
     "trailing_activate_ratio": "0.8",
     "trailing_pullback_ratio": "0.1",
-    "continuation_entry": False,
+    "continuation_entry": True,
     "cont_stop_day_stop": True,
     "continuation_ignore_no_open": False,
-    "pending_cancel_seconds": 60,
+    "pending_cancel_seconds": 30,
 }
 
 
@@ -243,6 +245,8 @@ def _roll_day_if_needed(
     state["continuation_stopped"] = False
     state["night_had_open_fill"] = False
     state["night_reference"] = None
+    # Process rolled live into a brand-new trading day; never backfill stale broker trades into it.
+    state["startup_inferred_day"] = trading_day
     state["consecutive_rejects"] = 0
     state["reject_cooldown_until"] = None
     state["opening_observation_start"] = None

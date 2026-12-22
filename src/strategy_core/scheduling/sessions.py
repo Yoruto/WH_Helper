@@ -177,7 +177,7 @@ def resolve_session_window(
             session_open=open_dt.isoformat(),
             session_close=close_dt.isoformat(),
             is_opening_session=True,
-            force_close_at_end=False,
+            force_close_at_end=True,
             from_calendar=False,
             is_break=is_holiday_or_weekend_open,
             calendar_status="DEFAULT",

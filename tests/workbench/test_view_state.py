@@ -26,6 +26,7 @@ from workbench.view_state import (
     compute_chart_lines,
     compute_symbol_metrics,
     derive_account_banner,
+    derive_alert_banner,
     derive_bridge_banner,
     derive_diagnostics_rows,
     derive_feed_banner,
@@ -244,6 +245,158 @@ class ViewStateZeroQtTests(unittest.TestCase):
         )
         self.assertEqual(diag_rows["执行模式"], "实单执行 (LIVE)")
         self.assertEqual(diag_rows["用户账户连接状态"], "待检测")
+
+    def test_derive_alert_banner_hides_action_buttons_when_no_manual_action_needed(self) -> None:
+        # 1. RECOVERING (watchdog auto_recovering): no reconcile or resume button
+        recovering_wd = BridgeStatus(
+            connected=False,
+            ready=False,
+            bridge_name="wh6",
+            details={"watchdog": {"auto_recovering": True, "last_error": "未找到运行中的 mytrader_wh.exe 进程"}},
+        )
+        alert_rec = derive_alert_banner(status=recovering_wd, engine_running=False)
+        self.assertTrue(alert_rec.visible)
+        self.assertEqual(alert_rec.runtime_state, "RECOVERING")
+        self.assertIn("无需人工操作", alert_rec.text)
+        self.assertFalse(alert_rec.can_reconcile_now)
+        self.assertFalse(alert_rec.can_resume_pause)
+
+        # 2. RECOVERING (report not trading_ready while engine running): no reconcile button
+        not_ready = AccountConnectionReport(
+            state=AccountConnectionState.DISCONNECTED,
+            account_connected=False,
+            trading_ready=False,
+            message="连接中断",
+        )
+        alert_rep = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=False, bridge_name="wh6"),
+            report=not_ready,
+            engine_running=True,
+        )
+        self.assertEqual(alert_rep.runtime_state, "RECOVERING")
+        self.assertFalse(alert_rep.can_reconcile_now)
+        self.assertFalse(alert_rep.can_resume_pause)
+
+        # 3. DEGRADED with only STATE_PERSIST_FAILED: reconciling account snapshot won't fix disk write failure
+        alert_persist = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            warnings_by_contract={"SHFE.ag2702": ["STATE_PERSIST_FAILED:disk_full"]},
+            engine_running=True,
+        )
+        self.assertEqual(alert_persist.runtime_state, "DEGRADED")
+        self.assertFalse(alert_persist.can_reconcile_now)
+        self.assertFalse(alert_persist.can_resume_pause)
+
+        # 4. DEGRADED with UNTRACKED_POS: translated Chinese + [W101], NO reconcile button (cannot clear untracked pos)
+        alert_untracked = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            warnings_by_contract={"SHFE.ru2705": ["UNTRACKED_POS:SHFE.ru2705:1"]},
+            engine_running=True,
+            now=datetime(2026, 12, 22, 0, 37, 51, tzinfo=_BJ),
+        )
+        self.assertEqual(alert_untracked.runtime_state, "DEGRADED")
+        self.assertFalse(alert_untracked.can_reconcile_now)
+        self.assertFalse(alert_untracked.can_resume_pause)
+        self.assertIn("[W101]", alert_untracked.text)
+        self.assertIn("未托管持仓", alert_untracked.text)
+        self.assertIn("休盘/收盘", alert_untracked.text)
+        self.assertIn("UNTRACKED_POS:SHFE.ru2705:1", alert_untracked.tooltip)
+
+        # 4b. UNTRACKED_POS during active session gives terminal handling hint (no closed wording)
+        alert_untracked_open = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            warnings_by_contract={"SHFE.ru2705": ["UNTRACKED_POS:SHFE.ru2705:1"]},
+            engine_running=True,
+            now=datetime(2026, 12, 22, 10, 0, 0, tzinfo=_BJ),
+        )
+        self.assertIn("[W101]", alert_untracked_open.text)
+        self.assertNotIn("休盘/收盘", alert_untracked_open.text)
+        self.assertIn("交易终端核对处理", alert_untracked_open.text)
+        self.assertFalse(alert_untracked_open.can_reconcile_now)
+
+        # 4c. Running with UNKNOWN pending order: auto-reconcile runs continuously -> hide reconcile button
+        alert_unk_running = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            saved_states={"SHFE.ag2702": {"pending_order": {"status": "UNKNOWN", "send_state": "UNKNOWN"}}},
+            engine_running=True,
+        )
+        self.assertEqual(alert_unk_running.runtime_state, "DEGRADED")
+        self.assertIn("[W104]", alert_unk_running.text)
+        self.assertFalse(alert_unk_running.can_reconcile_now)
+
+        # 4d. Stopped with pending order: reconcile button IS shown (only meaningful manual reconcile case)
+        alert_stopped_pending = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            saved_states={"SHFE.ag2702": {"pending_order": {"status": "SUBMITTED", "send_state": "NATIVE_SEEN"}}},
+            engine_running=False,
+        )
+        self.assertEqual(alert_stopped_pending.runtime_state, "NORMAL")
+        self.assertTrue(alert_stopped_pending.can_reconcile_now)
+
+        # 4e. Unknown warning code falls back safely with [W999] and keeps raw code in tooltip
+        from workbench.reasons import format_recovery_detail, format_warning_text
+
+        disp_unk, tip_unk = format_warning_text("SHFE.ag2702", "SOME_FUTURE_CODE:1")
+        self.assertIn("[W999]", disp_unk)
+        self.assertIn("SOME_FUTURE_CODE:1", tip_unk)
+        self.assertEqual(format_recovery_detail("IDLE_WAIT_STRATEGY_START"), "等待启动策略后自动连接终端")
+
+        alert_multi = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            warnings_by_contract={"SHFE.ag2702": ["UNTRACKED_POS:SHFE.ag2702:1", "PENDING_AMBIGUOUS:SHFE.ag2702:2"]},
+            engine_running=True,
+            now=datetime(2026, 12, 22, 10, 0, 0, tzinfo=_BJ),
+        )
+        self.assertIn("[W101]", alert_multi.text)
+        self.assertIn("[W102]", alert_multi.text)
+        self.assertFalse(alert_multi.can_reconcile_now)
+        self.assertIn("PENDING_AMBIGUOUS:SHFE.ag2702:2", alert_multi.tooltip)
+
+        # 4f. RECOVERING translates report.state.value into Chinese
+        not_ready_rec = AccountConnectionReport(
+            state=AccountConnectionState.PARTIAL,
+            account_connected=True,
+            trading_ready=False,
+            message="窗口未打开",
+        )
+        alert_rec_cn = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            report=not_ready_rec,
+            engine_running=True,
+        )
+        self.assertIn("部分就绪", alert_rec_cn.text)
+        self.assertNotIn("(PARTIAL)", alert_rec_cn.text)
+
+        # 5. MANUAL_REQUIRED: resume button shown, can_reconcile_now stays False
+        mismatch = AccountConnectionReport(
+            state=AccountConnectionState.ACCOUNT_MISMATCH,
+            account_connected=False,
+            trading_ready=False,
+            message="账号不一致",
+        )
+        alert_manual = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=False, bridge_name="wh6"),
+            report=mismatch,
+            engine_running=False,
+        )
+        self.assertEqual(alert_manual.runtime_state, "MANUAL_REQUIRED")
+        self.assertTrue(alert_manual.can_resume_pause)
+        self.assertFalse(alert_manual.can_reconcile_now)
+
+        # 6. Stopped with position only (no pending order): reminder shown, no reconcile button
+        snap_pos = AccountSnapshot(
+            captured_at="2026-12-21T18:54:00+08:00",
+            positions=[Position(contract="SHFE.ag2702", direction="LONG", total_qty=1, today_qty=1, yesterday_qty=0)],
+        )
+        alert_stopped = derive_alert_banner(
+            status=BridgeStatus(connected=True, ready=True, bridge_name="wh6"),
+            snapshot=snap_pos,
+            engine_running=False,
+        )
+        self.assertTrue(alert_stopped.visible)
+        self.assertEqual(alert_stopped.runtime_state, "NORMAL")
+        self.assertFalse(alert_stopped.can_reconcile_now)
+        self.assertFalse(alert_stopped.can_resume_pause)
 
 
 if __name__ == "__main__":

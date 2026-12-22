@@ -446,7 +446,7 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
             "geometry_filter_enabled": False,
             "morning_open_gap_block_enabled": False,
         }
-        quote = _make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0)
+        quote = _make_quote("SHFE.rb2701", 3520.0, day_high=3520.0, day_low=3500.0)
         account = AccountSnapshot(
             captured_at="2026-12-18T10:00:00+08:00",
             equity=Decimal("1000000"),
@@ -739,7 +739,7 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
         bridge.connect()
         out, res = run_once(
             state=st,
-            snapshot=_make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0),
+            snapshot=_make_quote("SHFE.rb2701", 3520.0, day_high=3520.0, day_low=3500.0),
             account=snap,
             frame={"wall_time": "2026-12-18T10:00:00+08:00"},
             spec={
@@ -780,7 +780,7 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
         )
         out2, res2 = run_once(
             state=default_symbol_state(),
-            snapshot=_make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0),
+            snapshot=_make_quote("SHFE.rb2701", 3520.0, day_high=3520.0, day_low=3500.0),
             account=snap_no_risk,
             frame={"wall_time": "2026-12-18T10:00:00+08:00"},
             spec={
@@ -867,8 +867,8 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
         ]
         # Note batch order places flat rb2701 & y2701 BEFORE open position au2702
         batch = [
-            _make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0),
-            _make_quote("DCE.y2701", 8025.0, day_high=8025.0, day_low=8000.0),
+            _make_quote("SHFE.rb2701", 3520.0, day_high=3520.0, day_low=3500.0),
+            _make_quote("DCE.y2701", 8020.0, day_high=8020.0, day_low=8000.0),
             _make_quote("SHFE.au2702", 585.0, day_high=605.0, day_low=585.0),
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -1486,7 +1486,7 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
             with patch.object(store, "save", side_effect=_flaky_save):
                 out1, res1 = run_once(
                     state=st,
-                    snapshot=_make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0),
+                    snapshot=_make_quote("SHFE.rb2701", 3520.0, day_high=3520.0, day_low=3500.0),
                     account=bridge.get_account(),
                     frame={"wall_time": "2026-12-18T10:00:00+08:00"},
                     spec=spec,
@@ -1509,7 +1509,7 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
             with patch.object(store, "save", side_effect=OSError("still failing")):
                 out2, res2 = run_once(
                     state=st_flat,
-                    snapshot=_make_quote("SHFE.rb2701", 3525.0, day_high=3525.0, day_low=3500.0),
+                    snapshot=_make_quote("SHFE.rb2701", 3520.0, day_high=3520.0, day_low=3500.0),
                     account=bridge.get_account(),
                     frame={"wall_time": "2026-12-18T10:01:00+08:00"},
                     spec=spec,

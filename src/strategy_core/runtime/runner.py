@@ -80,6 +80,7 @@ from strategy_core.scheduling import (
 from strategy_core.state import (
     StateStore,
     apply_order_fill_to_state,
+    apply_startup_trade_inference,
     default_symbol_state,
     reconcile_symbol_state,
     record_fill_from_order,
@@ -95,6 +96,7 @@ from strategy_core.state.reconcile import (
     record_open_reject,
     unmatched_active_open_orders,
 )
+from strategy_core.state.startup_inference import select_startup_trades
 
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -367,6 +369,17 @@ def run_once(
         trading_day=reconcile_day,
         now_ts=wall_dt.timestamp(),
     )
+    infer_warning = apply_startup_trade_inference(
+        state,
+        contract_id=target_contract,
+        account=account,
+        spec=eff_spec,
+        trade_settings=eff_settings,
+        trading_day=reconcile_day,
+    )
+    if infer_warning is not None:
+        reconcile_warnings.append(infer_warning)
+        _apply_reduce_stops(state, target_contract, reconcile_day, eff_spec, eff_settings, calendar)
 
     # R06-d (AUD-12): If a prior post-send state save failed, retry saving before allowing
     # any new sends; keep blocking unsafe sends and surface visible warning until saved cleanly.
@@ -1633,18 +1646,29 @@ class MultiSymbolRunner:
             if is_orders_complete(account) and account.orders is not None
             else set()
         )
+        startup_trades, _startup_kind = select_startup_trades(account)
+        trade_contracts = (
+            {t.contract.strip().upper() for t in startup_trades if t.contract} if startup_trades is not None else set()
+        )
+        eff_settings = _effective_settings(self.settings)
         for cid, st in self.state_by_symbol.items():
             norm_cid = cid.strip().upper()
+            session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+            reconcile_day = st.get("trading_day") or session.trading_day
+            needs_startup_infer = (
+                startup_trades is not None
+                and st.get("startup_inferred_day") != reconcile_day
+                and norm_cid in trade_contracts
+            )
             if (
                 st.get("pending_order") is None
                 and st.get("position") is None
                 and norm_cid not in pos_contracts
                 and norm_cid not in open_order_contracts
+                and not needs_startup_infer
             ):
                 continue
             had_pending = st.get("pending_order") is not None
-            session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
-            reconcile_day = st.get("trading_day") or session.trading_day
             warns = reconcile_symbol_state(
                 st,
                 cid,
@@ -1652,11 +1676,23 @@ class MultiSymbolRunner:
                 trading_day=reconcile_day,
                 now_ts=wall_dt.timestamp(),
             )
+            spec = self.symbols_by_contract.get(cid)
+            if spec is not None and needs_startup_infer:
+                infer_warning = apply_startup_trade_inference(
+                    st,
+                    contract_id=cid,
+                    account=account,
+                    spec=_effective_spec(spec),
+                    trade_settings=eff_settings,
+                    trading_day=reconcile_day,
+                )
+                if infer_warning is not None:
+                    warns.append(infer_warning)
+                    _apply_reduce_stops(st, cid, reconcile_day, _effective_spec(spec), eff_settings, self.calendar)
             if acct_err:
                 warns.insert(0, f"ACCOUNT_READ_FAILED:{acct_err}")
             if had_pending and (st.get("pending_order") is None or any(w.startswith("PENDING_BOUND:") for w in warns)):
                 resolved_contracts.append(cid)
-            spec = self.symbols_by_contract.get(cid)
             if spec is not None:
                 agg = self.aggregators[cid]
                 last_snap = self._last_snapshots.get(cid)

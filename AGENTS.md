@@ -50,7 +50,7 @@ WH_Helper 是独立的 Windows 文华财经 6（WH6）模拟交易工作台项�
    - **目标持仓与事实持仓分离收敛**：WH6 为单账号终端且本工程无人工开仓场景（仅可能存在人工介入平仓）。策略运行且无在途 `pending_order` 时，若事实持仓出现相对策略目标持仓的孤立多余持仓或反向持仓，通过 `CONVERGE_EXCESS_POS` 自动收敛平仓；策略停止时绝不发收敛单。局部合约 `UNKNOWN` 不得无条件冻结其他可安全执行的合约。
 5. **`StateStore` 单写者与 Bridge 状态隔离**：`strategy_core` 为策略状态唯一写入者，通过原子写回持久化 `.local/wh6-bridge/state.json`；`mock` 与 `wh6` 状态路径必须隔离；工作台视图与人工入口不得直接覆写 `state.json`。
 6. **自动恢复优先（非阻塞原则）**：可自动查询的数据由程序主动查询，可恢复的故障（读取失败、窗口最小化、普通已验证通知弹窗、网络波动等）不得升级为永久人工暂停；只有身份不符、认证失效或确实无法确认的阻断才提示人工介入。
-7. **隐私与路径安全**：`.local/` 下的个人凭证（`wh6_credentials.json`、`wh6_credentials_release.json`）、状态文件和日志严禁提交到 Git、严禁打印明文、严禁随便携包分发；配置中禁止写入开发机硬编码路径。
+7. **隐私与路径安全**：`.local/` 下的个人凭证（`wh6_credentials.json`、`wh6_credentials_release.json`）、状态文件和日志严禁提交到 Git、严禁打印明文、严禁随脱敏便携包（`WH_Helper_v*-win64.zip`）分发；仅面向终端用户的默认安装器（`release/WH_Helper.iss` -> `WH_Helper_v<version>_Setup.exe`）按 §5.3 约定内置 **WH6 模拟版**默认账号（`wh6_credentials_release.json`）。配置中禁止写入开发机硬编码路径。
 
 ---
 
@@ -82,11 +82,16 @@ python -X utf8 -c "import contracts, strategy_core, bridges.mock, bridges.wh6, w
 
 ### 5.3 交付与审计
 
-便携包构建必须经由 `release/build_portable.py`，自动执行以下审计：
-- 不含 `.local`、`wh6_credentials.json`、`state.json`、`workbench_runtime.log`；
-- `config/` 五个标准配置文件齐全且无开发机硬编码路径；
-- `_internal/bridges/wh6/ui_tree/wh6_ui_map.json` 与 `_internal/build_info.json` 齐全；
-- 生成 ZIP 与 `.sha256` 校验文件。
+1. **脱敏便携包构建**必须经由 `release/build_portable.py`，自动执行以下审计：
+   - 不含 `.local`、`wh6_credentials.json`、`wh6_credentials_release.json`、`state.json`、`workbench_runtime.log`；
+   - `config/` 五个标准配置文件齐全且无开发机硬编码路径；
+   - `_internal/bridges/wh6/ui_tree/wh6_ui_map.json` 与 `_internal/build_info.json` 齐全；
+   - 生成 ZIP 与 `.sha256` 校验文件。
+2. **默认用户发布安装器（面向电脑新手，必带模拟版默认账号）**：
+   - 用户群为电脑新手，凡构建面向终端用户的正式发布版本，**必须同时通过 `release/WH_Helper.iss`（Inno Setup 6）生成 `dist/WH_Helper_v<version>_Setup.exe`**，并在构建前确认 `.local/wh6_credentials_release.json` 存在且**仅限 WH6 模拟版测试账号**；
+   - 安装器须将该文件写入 `{app}\.local\wh6_credentials.json`（保留 `onlyifdoesntexist`，升级时不覆盖用户已修改的账号）；
+   - **默认交付给用户的文件固定为 `dist/WH_Helper_v<version>_Setup.exe`**（仅限获准私有渠道分发）；
+   - 严禁将 `wh6_credentials_release.json` 提交到 Git、打印明文，或改用个人实盘凭证；若缺失该文件，必须立即中断并向用户报告，不得交付无默认账号的安装器。
 
 ---
 

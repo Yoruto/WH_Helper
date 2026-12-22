@@ -58,7 +58,203 @@ ENTRY_MESSAGES: dict[str, str] = {
     "ACCOUNT_NOT_READY": "账户资金/风险度/持仓/委托未完整可读，暂停开仓",
     "CLOCK_TASK_NO_FRESH_TICK": "时钟检查无新行情，仅处理退出与撤单",
     "CALENDAR_COVERAGE_UNKNOWN": "交易日历覆盖无效或不完整，禁止开仓",
+    "ACTIVE_OPEN_ORDER_EXISTS": "已存在活动开仓挂单，暂不重复开仓",
+    "CLOSED": "行情连接已关闭",
+    "CTP_FRONT_URL_MISSING": "缺少行情前置地址配置",
+    "CTP_HIGH_LOW_INVERTED": "行情最高价低于最低价，已丢弃异常报价",
+    "CTP_LIMITS_INVERTED": "行情涨停价低于跌停价，已丢弃异常报价",
+    "CTP_NO_VALID_PRICE": "行情无有效价格，已丢弃异常报价",
+    "CTP_UPDATE_TIME_MISSING": "行情缺少时间戳，已丢弃异常报价",
+    "FIRST_MINUTE_JUMP_DAY_STOP": "首分钟大幅跳空，触发当日停开",
+    "MANUAL_LIMIT_FALLBACK_TOO_FAR": "限价后备价偏离过远，已拦截发单",
+    "MANUAL_PRICE_UNAVAILABLE": "缺少有效定价依据，暂无法生成限价单",
+    "PENDING_EXIT_CANCEL_OPEN": "持仓触发退出条件，先撤除未成开仓挂单",
+    "RECONCILE_NOW": "正在执行账户与委托即时核对",
+    "STOP_REQUESTED": "已收到停止指令，正在安全退出",
+    "UNMATCHED_OPEN_CANCEL": "已对未匹配的开仓挂单发起撤单",
 }
+
+
+# Stable user-facing error/warning codes: internal prefix -> (code, label, hint)
+WARNING_CODES: dict[str, tuple[str, str, str]] = {
+    "UNTRACKED_POS": (
+        "W101",
+        "未托管持仓",
+        "模拟账户存在该合约持仓，但当前软件无对应记录。常见原因：此前遗留未平仓、切换/重装软件目录，或外部开仓。",
+    ),
+    "PENDING_AMBIGUOUS": (
+        "W102",
+        "委托匹配存在歧义",
+        "账户里有多笔相似的候选委托，策略正在等待重新核对确认。",
+    ),
+    "PENDING_UNCONFIRMED": (
+        "W103",
+        "委托回报尚未确认",
+        "策略正在自动查询账户核对，请勿重复手工下单。",
+    ),
+    "PENDING_UNKNOWN": (
+        "W104",
+        "委托状态暂不明朗",
+        "策略正在自动查询核对委托最终状态。",
+    ),
+    "STATE_PERSIST_FAILED": (
+        "E101",
+        "本地状态保存失败",
+        "已暂停新开仓以防重复下单，请检查磁盘剩余空间或文件夹写入权限。",
+    ),
+    "STATE_DRIFT_NO_POS": (
+        "W105",
+        "本地持仓记录与账户不一致",
+        "账户当前已无该方向持仓，策略已同步清理本地记录。",
+    ),
+    "SAME_DIR_EXCESS": (
+        "W106",
+        "账户持仓多于策略目标",
+        "连续确认后策略将按规则自动处理多余部分。",
+    ),
+    "QTY_SYNC": ("W107", "持仓数量已同步", "已按账户实际持仓数量更新本地显示。"),
+    "TARGET_MAX_SHRUNK": ("W108", "持仓目标上限已下调", "已随实际持仓减少而下调，不会自动补开。"),
+    "ORDERS_UNAVAILABLE": ("W109", "委托列表暂不可读", "稍后将自动重试读取。"),
+    "ACCOUNT_READ_FAILED": ("W110", "账户快照读取失败", "稍后将自动重试读取。"),
+    "PENDING_LATE_REBOUND": ("W111", "超时委托出现迟到回报", "已重新绑定到该委托并继续对账跟踪。"),
+    "PENDING_TTL_EXPIRED": ("W112", "未确认委托超时已归档", "已进入防重冷却，防止重复下单。"),
+    "PENDING_TRADE_SEEN_BLOCK_TTL": ("W113", "发现匹配成交，暂缓释放", "等待账户快照进一步确认。"),
+    "UNMATCHED_OPEN_CANCEL": ("W114", "已撤除未匹配的开仓委托", "避免孤立开仓挂单残留。"),
+    "PENDING_TERMINAL": ("I101", "委托已确认终态", "无需人工操作。"),
+    "PENDING_BOUND": ("I102", "委托已绑定合同号", "已进入正常跟踪。"),
+    "PENDING_CLEARED_NOT_SENT": ("I103", "委托确认未发出，已清理", "无需人工操作。"),
+    "TRADE_SYNCED": ("I104", "成交记录已同步", "无需人工操作。"),
+    "STARTUP_INFERRED": ("I105", "已按当日成交恢复风控计数", "启动期已完成当日成交核对。"),
+}
+
+RECOVERY_ACTION_MESSAGES: dict[str, str] = {
+    "IDLE_WAIT_STRATEGY_START": "等待启动策略后自动连接终端",
+    "IDLE_NON_TRADING": "当前非交易时段，静默待机中",
+    "READ_TIMEOUT_DEGRADED": "账户只读查询超时，正在自动重试",
+    "OPERATION_TIMEOUT_RECONCILING": "交易操作超时，正在自动核对账户",
+    "DISCONNECT_RETRY_SCHEDULED": "终端连接中断，正在排队自动重连",
+    "RELAUNCH_FAILED": "自动拉起终端未成功，稍后自动重试",
+    "RETRY_SCHEDULED": "正在排队自动重试",
+    "LAUNCH_EXHAUSTED": "自动拉起终端已达失败上限，请手动检查终端后重启工作台",
+    "LAUNCH_LOGIN_OK": "终端启动并登录成功",
+    "NONE": "正在自动恢复连接与账户状态",
+    "BLOCK_AND_ALERT": "检测到阻断弹窗，已停下并告警",
+    "CANCEL_BOUNDARY_EXCEPTION": "撤单越过发送边界后异常，已转入自动核对",
+    "CANCEL_UNKNOWN_RECONCILING": "撤单结果待确认，正在自动核对",
+    "COOLDOWN": "等待重试冷却结束",
+    "CORE_RECONCILED": "已完成账户与委托核对",
+    "CRITICAL_ALERT_LOGGED": "已记录终端重要告警弹窗",
+    "DISCONNECT_RECOVERING": "终端连接中断，正在自动恢复",
+    "DISMISS": "已自动关闭安全提示弹窗",
+    "HEALTHY": "终端连接与状态正常",
+    "LEAVE_FOR_CONFIRM": "保留交易确认弹窗交由下单流程处理",
+    "LOCK_BUSY_DEFERRED": "终端界面繁忙，本次操作稍后重试",
+    "NAV_RECOVERY_FAILED": "终端界面恢复失败，稍后自动重试",
+    "OPERATION_TIMEOUT": "终端操作超时，正在自动检查并核对",
+    "PAUSED": "已暂停等待人工处理",
+    "REBOUND_AWAITING_SNAPSHOT": "已重新绑定终端，等待刷新完整账户快照",
+    "RECONNECTED": "终端已重新连接",
+    "RELAUNCHED_AND_LOGGED_IN": "已自动重新启动并登录终端",
+    "SNAPSHOT_RECOVERED": "账户快照已恢复正常",
+    "SUBMIT_BOUNDARY_EXCEPTION": "报单越过发送边界后异常，已转入自动核对",
+    "SUBMIT_UNKNOWN_RECONCILING": "报单结果待确认，正在自动核对",
+    "UNKNOWN_POPUP_OBSERVED": "检测到未识别弹窗，等待人工查看",
+}
+
+ACCOUNT_STATE_SHORT_LABELS: dict[str, str] = {
+    "CONNECTED": "已连接",
+    "PARTIAL": "部分就绪",
+    "NOT_LOGGED_IN": "未登录账户",
+    "ACCOUNT_MISMATCH": "账号不匹配",
+    "DISCONNECTED": "未连接",
+    "UNHEALTHY": "连接异常",
+}
+
+
+def format_recovery_detail(raw: str | None) -> str:
+    """Translate internal watchdog last_action / error codes into plain Chinese."""
+    text = str(raw or "").strip()
+    if not text:
+        return "正在自动恢复连接与账户状态"
+    return RECOVERY_ACTION_MESSAGES.get(text, text)
+
+
+def format_account_state_label(state_value: str | None) -> str:
+    """Translate AccountConnectionState value into short Chinese label."""
+    text = str(state_value or "").strip().upper()
+    return ACCOUNT_STATE_SHORT_LABELS.get(text, text or "未知状态")
+
+
+def format_warning_text(
+    contract_id: str,
+    raw_warning: str,
+    *,
+    is_market_closed: bool = False,
+) -> tuple[str, str]:
+    """Translate an internal reconciliation/runtime warning into (display_text, tooltip_detail)."""
+    raw = str(raw_warning or "").strip()
+    prefix = raw.split(":", 1)[0].split("(", 1)[0].strip()
+    parts = raw.split(":")
+    cid = str(contract_id or "").strip()
+
+    meta = WARNING_CODES.get(prefix)
+    if meta is None:
+        msg = f"[W999] {cid} 出现未分类告警，请查看日志了解详情" if cid else "[W999] 出现未分类告警，请查看日志了解详情"
+        return msg, f"[W999] 原始信息：{cid}({raw})" if cid else f"[W999] 原始信息：{raw}"
+
+    code, label, hint = meta
+    if prefix == "UNTRACKED_POS":
+        count = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else ""
+        qty_desc = f"{count} 条" if count.isdigit() else (parts[1].strip() if len(parts) >= 2 else "")
+        qty_part = f" {qty_desc}" if qty_desc else ""
+        if is_market_closed:
+            display = (
+                f"[{code}] {cid} 存在{qty_part}未托管持仓"
+                "（当前已休盘/收盘，策略无记录且不会自动处理），请在下个开盘时段到终端核对"
+            )
+        else:
+            display = f"[{code}] {cid} 存在{qty_part}未托管持仓（策略无记录，不会自动止损/止盈），请在交易终端核对处理"
+    elif prefix == "PENDING_AMBIGUOUS":
+        cnt = parts[2].strip() if len(parts) >= 3 else ""
+        cnt_part = f"（{cnt} 笔候选）" if cnt else ""
+        display = f"[{code}] {cid} {label}{cnt_part}，正在等待自动重新核对"
+    elif prefix == "PENDING_UNCONFIRMED":
+        display = f"[{code}] {cid} {label}，正在自动查询核对，请勿重复下单"
+    elif prefix == "PENDING_UNKNOWN":
+        oid = parts[1].strip() if len(parts) >= 2 else ""
+        oid_part = f"（合同号 {oid}）" if oid else ""
+        display = f"[{code}] {cid} {label}{oid_part}，正在自动核对"
+    elif prefix == "STATE_PERSIST_FAILED":
+        display = f"[{code}] {cid} {label}，已暂停新开仓，请检查磁盘空间或权限"
+    elif prefix == "STATE_DRIFT_NO_POS":
+        display = f"[{code}] {cid} {label}，已清理本地记录"
+    elif prefix == "SAME_DIR_EXCESS":
+        detail = parts[1].strip() if len(parts) >= 2 else ""
+        detail_part = f"（{detail}）" if detail else ""
+        display = f"[{code}] {cid} {label}{detail_part}，将在确认后自动收敛"
+    elif prefix in {"QTY_SYNC", "TARGET_MAX_SHRUNK"}:
+        detail = parts[1].strip() if len(parts) >= 2 else ""
+        detail_part = f"（{detail}）" if detail else ""
+        display = f"[{code}] {cid} {label}{detail_part}"
+    elif prefix == "PENDING_TERMINAL":
+        oid = parts[1].strip() if len(parts) >= 2 else ""
+        status = parts[2].strip() if len(parts) >= 3 else ""
+        extra = f"（{oid}: {status}）" if oid and status else (f"（{oid}）" if oid else "")
+        display = f"[{code}] {cid} {label}{extra}"
+    elif prefix == "PENDING_BOUND":
+        oid = parts[1].strip() if len(parts) >= 2 else ""
+        status = parts[2].strip() if len(parts) >= 3 else ""
+        extra = f"（{oid}: {status}）" if oid and status else (f"（{oid}）" if oid else "")
+        display = f"[{code}] {cid} {label}{extra}"
+    elif prefix == "STARTUP_INFERRED":
+        display = f"[{code}] {cid} {label}（{raw.split(':', 1)[1] if ':' in raw else raw}）"
+    else:
+        display = f"[{code}] {cid} {label}" if cid else f"[{code}] {label}"
+
+    tooltip = (
+        f"[{code} {prefix}] {hint} | 原始信息：{cid}({raw})" if cid else f"[{code} {prefix}] {hint} | 原始信息：{raw}"
+    )
+    return display, tooltip
 
 
 def format_reason_text(reason: str | None) -> str:

@@ -364,6 +364,57 @@ def filter_active_contracts(contracts: Iterable[str] | None, *, today: date | No
     )
 
 
+def resolve_product(value: str) -> tuple[str, str] | None:
+    """Resolve an exact product alias, code, exchange.product, or Chinese name to (exchange, product)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    exchange_raw, dot, tail = cleaned.partition(".")
+    token = (tail if dot else cleaned).strip()
+    if not token:
+        return None
+    resolved = ALL_ALIASES.get(token.casefold())
+    if resolved is None:
+        return None
+    exchange, product = resolved
+    if dot and exchange_raw.strip().upper() != exchange:
+        return None
+    return exchange, product
+
+
+def match_product_candidates(value: str, *, limit: int = 8) -> list[tuple[str, str]]:
+    """Return distinct (exchange, product) candidates matching a partial code or Chinese name."""
+    if not isinstance(value, str) or limit <= 0:
+        return []
+    term = value.strip().casefold()
+    if not term:
+        return []
+    exact = resolve_product(value)
+    if exact is not None:
+        return [exact]
+    exchange_raw, dot, tail = term.partition(".")
+    sub = (tail if dot else term).strip()
+    if not sub:
+        return []
+    seen: set[tuple[str, str]] = set()
+    matches: list[tuple[str, str]] = []
+    for exchange, product, *names in _ALL_GROUPS:
+        if dot and exchange_raw.strip().upper() != exchange:
+            continue
+        key = (exchange, product)
+        if key in seen:
+            continue
+        name_text = " ".join(n.casefold() for n in names)
+        if product.casefold().startswith(sub) or sub in name_text:
+            seen.add(key)
+            matches.append(key)
+            if len(matches) >= limit:
+                break
+    return matches
+
+
 def resolve_contract(value: str, *, today: date | None = None) -> str:
     """Resolve a Chinese alias, short code (y2705), or exchange-qualified code (DCE.y2705)."""
     if not isinstance(value, str):

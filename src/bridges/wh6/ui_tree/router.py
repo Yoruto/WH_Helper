@@ -34,7 +34,7 @@ class UIRouter:
             return []
         if source not in self.ui_map.nodes or target not in self.ui_map.nodes:
             raise BridgeError(
-                f"Unknown UI node in route: {source} -> {target}",
+                f"导航路径中包含未知界面节点: {source} -> {target}",
                 code="E_UI_UNKNOWN_NODE",
             )
         queue: deque[tuple[str, list[UITransition]]] = deque([(source, [])])
@@ -48,7 +48,7 @@ class UIRouter:
                     visited.add(tr.target)
                     queue.append((tr.target, [*path, tr]))
         raise BridgeError(
-            f"No UI navigation path from {source} to {target}",
+            f"未找到从 {source} 到 {target} 的界面导航路径",
             code="E_UI_NO_PATH",
         )
 
@@ -68,7 +68,7 @@ class UIRouter:
 
         current = self.classifier.classify(observe_windows())
         if current == "UNKNOWN":
-            raise BridgeError("Cannot classify current WH6 screen", code="E_UI_UNKNOWN_SCREEN")
+            raise BridgeError("无法识别当前 WH6 界面", code="E_UI_UNKNOWN_SCREEN")
         if current == target:
             return current
 
@@ -83,7 +83,7 @@ class UIRouter:
         final_state = self.classifier.classify(observe_windows())
         if final_state != target:
             raise BridgeError(
-                f"Navigation expected {target} but landed on {final_state}",
+                f"界面导航预期到达 {target}，实际停留在 {final_state}",
                 code="E_UI_NAV_FAILED",
             )
         return final_state

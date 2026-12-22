@@ -15,6 +15,7 @@ from contracts import BridgeError, MarketFeed, TradingBridge, resolve_app_path, 
 from strategy_core.runtime import MultiSymbolRunner
 from strategy_core.scheduling import TradingCalendar
 from strategy_core.state import StateStoreError
+from workbench.error_catalog import translate_exception
 from workbench.services.account_service import AccountService
 from workbench.services.models import ShutdownResult
 
@@ -153,7 +154,10 @@ class EngineWorker(QThread):
                     launch_fn()
                     return
                 except Exception as launch_exc:
-                    self.log_line.emit(f"[WARN] 自动启动/登录暂未完成，进入后台恢复重试: {launch_exc}")
+                    if getattr(launch_exc, "code", None) == "E_WH6_LAUNCH_EXHAUSTED":
+                        self.log_line.emit(f"[ERROR] {launch_exc}")
+                    else:
+                        self.log_line.emit(f"[WARN] 自动启动/登录暂未完成，进入后台恢复重试: {launch_exc}")
                     self.bridge_error.emit(str(launch_exc))
                     return
             self.log_line.emit(f"[WARN] 交易终端暂未连接，进入后台恢复重试: {connect_exc}")
@@ -219,7 +223,7 @@ class EngineWorker(QThread):
                     now = datetime.now().timestamp()
                     if now - last_bridge_warn >= 5.0:
                         last_bridge_warn = now
-                        self.log_line.emit(f"[WARN] Bridge 暂不可用，等待自动恢复: {exc}")
+                        self.log_line.emit(f"[WARN] 交易终端暂不可用，等待自动恢复: {translate_exception(exc)}")
                         self.bridge_error.emit(str(exc))
                     self.msleep(1000)
                     continue
@@ -231,7 +235,7 @@ class EngineWorker(QThread):
                     self.feed_status.emit(runner.client.status())
                 self.msleep(100)
         except Exception as exc:
-            crashed_reason = str(exc) or type(exc).__name__
+            crashed_reason = translate_exception(exc)
             crash_fatal = isinstance(exc, StateStoreError)
             self.log_line.emit(f"[ERROR] 引擎异常退出: {crashed_reason}")
         finally:
@@ -241,7 +245,7 @@ class EngineWorker(QThread):
                 try:
                     runner.stop()
                 except Exception as exc:
-                    self.log_line.emit(f"[WARN] 停止引擎时发生异常: {exc}")
+                    self.log_line.emit(f"[WARN] 停止引擎时发生异常: {translate_exception(exc)}")
             self.feed_status.emit({"state": "STOPPED"})
             self.log_line.emit("行情与策略引擎已停止")
             if crashed_reason is not None and not self._stop_flag:
@@ -381,6 +385,12 @@ class WorkbenchEngineController(QObject):
         self.log_line.emit(f"正在自动恢复策略引擎 (第 {self._restart_count} 次)")
         self._spawn_worker(self._active_config, bridge=self._active_bridge)
 
+    @staticmethod
+    def _set_bridge_auto_relaunch(bridge: TradingBridge | None, enabled: bool) -> None:
+        setter = getattr(bridge, "set_auto_relaunch_enabled", None)
+        if callable(setter):
+            setter(bool(enabled))
+
     def start_engine(self, config: Mapping[str, Any], *, bridge: TradingBridge) -> bool:
         if self.is_running() or self.closing_pending:
             return False
@@ -391,6 +401,7 @@ class WorkbenchEngineController(QObject):
         self._restart_count = 0
         self._restart_backoff_step = 0
         self._last_crash_reason = ""
+        self._set_bridge_auto_relaunch(bridge, True)
         self._spawn_worker(config, bridge=bridge)
         return True
 
@@ -398,8 +409,10 @@ class WorkbenchEngineController(QObject):
         was_desired = self.desired_running or self._restart_timer.isActive()
         self.desired_running = False
         self._restart_timer.stop()
+        active_bridge = self._active_bridge
         self._active_config = None
         self._active_bridge = None
+        self._set_bridge_auto_relaunch(active_bridge, False)
         if self.engine_worker is None:
             return was_desired
         worker_running = self.engine_worker.isRunning()
@@ -481,6 +494,7 @@ class WorkbenchEngineController(QObject):
         self._restart_timer.stop()
         self._active_config = None
         self._active_bridge = None
+        self._set_bridge_auto_relaunch(bridge, False)
         self._close_retry_timer.stop()
         account_stopped = True
         if self.account_worker is not None and self.account_worker.isRunning():

@@ -20,13 +20,13 @@
 在已安装 `PySide6`、`pywin32`、`comtypes`、`psutil`、`openctp-ctp` 与 `PyInstaller` 的独立虚拟环境中执行：
 
 ```powershell
-python -X utf8 release/build_portable.py --tag v0.1.0
+python -X utf8 release/build_portable.py --tag v0.3.0
 ```
 
 产出：
-- `dist/WH_Helper_v0.1.0/`（含 `WH_Helper.exe`、`_internal/`、`config/`）
-- `dist/WH_Helper_v0.1.0-win64.zip`
-- `dist/WH_Helper_v0.1.0-win64.zip.sha256`
+- `dist/WH_Helper_v0.3.0/`（含 `WH_Helper.exe`、`_internal/`、`config/`）
+- `dist/WH_Helper_v0.3.0-win64.zip`
+- `dist/WH_Helper_v0.3.0-win64.zip.sha256`
 
 支持 `--skip-zip` 仅构建目录与审计。
 
@@ -39,8 +39,10 @@ python -X utf8 release/build_portable.py --tag v0.1.0
 2. **配置文件齐全且脱敏**：`config/` 必须包含 `runtime.json`、`trade.json`、`symbols.json`、`symbols_night.json`、`wh6_credentials.example.json`，且不得包含开发机硬编码路径（`D:\wh6模拟版`、`E:\online-trader`、`E:\WH_Helper`）。
 3. **关键资源齐全**：`_internal/bridges/wh6/ui_tree/wh6_ui_map.json` 与 `_internal/build_info.json` 必须存在。
 
-> [!WARNING]
-> [release/WH_Helper.iss](../release/WH_Helper.iss) 默认引用 `..\.local\wh6_credentials_release.json` 作为可选随包模拟凭证（`MyCredentialsFile`）。构建安装器前务必确认凭证内容仅限模拟账号，且生成的安装器只能经由获准私有渠道分发。
+> [!IMPORTANT]
+> **面向电脑新手的默认交付约定**：终端用户默认交付产物为通过 [release/WH_Helper.iss](../release/WH_Helper.iss) 构建的 **`dist/WH_Helper_v<version>_Setup.exe`**，必须内置仅限 **WH6 模拟版**的默认测试账号（`..\.local\wh6_credentials_release.json` -> `{app}\.local\wh6_credentials.json`，带 `onlyifdoesntexist`）。构建安装器前须核验该文件存在且非实盘账号；缺失时必须停止并报告，不得交付无默认账号的安装器。该安装器仅经由获准私有渠道分发，`wh6_credentials_release.json` 与 `dist/` 均不得提交到 Git。
+>
+> **脱敏便携包**：`WH_Helper_v<version>-win64.zip` 仅作为无凭证底层/公开分发包使用，依然强制不含任何 `.local/` 凭证。
 
 ---
 

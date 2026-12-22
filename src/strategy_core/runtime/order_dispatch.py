@@ -648,8 +648,12 @@ def _apply_protect_event_side_effects(
         reason = ev.get("reason")
         if reason == "PROTECTION_ACTIVATED" and eff_settings.get("protect_stop_day"):
             state["day_stop"] = True
+            if not state.get("day_stop_reason"):
+                state["day_stop_reason"] = "利润保护触发"
         elif reason == "TRAILING_STOP" and eff_settings.get("stop_day_on_trailing"):
             state["day_stop"] = True
+            if not state.get("day_stop_reason"):
+                state["day_stop_reason"] = "移动止盈触发"
         elif reason == "STOP_LOSS":
             state["stop_streak"] = int(state.get("stop_streak") or 0) + 1
             cooldown_min = float(eff_settings.get("stop_cooldown_minutes", 5) or 0)
@@ -664,6 +668,8 @@ def _apply_protect_event_side_effects(
             if updated_pos.get("entry_kind") == "CONTINUATION_ENTRY" and eff_settings.get("cont_stop_day_stop"):
                 state["continuation_stopped"] = True
                 state["day_stop"] = True
+                if not state.get("day_stop_reason"):
+                    state["day_stop_reason"] = "延续单止损停开"
 
         if ev.get("remaining") == 0:
             nominal_move = ev.get("move", "0")
@@ -683,9 +689,12 @@ def _apply_protect_event_side_effects(
                 else:
                     state["stop_streak"] = 0
             state["net_loss"] = decimal_text(Decimal(str(state.get("net_loss") or "0")) + loss)
-            if reason == "TAKE_PROFIT" and eff_settings.get("stop_day_on_profit", True) and not state.get("day_stop"):
-                state["day_stop"] = True
-                state["day_stop_reason"] = "止盈触发"
+            if reason == "TAKE_PROFIT" and eff_settings.get("stop_day_on_profit", True):
+                if not state.get("day_stop"):
+                    state["day_stop"] = True
+                    state["day_stop_reason"] = "止盈触发"
+                elif state.get("day_stop_reason") in (None, "", "利润保护触发"):
+                    state["day_stop_reason"] = "止盈触发"
             _apply_reduce_stops(state, contract_id, trading_day, eff_spec, eff_settings, calendar)
 
         if ev.get("remaining") is not None:

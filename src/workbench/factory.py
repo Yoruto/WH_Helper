@@ -30,6 +30,7 @@ def create_bridge(
     pid: int | None = None,
     dry_run: bool = False,
     base_dir: Path | None = None,
+    auto_relaunch_enabled: bool = True,
 ) -> TradingBridge:
     """Instantiate a TradingBridge by name (defaults to live order execution)."""
     name = bridge_name.strip().lower()
@@ -51,5 +52,6 @@ def create_bridge(
             credentials_file=resolved_cred,
             expected_account=raw_expected,
             recovery_config=wh6_cfg.get("recovery"),
+            auto_relaunch_enabled=auto_relaunch_enabled,
         )
     raise BridgeError(f"Unknown bridge: {bridge_name}", code="E_UNKNOWN_BRIDGE")

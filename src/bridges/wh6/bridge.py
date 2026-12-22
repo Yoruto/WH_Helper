@@ -89,7 +89,7 @@ def intent_to_wh6_action(side: Side, offset: Offset) -> str:
         return "SELL_CLOSE"
     if side == "BUY" and offset in {"CLOSE", "CLOSE_TODAY", "CLOSE_YESTERDAY"}:
         return "BUY_CLOSE"
-    raise BridgeError(f"Unsupported side/offset combination: {side}/{offset}", code="E_UNSUPPORTED_INTENT")
+    raise BridgeError(f"不支持的买卖/开平组合: {side}/{offset}", code="E_UNSUPPORTED_INTENT")
 
 
 def _parse_side(raw: str | None) -> Side:
@@ -186,6 +186,44 @@ def normalize_wh6_orders(
     return result
 
 
+def derive_trades_from_wh6_orders(
+    rows: list[dict[str, str]] | None,
+    *,
+    reverse_map: Mapping[str, str] | None = None,
+) -> list[Trade]:
+    """Derive confirmed Trade facts from filled WH6 2411 order rows (fallback when 2412 tab is offscreen)."""
+    if not rows:
+        return []
+    rev = {k.upper(): v for k, v in (reverse_map or {}).items()}
+    result: list[Trade] = []
+    for idx, r in enumerate(rows, start=1):
+        raw_contract = (r.get("合约") or "").strip()
+        if not raw_contract:
+            continue
+        parsed_filled = parse_row_filled_qty(r)
+        filled = 0 if parsed_filled is None else parsed_filled
+        if filled <= 0:
+            continue
+        fill_price = _to_decimal(r.get("成交价") or r.get("成交均价") or r.get("成交价格"))
+        if fill_price is None or fill_price <= 0:
+            continue
+        order_id = (r.get("合同号") or r.get("委托号") or "").strip()
+        contract = rev.get(raw_contract.upper(), raw_contract)
+        result.append(
+            Trade(
+                trade_id=f"ordfill-{order_id or idx}",
+                order_id=order_id,
+                contract=contract,
+                side=_parse_side(r.get("买卖") or r.get("方向")),
+                offset=_parse_offset(r.get("开平")),
+                quantity=filled,
+                price=fill_price,
+                traded_at=(r.get("时间") or r.get("成交时间") or r.get("委托时间") or None),
+            )
+        )
+    return result
+
+
 def normalize_wh6_trades(
     rows: list[dict[str, str]] | None,
     *,
@@ -235,6 +273,7 @@ class WH6Bridge:
         expected_account: str | None = None,
         recovery_config: RecoveryConfig | dict[str, Any] | None = None,
         auto_start_watchdog: bool = True,
+        auto_relaunch_enabled: bool = True,
     ) -> None:
         self.pid = pid
         self.dry_run = dry_run
@@ -267,6 +306,7 @@ class WH6Bridge:
             verify_fn=self._verify_expected_process,
             on_process_rebound=self._bind_process,
             verify_account_fn=self._verify_recovered_account,
+            auto_relaunch_enabled=auto_relaunch_enabled,
         )
         self._watchdog = WH6Watchdog(
             recovery=self._recovery,
@@ -287,6 +327,25 @@ class WH6Bridge:
 
     def stop_watchdog(self, timeout: float = 2.0) -> bool:
         return self._watchdog.stop(timeout=timeout)
+
+    @property
+    def auto_relaunch_enabled(self) -> bool:
+        return bool(self._recovery.auto_relaunch_enabled)
+
+    def set_auto_relaunch_enabled(self, enabled: bool) -> None:
+        """Enable or disable automatic WH6 terminal relaunch/login (gated by strategy start)."""
+        target = bool(enabled)
+        self._recovery.auto_relaunch_enabled = target
+        st = self._recovery.state
+        if target:
+            if st.launch_exhausted:
+                return
+            if st.last_action == "IDLE_WAIT_STRATEGY_START":
+                st.last_action = "NONE"
+            if self._auto_start_watchdog and self._recovery_config.enabled and not st.auth_blocked:
+                self._watchdog.start()
+        elif not (st.reconcile_required or st.in_flight_uncertain or st.read_degraded or st.snapshot_pending):
+            st.auto_recovering = False
 
     def notify_core_reconciled(
         self,
@@ -355,6 +414,7 @@ class WH6Bridge:
         st = self._recovery.state
         return {
             "enabled": self._recovery_config.enabled,
+            "auto_relaunch_enabled": self._recovery.auto_relaunch_enabled,
             "running": self._watchdog.is_running,
             "healthy": st.healthy,
             "paused": st.paused,
@@ -369,6 +429,9 @@ class WH6Bridge:
             "last_action": st.last_action,
             "last_error": st.last_error,
             "retry_count": st.retry_count,
+            "launch_failure_count": st.launch_failure_count,
+            "max_launch_failures": self._recovery_config.max_launch_failures,
+            "launch_exhausted": st.launch_exhausted,
             "alerts": list(st.alerts),
         }
 
@@ -494,10 +557,17 @@ class WH6Bridge:
                     self._recovery._pause(f"WH6 账号不匹配，需要人工确认: {exc}", manual=True, auth_blocked=True)
                 else:
                     self._recovery.state.healthy = False
-                    self._recovery.state.auto_recovering = True
                     self._recovery.state.last_error = str(exc)
-                    if self._auto_start_watchdog and self._recovery_config.enabled:
-                        self._watchdog.start()
+                    if self._recovery.state.launch_exhausted:
+                        self._recovery.state.auto_recovering = False
+                        self._recovery.state.last_action = "LAUNCH_EXHAUSTED"
+                    elif self._recovery.auto_relaunch_enabled:
+                        self._recovery.state.auto_recovering = True
+                        if self._auto_start_watchdog and self._recovery_config.enabled:
+                            self._watchdog.start()
+                    else:
+                        self._recovery.state.auto_recovering = False
+                        self._recovery.state.last_action = "IDLE_WAIT_STRATEGY_START"
                 raise BridgeError(str(exc), code=code) from exc
             self._bind_process(proc)
             if self._auto_start_watchdog and self._recovery_config.enabled:
@@ -507,6 +577,13 @@ class WH6Bridge:
     def launch_and_login(self) -> BridgeStatus:
         """Launch WH6 simulation terminal if not running and log in using local credentials."""
         with self._ui_lock:
+            if self._recovery.state.launch_exhausted:
+                limit = max(1, int(self._recovery_config.max_launch_failures))
+                msg = self._recovery.state.paused_reason or (
+                    f"WH6 自动拉起已连续失败 {limit}/{limit} 次，"
+                    "本次工作台运行期间不再尝试拉起；请关闭并重新打开工作台后重试"
+                )
+                raise BridgeError(msg, code="E_WH6_LAUNCH_EXHAUSTED")
             try:
                 proc = launch_and_login_wh6(
                     exe_path=self.exe_path,
@@ -516,14 +593,28 @@ class WH6Bridge:
             except BridgeError as exc:
                 if exc.code in _MANUAL_AUTH_ERROR_CODES:
                     self._recovery._pause(f"WH6 登录需要人工确认: {exc}", manual=True, auth_blocked=True)
-                else:
-                    self._recovery.state.healthy = False
+                    raise
+                exhausted, msg = self._recovery.record_launch_failure(exc)
+                if exhausted:
+                    raise BridgeError(msg, code="E_WH6_LAUNCH_EXHAUSTED") from exc
+                self._recovery.state.healthy = False
+                self._recovery.state.last_error = str(exc)
+                if self._recovery.auto_relaunch_enabled:
                     self._recovery.state.auto_recovering = True
-                    self._recovery.state.last_error = str(exc)
                     if self._auto_start_watchdog and self._recovery_config.enabled:
                         self._watchdog.start()
+                else:
+                    self._recovery.state.auto_recovering = False
+                    self._recovery.state.last_action = "IDLE_WAIT_STRATEGY_START"
                 raise
+            self._recovery.record_launch_success()
             self._bind_process(proc)
+            st = self._recovery.state
+            if not (st.paused or st.auth_blocked or st.in_flight_uncertain or st.reconcile_required):
+                st.healthy = True
+                st.auto_recovering = False
+                st.last_error = None
+                st.last_action = "LAUNCH_LOGIN_OK"
             if self._auto_start_watchdog and self._recovery_config.enabled:
                 self._watchdog.start()
             return self.get_status()
@@ -920,6 +1011,11 @@ class WH6Bridge:
                     margin = total_occupied
                     frozen_margin = Decimal("0")
 
+            orders_complete = orders is not None and bool(getattr(raw, "orders_complete", False))
+            trades_complete = trades is not None and bool(getattr(raw, "trades_complete", False))
+            order_fill_trades = (
+                derive_trades_from_wh6_orders(raw.orders, reverse_map=self._reverse_map) if orders_complete else []
+            )
             extra: dict[str, Any] = {
                 "source": "wh6_reader",
                 "captured_mono": captured_mono,
@@ -930,8 +1026,9 @@ class WH6Bridge:
                 "account_window_open": raw.account_hwnd is not None,
                 "account_window_minimized": raw.account_window_minimized,
                 "positions_complete": positions is not None and bool(getattr(raw, "positions_complete", False)),
-                "orders_complete": orders is not None and bool(getattr(raw, "orders_complete", False)),
-                "trades_complete": trades is not None and bool(getattr(raw, "trades_complete", False)),
+                "orders_complete": orders_complete,
+                "trades_complete": trades_complete,
+                "order_fill_trades": order_fill_trades,
             }
             snap = AccountSnapshot(
                 captured_at=raw.captured_at,

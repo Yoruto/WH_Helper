@@ -240,6 +240,182 @@ class WH6RecoveryAndWatchdogTests(unittest.TestCase):
         self.assertEqual(mode, "SEND_TEXT")
         self.assertEqual(calls, ["UIA", "CLIP", "SEND"])
 
+    def test_auto_relaunch_disabled_never_launches_or_starts_watchdog_during_trading_hours(self) -> None:
+        launch_calls = 0
+
+        def _launch(**_kwargs):
+            nonlocal launch_calls
+            launch_calls += 1
+            return _fake_proc(7777)
+
+        # 1) RecoveryManager: missing process during trading hours -> IDLE_WAIT_STRATEGY_START (no launch)
+        mgr = WH6RecoveryManager(
+            config=RecoveryConfig(enabled=True, non_trading_silent=True),
+            verify_fn=lambda _pid: (_ for _ in ()).throw(WH6SafetyError("未找到进程")),
+            launch_fn=_launch,
+            now_fn=lambda: datetime(2026, 12, 14, 10, 0, tzinfo=_BJ),
+            auto_relaunch_enabled=False,
+        )
+        self.assertEqual(mgr.recover_step(), "IDLE_WAIT_STRATEGY_START")
+        self.assertEqual(launch_calls, 0)
+        self.assertFalse(mgr.state.auto_recovering)
+        self.assertFalse(mgr.state.healthy)
+
+        # 2) RecoveryManager: disconnect popup during trading hours -> logged, NO relaunch
+        disc_dlg = DialogObservation(
+            hwnd=901,
+            title="提示",
+            class_name="#32770",
+            body_texts=("网络连接断开，请重新登录",),
+            buttons={"确定": 1},
+        )
+        mgr_disc = WH6RecoveryManager(
+            config=RecoveryConfig(enabled=True, non_trading_silent=True),
+            verify_fn=lambda _pid: _fake_proc(),
+            collect_dialogs_fn=lambda _pid: [disc_dlg],
+            launch_fn=_launch,
+            now_fn=lambda: datetime(2026, 12, 14, 10, 0, tzinfo=_BJ),
+            auto_relaunch_enabled=False,
+        )
+        self.assertEqual(mgr_disc.recover_step(), "ALERT_LOGGED")
+        self.assertEqual(launch_calls, 0)
+
+        # 3) Watchdog: missing process with auto_relaunch_enabled=False -> does not call serialized recovery
+        serialized_calls = 0
+
+        def _serial(fn, **_kw):
+            nonlocal serialized_calls
+            serialized_calls += 1
+            return fn()
+
+        wd = WH6Watchdog(
+            recovery=mgr,
+            run_serialized=_serial,
+            verify_fn=lambda _pid: (_ for _ in ()).throw(WH6SafetyError("未找到进程")),
+        )
+        self.assertEqual(wd.probe_once(), "IDLE_WAIT_STRATEGY_START")
+        self.assertEqual(serialized_calls, 0)
+        self.assertEqual(launch_calls, 0)
+
+        # 4) WH6Bridge: connect/launch failures before strategy start do NOT start watchdog
+        bridge = WH6Bridge(pid=4242, auto_start_watchdog=True, auto_relaunch_enabled=False)
+        with (
+            patch("bridges.wh6.bridge.verify_simulation_process", side_effect=WH6SafetyError("WH6 进程未运行")),
+            patch.object(bridge._watchdog, "start") as start_wd,
+        ):
+            with self.assertRaises(BridgeError):
+                bridge.connect()
+            start_wd.assert_not_called()
+            self.assertFalse(bridge._recovery.state.auto_recovering)
+            self.assertEqual(bridge._recovery.state.last_action, "IDLE_WAIT_STRATEGY_START")
+            self.assertFalse(bridge.get_watchdog_status()["auto_relaunch_enabled"])
+
+        with (
+            patch(
+                "bridges.wh6.bridge.launch_and_login_wh6",
+                side_effect=BridgeError("登录超时", code="E_WH6_LAUNCH_TIMEOUT"),
+            ),
+            patch.object(bridge._watchdog, "start") as start_wd,
+        ):
+            with self.assertRaises(BridgeError):
+                bridge.launch_and_login()
+            start_wd.assert_not_called()
+            self.assertFalse(bridge._recovery.state.auto_recovering)
+
+        # Enabling auto_relaunch (on strategy start) clears idle marker and starts watchdog
+        with patch.object(bridge._watchdog, "start") as start_wd:
+            bridge.set_auto_relaunch_enabled(True)
+            start_wd.assert_called_once()
+            self.assertTrue(bridge.auto_relaunch_enabled)
+            self.assertEqual(bridge._recovery.state.last_action, "NONE")
+
+        # Disabling auto_relaunch (on strategy stop) clears relaunch auto_recovering flag
+        bridge._recovery.state.auto_recovering = True
+        bridge.set_auto_relaunch_enabled(False)
+        self.assertFalse(bridge.auto_relaunch_enabled)
+        self.assertFalse(bridge._recovery.state.auto_recovering)
+
+    def test_launch_and_login_exhausts_after_three_failures_for_workbench_lifetime(self) -> None:
+        attempts = 0
+
+        def _fail_launch(**_kwargs):
+            nonlocal attempts
+            attempts += 1
+            raise BridgeError(f"launch fail #{attempts}", code="E_WH6_LAUNCH_TIMEOUT")
+
+        bridge = WH6Bridge(
+            pid=4242,
+            recovery_config=RecoveryConfig(enabled=True, max_launch_failures=3, retry_cooldown_seconds=0.0),
+            auto_start_watchdog=True,
+            auto_relaunch_enabled=True,
+        )
+        with (
+            patch("bridges.wh6.bridge.launch_and_login_wh6", side_effect=_fail_launch),
+            patch.object(bridge._watchdog, "start") as start_wd,
+        ):
+            # Failures 1 & 2 raise original timeout error and schedule recovery
+            for expected in (1, 2):
+                with self.assertRaises(BridgeError) as ctx:
+                    bridge.launch_and_login()
+                self.assertEqual(ctx.exception.code, "E_WH6_LAUNCH_TIMEOUT")
+                self.assertEqual(bridge._recovery.state.launch_failure_count, expected)
+                self.assertFalse(bridge._recovery.state.launch_exhausted)
+            self.assertEqual(start_wd.call_count, 2)
+
+            # Failure 3 latches launch_exhausted and raises E_WH6_LAUNCH_EXHAUSTED
+            with self.assertRaises(BridgeError) as ctx3:
+                bridge.launch_and_login()
+            self.assertEqual(ctx3.exception.code, "E_WH6_LAUNCH_EXHAUSTED")
+            self.assertTrue(bridge._recovery.state.launch_exhausted)
+            self.assertTrue(bridge._recovery.state.paused)
+            self.assertTrue(bridge._recovery.state.requires_manual)
+            self.assertFalse(bridge._recovery.state.auto_recovering)
+            self.assertEqual(attempts, 3)
+
+            # Subsequent call (even after toggling auto_relaunch off/on or reset_pause) does NOT retry
+            bridge.set_auto_relaunch_enabled(False)
+            bridge.set_auto_relaunch_enabled(True)
+            bridge._recovery.reset_pause()
+            with self.assertRaises(BridgeError) as ctx4:
+                bridge.launch_and_login()
+            self.assertEqual(ctx4.exception.code, "E_WH6_LAUNCH_EXHAUSTED")
+            self.assertEqual(attempts, 3)
+            self.assertEqual(start_wd.call_count, 2)
+
+            status = bridge.get_watchdog_status()
+            self.assertTrue(status["launch_exhausted"])
+            self.assertEqual(status["launch_failure_count"], 3)
+            self.assertEqual(status["max_launch_failures"], 3)
+
+    def test_launch_and_login_clears_stale_prelaunch_unhealthy_state(self) -> None:
+        from bridges.wh6.guard import WH6ProcessInfo
+
+        bridge = WH6Bridge(
+            recovery_config=RecoveryConfig(enabled=True, max_launch_failures=3, retry_cooldown_seconds=0.0),
+            auto_start_watchdog=False,
+            auto_relaunch_enabled=False,
+        )
+        bridge._recovery.state.healthy = False
+        bridge._recovery.state.last_error = "未找到运行中的 mytrader_wh.exe 进程"
+        bridge._recovery.state.last_action = "IDLE_WAIT_STRATEGY_START"
+        bridge._recovery.state.launch_failure_count = 1
+        fake_proc = WH6ProcessInfo(
+            pid=9876,
+            exe_path="D:/wh6模拟版/mytrader_wh.exe",
+            main_hwnd=1234,
+            wh6_version="6.8.964",
+            masked_account="131*****959",
+            caption="wh6 － Ver6.8.964 文华模拟 - 131*****959",
+        )
+        with patch("bridges.wh6.bridge.launch_and_login_wh6", return_value=fake_proc):
+            st = bridge.launch_and_login()
+        self.assertTrue(st.connected)
+        self.assertTrue(st.ready)
+        self.assertEqual(bridge._recovery.state.launch_failure_count, 0)
+        self.assertIsNone(bridge._recovery.state.last_error)
+        self.assertEqual(bridge._recovery.state.last_action, "LAUNCH_LOGIN_OK")
+        self.assertNotIn("UNHEALTHY", st.message)
+
 
 if __name__ == "__main__":
     unittest.main()
