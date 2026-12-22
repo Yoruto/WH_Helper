@@ -6,7 +6,9 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -22,6 +24,7 @@ from strategy_core.market.ctp_adapter import create_ctp_market_client
 from strategy_core.runtime import BarAggregator, MultiSymbolRunner
 from strategy_core.runtime.config_diagnostics import diagnose_config_combinations
 from strategy_core.scheduling import load_trading_calendar
+from strategy_core.state import StateStore
 from workbench.factory import create_bridge
 from workbench.services import WorkbenchConfigService
 
@@ -73,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-    instance_lock = InstanceLock(state_path)
+    instance_lock = InstanceLock(state_path, app_root_dir=loaded.base_dir)
     wh6_terminal_lock: InstanceLock | None = (
         InstanceLock(state_path, identity=build_wh6_terminal_lock_identity()) if bridge_name == "wh6" else None
     )
@@ -162,32 +165,50 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-        runner = MultiSymbolRunner(
-            ctp_front=ctp_front,
-            symbols=cfg["symbols"],
-            settings=cfg["trade"],
-            bridge=bridge,
-            calendar=calendar,
-            state_path=state_path,
-            broker_id=broker_id,
-        )
-        runner.start()
-        deadline = (time.monotonic() + args.seconds) if args.seconds > 0 else float("inf")
+        dry_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        runner_state_path = state_path
+        if dry_run:
+            if state_path.exists():
+                try:
+                    StateStore(state_path).load()
+                except Exception as exc:
+                    print(f"[ERROR] 状态文件损坏或不可读 ({state_path}): {exc}", flush=True)
+                    return 2
+            dry_tmp_dir = tempfile.TemporaryDirectory(prefix="wh_helper_cli_dry_")
+            runner_state_path = Path(dry_tmp_dir.name) / state_path.name
+            if state_path.exists():
+                shutil.copy2(state_path, runner_state_path)
+
         try:
-            while time.monotonic() < deadline:
-                events = runner.step()
-                for ev in events:
-                    reason = ev["outcome"]["decision"].get("reason")
-                    exec_reason = ev["exec_result"].reason if ev["exec_result"] else None
-                    print(
-                        f"[MULTI] {ev['contract_id']} last={ev['last']} decision={reason} exec={exec_reason}",
-                        flush=True,
-                    )
-                time.sleep(0.1)
-        except KeyboardInterrupt:
-            print("\n[STOP] 收到中断信号，正在安全退出...", flush=True)
+            runner = MultiSymbolRunner(
+                ctp_front=ctp_front,
+                symbols=cfg["symbols"],
+                settings=cfg["trade"],
+                bridge=bridge,
+                calendar=calendar,
+                state_path=runner_state_path,
+                broker_id=broker_id,
+            )
+            runner.start()
+            deadline = (time.monotonic() + args.seconds) if args.seconds > 0 else float("inf")
+            try:
+                while time.monotonic() < deadline:
+                    events = runner.step()
+                    for ev in events:
+                        reason = ev["outcome"]["decision"].get("reason")
+                        exec_reason = ev["exec_result"].reason if ev["exec_result"] else None
+                        print(
+                            f"[MULTI] {ev['contract_id']} last={ev['last']} decision={reason} exec={exec_reason}",
+                            flush=True,
+                        )
+                    time.sleep(0.1)
+            except KeyboardInterrupt:
+                print("\n[STOP] 收到中断信号，正在安全退出...", flush=True)
+            finally:
+                runner.stop()
         finally:
-            runner.stop()
+            if dry_tmp_dir is not None:
+                dry_tmp_dir.cleanup()
         return 0
     finally:
         if bridge is not None:

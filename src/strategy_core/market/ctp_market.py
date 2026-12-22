@@ -172,14 +172,6 @@ class ReadOnlyMarketFeedClient(Protocol):
 
     def update_subscriptions(self, contracts: Iterable[str]) -> None: ...
 
-    def _schedule_reconnect_locked(self, reason: str) -> None:
-        backoff = self.config.reconnect_backoff_seconds
-        delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
-        self._reconnect_attempts += 1
-        self._state = "RECONNECTING"
-        self._reason = reason
-        self._next_reconnect_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
-
     def poll_supervision(self, now_mono_ns: int | None = None) -> None:
         del now_mono_ns
 
@@ -256,14 +248,6 @@ class InMemoryAuxMarketFeedClient:
         )
         self.inject_snapshot(snap)
         return snap
-
-    def _schedule_reconnect_locked(self, reason: str) -> None:
-        backoff = self.config.reconnect_backoff_seconds
-        delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
-        self._reconnect_attempts += 1
-        self._state = "RECONNECTING"
-        self._reason = reason
-        self._next_reconnect_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
 
     def poll_supervision(self, now_mono_ns: int | None = None) -> None:
         del now_mono_ns

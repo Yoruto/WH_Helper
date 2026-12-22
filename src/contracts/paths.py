@@ -62,24 +62,36 @@ def resolve_bridge_state_path(
     *,
     base: Path | None = None,
 ) -> Path:
-    """Resolve the active StateStore path isolated by Bridge type (FIX-R07).
+    """Resolve the active StateStore path isolated by Bridge ownership (FIX-R07 / R22).
 
-    - ``wh6`` uses ``config['state_file']`` (default ``.local/wh6-bridge/state.json``).
-    - ``mock`` isolates default WH6 paths to ``.local/mock-bridge/state.json`` while
-      honoring explicitly configured non-WH6 paths (e.g. test temp files).
+    - When ``config['bridge']`` explicitly declares ``wh6``, switching to ``mock`` always
+      isolates to ``.local/mock-bridge/state.json`` even for custom WH6 state paths.
+    - When ``config['bridge']`` explicitly declares ``mock``, switching to ``wh6`` always
+      isolates to ``.local/wh6-bridge/state.json`` instead of reusing a Mock path.
+    - Legacy configs without ``bridge`` keep explicit non-WH6 test paths under ``mock``
+      while isolating default WH6 paths.
     """
-    active_bridge = str(bridge_name or config.get("bridge") or "wh6").strip().lower()
+    configured_bridge = str(config.get("bridge") or "").strip().lower()
+    active_bridge = str(bridge_name or configured_bridge or "wh6").strip().lower()
     raw_state = str(config.get("state_file") or "").strip()
+    norm = raw_state.replace("\\", "/").lstrip("./")
+    is_default_wh6 = (
+        not raw_state
+        or norm == DEFAULT_WH6_STATE_FILE
+        or norm == DEFAULT_WH6_STATE_FILE.lstrip(".")
+        or norm.endswith("/" + DEFAULT_WH6_STATE_FILE)
+    )
+    is_default_mock = bool(raw_state) and (
+        norm == DEFAULT_MOCK_STATE_FILE
+        or norm == DEFAULT_MOCK_STATE_FILE.lstrip(".")
+        or norm.endswith("/" + DEFAULT_MOCK_STATE_FILE)
+    )
     if active_bridge == "mock":
-        norm = raw_state.replace("\\", "/").lstrip("./")
-        if (
-            not raw_state
-            or norm == DEFAULT_WH6_STATE_FILE
-            or norm == DEFAULT_WH6_STATE_FILE.lstrip(".")
-            or norm.endswith("/" + DEFAULT_WH6_STATE_FILE)
-        ):
+        if configured_bridge == "wh6" or is_default_wh6:
             return resolve_app_path(DEFAULT_MOCK_STATE_FILE, base=base)
         return resolve_app_path(raw_state, base=base)
+    if configured_bridge == "mock" or is_default_mock:
+        return resolve_app_path(DEFAULT_WH6_STATE_FILE, base=base)
     return resolve_app_path(raw_state or DEFAULT_WH6_STATE_FILE, base=base)
 
 
@@ -274,20 +286,25 @@ def load_app_config(
 
 
 def save_trade_config(loaded: LoadedConfig, trade: Mapping[str, Any]) -> None:
-    """Persist ``trade`` settings respecting ownership in split, single-file, and mixed modes."""
+    """Persist ``trade`` settings respecting ownership in split, single-file, and mixed modes.
+
+    Never mutates ``loaded.config['trade']`` until disk writes succeed.
+    """
     snapshot = dict(trade)
     if loaded.trade_path is not None:
         if not loaded.inline_trade_keys:
-            loaded.config["trade"] = snapshot
             _atomic_write_json(loaded.trade_path, snapshot)
+            loaded.config["trade"] = snapshot
             return
         # Mixed mode: write inline-owned keys back to runtime.json and remaining keys to trade_file
-        # with best-effort rollback if the second write fails.
-        orig_trade_raw = loaded.trade_path.read_text(encoding="utf-8-sig") if loaded.trade_path.exists() else None
-        orig_rt_raw = loaded.config_path.read_text(encoding="utf-8-sig") if loaded.config_path.exists() else None
+        # with atomic rollback if the second write fails.
+        orig_trade_doc = (
+            _read_json_file(loaded.trade_path, label="策略参数配置文件") if loaded.trade_path.exists() else None
+        )
         rt_doc = _read_json_file(loaded.config_path, label="主配置文件")
         if not isinstance(rt_doc, dict):
             raise ValueError(f"主配置文件格式无效（期望 JSON 对象）: {loaded.config_path}")
+        orig_rt_doc = dict(rt_doc)
         file_trade = {k: v for k, v in snapshot.items() if k not in loaded.inline_trade_keys}
         inline_trade = {k: v for k, v in snapshot.items() if k in loaded.inline_trade_keys}
         rt_doc["trade"] = inline_trade
@@ -297,26 +314,30 @@ def save_trade_config(loaded: LoadedConfig, trade: Mapping[str, Any]) -> None:
         try:
             _atomic_write_json(loaded.config_path, rt_doc)
         except Exception:
-            if orig_trade_raw is not None:
-                loaded.trade_path.write_text(orig_trade_raw, encoding="utf-8")
-            if orig_rt_raw is not None:
-                loaded.config_path.write_text(orig_rt_raw, encoding="utf-8")
+            if orig_trade_doc is not None:
+                _atomic_write_json(loaded.trade_path, orig_trade_doc)
+            _atomic_write_json(loaded.config_path, orig_rt_doc)
             raise
         loaded.config["trade"] = snapshot
         return
+    candidate_cfg = dict(loaded.config)
+    candidate_cfg["trade"] = snapshot
+    _atomic_write_json(loaded.config_path, candidate_cfg)
     loaded.config["trade"] = snapshot
-    _atomic_write_json(loaded.config_path, loaded.config)
 
 
 def save_symbols_config(loaded: LoadedConfig, symbols: list[dict[str, Any]]) -> None:
     """Persist ``symbols`` list to ``symbols.json`` (split mode) or the monolithic config file."""
     copied = [dict(s) for s in symbols]
-    loaded.config["symbols"] = copied
     if loaded.symbols_path is not None:
         payload: Any = {"symbols": copied} if loaded.symbols_wrapped else copied
         _atomic_write_json(loaded.symbols_path, payload)
+        loaded.config["symbols"] = copied
         return
-    _atomic_write_json(loaded.config_path, loaded.config)
+    candidate_cfg = dict(loaded.config)
+    candidate_cfg["symbols"] = copied
+    _atomic_write_json(loaded.config_path, candidate_cfg)
+    loaded.config["symbols"] = copied
 
 
 def save_runtime_config(loaded: LoadedConfig) -> None:

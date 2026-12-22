@@ -8,7 +8,7 @@ Aligned with OnlineTrader ``dsv_runtime/startup_inference.py``:
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import re
 from typing import Any
@@ -20,7 +20,13 @@ from strategy_core.dsv.business_statistics import (
     STREAK_LOSS_REASON,
     daily_loss_stop_evaluation,
 )
-from strategy_core.state.reconcile import _normalize_contract, is_orders_complete, is_trades_complete
+from strategy_core.state.reconcile import (
+    _normalize_contract,
+    is_orders_complete,
+    is_orders_scope_all,
+    is_other_trading_day as _is_other_trading_day,
+    is_trades_complete,
+)
 
 _BEIJING = timezone(timedelta(hours=8))
 _BARE_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?$")
@@ -74,30 +80,6 @@ def _price_ok(value: Any) -> Decimal | None:
     except Exception:
         return None
     return dec if dec.is_finite() and dec > 0 else None
-
-
-def _is_other_trading_day(traded_at: str | None, trading_day: str | None) -> bool:
-    """Return True when an explicit timestamp date clearly belongs to a different trading day."""
-    text = (traded_at or "").strip()
-    if not text or not trading_day or _BARE_TIME_RE.match(text):
-        return False
-    try:
-        target_day = date.fromisoformat(trading_day[:10])
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        if dt.utcoffset() is None:
-            dt = dt.replace(tzinfo=_BEIJING)
-        bj = dt.astimezone(_BEIJING)
-    except ValueError:
-        return False
-    if bj.hour < 18:
-        # Saturday post-midnight night closes (00:00-02:59) belong to the next trading day.
-        if bj.hour < 3 and bj.weekday() == 5:
-            gap = (target_day - bj.date()).days
-            return gap <= 0 or gap > 14
-        return bj.date() != target_day
-    # Night session opens (18:00-23:59) belong to the next trading day (which may jump a weekend/holiday).
-    gap = (target_day - bj.date()).days
-    return gap <= 0 or gap > 14
 
 
 def summarize_today_trades(
@@ -267,15 +249,14 @@ def select_startup_trades(account: AccountSnapshot) -> tuple[list[Trade], str] |
 
     Prefers complete ``account.trades`` (WH6 2412). When WH6 2412 is offscreen/collapsed,
     falls back to ``account.extra['order_fill_trades']`` derived from complete 2411 filled rows
-    (using actual fill price ``成交价``, never limit price ``委托价``).
+    (using actual fill price ``成交价``, never limit price ``委托价``) ONLY when 2411 is confirmed
+    to show ALL daily orders.
     """
     if is_trades_complete(account) and account.trades is not None:
         return account.trades, "trades"
     extra = account.extra if isinstance(account.extra, dict) else {}
-    if extra.get("orders_filter_mode") in {"CANCELABLE", "CANCELED"}:
-        return None, None
     fallback = extra.get("order_fill_trades")
-    if is_orders_complete(account) and isinstance(fallback, list):
+    if is_orders_scope_all(account) and isinstance(fallback, list):
         return fallback, "orders_fill_fallback"
     return None, None
 
@@ -289,6 +270,7 @@ def apply_startup_trade_inference(
     trade_settings: dict[str, Any],
     trading_day: str | None,
     allow_reverify_legacy: bool = False,
+    pre_sync_has_local_fills: bool | None = None,
 ) -> str | None:
     """Hydrate missing daily loss/streak/day-stop facts once per trading day from complete trades.
 
@@ -304,9 +286,15 @@ def apply_startup_trade_inference(
     local_target_count = int(state.get("target_count") or 0)
     local_net_loss = Decimal(str(state.get("net_loss") or "0"))
     local_stop_streak = int(state.get("stop_streak") or 0)
-    local_fills_today = any(
-        isinstance(f, dict) and str(f.get("trading_day") or "") == trading_day for f in (state.get("fills") or [])
-    )
+    if pre_sync_has_local_fills is not None:
+        local_fills_today = bool(pre_sync_has_local_fills)
+    else:
+        local_fills_today = any(
+            isinstance(f, dict)
+            and str(f.get("trading_day") or "") == trading_day
+            and (bool(f.get("managed")) or str(f.get("trade_key") or "").startswith("ord-"))
+            for f in (state.get("fills") or [])
+        )
     is_fresh_local = (
         local_target_count == 0
         and local_net_loss == 0
@@ -328,8 +316,9 @@ def apply_startup_trade_inference(
         today_trades=source_trades,
     )
 
-    # Empty 2411 fallback must not lock the trading day before real 2412 arrives.
-    if source_kind == "orders_fill_fallback" and int(summary["target_count"]) == 0:
+    # Empty 2411 fallback or empty/header-only 2412 must not permanently lock the trading day
+    # before earlier broker trades finish loading into the UI table.
+    if int(summary["target_count"]) == 0:
         return None
 
     local_missing_trades = int(summary["target_count"]) > local_target_count

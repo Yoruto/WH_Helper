@@ -2,12 +2,43 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import re
 import time
 from typing import Any, Mapping
+from uuid import uuid4
 
 from contracts import AccountSnapshot, Order, OrderStatus, is_terminal_order_status
 from strategy_core.execution.types import BrokerOrderState, SendState
+
+_BEIJING = timezone(timedelta(hours=8))
+_BARE_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?$")
+_PROCESS_BOOT_ID = uuid4().hex[:12]
+
+
+def is_other_trading_day(traded_at: str | None, trading_day: str | None) -> bool:
+    """Return True when an explicit timestamp date clearly belongs to a different trading day."""
+    text = (traded_at or "").strip()
+    if not text or not trading_day or _BARE_TIME_RE.match(text):
+        return False
+    try:
+        target_day = date.fromisoformat(trading_day[:10])
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.utcoffset() is None:
+            dt = dt.replace(tzinfo=_BEIJING)
+        bj = dt.astimezone(_BEIJING)
+    except ValueError:
+        return False
+    if bj.hour < 18:
+        # Saturday post-midnight night closes (00:00-02:59) belong to the next trading day.
+        if bj.hour < 3 and bj.weekday() == 5:
+            gap = (target_day - bj.date()).days
+            return gap <= 0 or gap > 14
+        return bj.date() != target_day
+    # Night session opens (18:00-23:59) belong to the next trading day (which may jump a weekend/holiday).
+    gap = (target_day - bj.date()).days
+    return gap <= 0 or gap > 14
 
 
 def position_actual_qty(pos: Mapping[str, Any] | None) -> int:
@@ -68,6 +99,25 @@ def is_orders_complete(account: AccountSnapshot) -> bool:
     if extra.get("orders_complete") is False or extra.get("stale") is True:
         return False
     return True
+
+
+def is_orders_scope_all(account: AccountSnapshot) -> bool:
+    """Return True when account.orders is complete AND confirmed to cover all daily orders (not filtered/unprobed).
+
+    For WH6 (``source == 'wh6_reader'``), ``orders_filter_mode`` MUST be explicitly verified as ``'ALL'``;
+    ``None``, empty strings, ``'UNKNOWN'``, ``'CANCELABLE'``, ``'CANCELED'``, or unknown values return False.
+    For non-WH6 bridges (e.g. Mock), omitted ``orders_filter_mode`` retains full-scope semantics unless
+    explicitly injected as a non-ALL mode.
+    """
+    if not is_orders_complete(account):
+        return False
+    extra = _snapshot_extra(account)
+    raw_mode = extra.get("orders_filter_mode")
+    source = str(extra.get("source") or "").strip().lower()
+    if raw_mode is None:
+        return source != "wh6_reader"
+    norm_mode = str(raw_mode).strip().upper()
+    return norm_mode == "ALL"
 
 
 def is_trades_complete(account: AccountSnapshot) -> bool:
@@ -136,6 +186,7 @@ def _sum_order_trade_filled(
     order_id: str,
     *,
     target: str | None = None,
+    trading_day: str | None = None,
     stable_only: bool = False,
     expected_effect: str | None = None,
     expected_side: str | None = None,
@@ -150,6 +201,8 @@ def _sum_order_trade_filled(
         if (trd.order_id or "").strip() != oid:
             continue
         if target is not None and _normalize_contract(trd.contract) != target:
+            continue
+        if trading_day and is_other_trading_day(trd.traded_at, trading_day):
             continue
         if expected_effect == "OPEN" and trd.offset != "OPEN":
             continue
@@ -168,6 +221,30 @@ def _sum_order_trade_filled(
         if qty > 0:
             total += qty
     return total
+
+
+def _mark_order_fills_managed(
+    fills: list[dict[str, Any]],
+    *,
+    order_id: str,
+    effect: str | None = None,
+    owner_client_order_id: str | None = None,
+) -> None:
+    """Attach verified ownership to existing fills belonging to a claimed order_id."""
+    oid = (order_id or "").strip()
+    if not oid:
+        return
+    owner = (owner_client_order_id or "").strip() or None
+    for f in fills:
+        if not isinstance(f, dict):
+            continue
+        if str(f.get("order_id") or "").strip() != oid:
+            continue
+        if effect and f.get("effect") != effect:
+            continue
+        f["managed"] = True
+        if owner and not f.get("owner_client_order_id"):
+            f["owner_client_order_id"] = owner
 
 
 def _absorb_synthetic_fill_qty(
@@ -283,6 +360,8 @@ def sync_account_trades(
     for trd in account.trades:
         if _normalize_contract(trd.contract) != target:
             continue
+        if is_other_trading_day(trd.traded_at, trading_day):
+            continue
         if not is_stable_trade_id(trd.trade_id):
             continue
         qty = int(trd.quantity or 0)
@@ -303,9 +382,19 @@ def sync_account_trades(
             else ("CLOSE_YESTERDAY" if trd.offset == "CLOSE_YESTERDAY" else "CLOSE")
         )
         oid = (trd.order_id or "").strip()
+        absorbed = 0
         if oid:
-            _absorb_synthetic_fill_qty(fills, order_id=oid, effect=effect, absorb_qty=qty)
-        managed = bool(oid and pending_oid and oid == pending_oid)
+            absorbed = _absorb_synthetic_fill_qty(fills, order_id=oid, effect=effect, absorb_qty=qty)
+        already_owned = bool(
+            oid
+            and any(
+                isinstance(f, dict)
+                and str(f.get("order_id") or "").strip() == oid
+                and (bool(f.get("managed")) or bool(f.get("owner_client_order_id")))
+                for f in fills
+            )
+        )
+        managed = bool((oid and pending_oid and oid == pending_oid) or absorbed > 0 or already_owned)
         record_fill_from_order(
             symbol_state,
             contract_id=contract_id,
@@ -489,6 +578,8 @@ def apply_order_fill_to_state(
             order_id=oid_clean or None,
             managed=managed,
         )
+    if managed and oid_clean:
+        _mark_order_fills_managed(fills, order_id=oid_clean, effect=effect)
     if already_recorded:
         return
     if effect == "OPEN" and is_night:
@@ -572,6 +663,7 @@ def _has_matching_trade_for_pending(
     pending: dict[str, Any],
     *,
     target: str,
+    trading_day: str | None = None,
 ) -> bool:
     """Return True when a complete trades snapshot shows a matching new trade for pending.
 
@@ -587,8 +679,11 @@ def _has_matching_trade_for_pending(
     p_eff = str(pending.get("effect") or "").upper()
     p_dir = str(pending.get("direction") or "").upper()
     exp_side = ("BUY" if p_dir == "LONG" else "SELL") if p_eff == "OPEN" else ("SELL" if p_dir == "LONG" else "BUY")
+    eff_day = str(pending.get("trading_day") or trading_day or "").strip() or None
     for trd in account.trades:
         if _normalize_contract(trd.contract) != target:
+            continue
+        if eff_day and is_other_trading_day(trd.traded_at, eff_day):
             continue
         if trd.side != exp_side:
             continue
@@ -733,6 +828,12 @@ def _reconcile_late_expired_orders(
         f_day = f.get("trading_day")
         if trading_day and f_day and str(f_day) != str(trading_day):
             continue
+        # Only exclude order IDs with verified ownership (claimed/managed or synthetic ord-* fills).
+        # Raw unmanaged broker trade facts imported by sync_account_trades must NOT hide a genuine late order!
+        tk = str(f.get("trade_key") or "")
+        is_owned_fill = bool(f.get("managed")) or bool(f.get("owner_client_order_id")) or tk.startswith("ord-")
+        if not is_owned_fill:
+            continue
         excluded.add(f_oid)
     warnings: list[str] = []
     remaining: list[dict[str, Any]] = []
@@ -752,11 +853,24 @@ def _reconcile_late_expired_orders(
         excluded.add((order.order_id or "").strip())
         cid = str(entry.get("client_order_id") or entry.get("child_order_id") or contract_id).strip()
         warnings.append(f"PENDING_LATE_REBOUND:{order.order_id}:{order.status.value}")
-        trade_filled = _sum_order_trade_filled(account, order.order_id, target=target)
+        entry_day = str(entry.get("trading_day") or trading_day or "").strip() or None
+        trade_filled = _sum_order_trade_filled(
+            account,
+            order.order_id,
+            target=target,
+            trading_day=entry_day,
+        )
         observed_filled = max(int(entry.get("filled_qty") or 0), int(order.filled_quantity or 0), trade_filled)
         if order.status == OrderStatus.FILLED and observed_filled <= 0:
             observed_filled = _pending_original_qty(entry)
         entry_eff = "OPEN" if order.offset == "OPEN" else "REDUCE"
+        if order.order_id:
+            _mark_order_fills_managed(
+                fills,
+                order_id=order.order_id,
+                effect=entry_eff,
+                owner_client_order_id=cid,
+            )
         fills_applied = _order_fill_qty_in_fills(fills, order_id=order.order_id, effect=entry_eff)
         already_applied = max(int(entry.get("applied_fill_qty") or 0), fills_applied)
         delta_fill = max(0, observed_filled - already_applied)
@@ -787,7 +901,8 @@ def _reconcile_late_expired_orders(
         ):
             # OnlineTrader parity: block chasing extra opens after a late OPEN rebind while keeping SL/TP/close active.
             symbol_state["day_stop"] = True
-            symbol_state["day_stop_reason"] = "迟到回报重绑禁追开"
+            if not symbol_state.get("day_stop_reason"):
+                symbol_state["day_stop_reason"] = "迟到回报重绑禁追开"
         if not is_terminal_order_status(order.status):
             if symbol_state.get("pending_order") is None:
                 rebound = dict(entry)
@@ -831,10 +946,17 @@ def reconcile_symbol_state(
         pending_tmp = symbol_state.get("pending_order")
         if isinstance(pending_tmp, dict):
             pending_tmp["ttl_absent_confirm_count"] = 0
+            pending_tmp.pop("last_ttl_absent_captured_mono", None)
+            pending_tmp.pop("last_ttl_absent_boot_id", None)
+        symbol_state["same_dir_excess_confirm_count"] = 0
+        symbol_state.pop("last_excess_confirm_captured_mono", None)
+        symbol_state.pop("last_excess_confirm_boot_id", None)
         warnings.insert(0, "POSITIONS_UNAVAILABLE")
         return warnings
     assert account.positions is not None
     orders_complete = is_orders_complete(account)
+    orders_scope_all = is_orders_scope_all(account)
+    captured_mono = _snapshot_extra(account).get("captured_mono")
 
     target = _normalize_contract(contract_id)
     matching_pos = [p for p in account.positions if _normalize_contract(p.contract) == target]
@@ -860,6 +982,8 @@ def reconcile_symbol_state(
             symbol_state["position"] = None
             symbol_state["position_cycle_id"] = None
             symbol_state["same_dir_excess_confirm_count"] = 0
+            symbol_state.pop("last_excess_confirm_captured_mono", None)
+            symbol_state.pop("last_excess_confirm_boot_id", None)
             if not pending_is_open:
                 symbol_state["last_open_target"] = None
         else:
@@ -875,19 +999,41 @@ def reconcile_symbol_state(
                     pos["target_max_qty"] = actual_qty
                     warnings.append(f"TARGET_MAX_SHRUNK:{target_max}->{actual_qty}")
                 symbol_state["same_dir_excess_confirm_count"] = 0
+                symbol_state.pop("last_excess_confirm_captured_mono", None)
+                symbol_state.pop("last_excess_confirm_boot_id", None)
             elif actual_qty > target_max:
-                # Never inflate target_max_qty to match broker excess; confirm across consecutive snapshots.
+                # Never inflate target_max_qty to match broker excess; confirm across consecutive independent snapshots.
                 warnings.append(f"SAME_DIR_EXCESS:actual={actual_qty}>target_max={target_max}")
-                if orders_complete and not has_open_in_flight:
-                    symbol_state["same_dir_excess_confirm_count"] = (
-                        int(symbol_state.get("same_dir_excess_confirm_count") or 0) + 1
-                    )
+                if orders_scope_all and not has_open_in_flight:
+                    prev_boot = symbol_state.get("last_excess_confirm_boot_id")
+                    same_boot = prev_boot == _PROCESS_BOOT_ID
+                    prev_mono = symbol_state.get("last_excess_confirm_captured_mono")
+                    if captured_mono is not None and same_boot and prev_mono == captured_mono:
+                        pass
+                    else:
+                        prev_cnt = (
+                            int(symbol_state.get("same_dir_excess_confirm_count") or 0)
+                            if (same_boot or not prev_boot)
+                            else 0
+                        )
+                        symbol_state["same_dir_excess_confirm_count"] = prev_cnt + 1
+                        symbol_state["last_excess_confirm_boot_id"] = _PROCESS_BOOT_ID
+                        if captured_mono is not None:
+                            symbol_state["last_excess_confirm_captured_mono"] = captured_mono
+                        else:
+                            symbol_state.pop("last_excess_confirm_captured_mono", None)
                 else:
                     symbol_state["same_dir_excess_confirm_count"] = 0
+                    symbol_state.pop("last_excess_confirm_captured_mono", None)
+                    symbol_state.pop("last_excess_confirm_boot_id", None)
             else:
                 symbol_state["same_dir_excess_confirm_count"] = 0
+                symbol_state.pop("last_excess_confirm_captured_mono", None)
+                symbol_state.pop("last_excess_confirm_boot_id", None)
     elif matching_pos:
         symbol_state["same_dir_excess_confirm_count"] = 0
+        symbol_state.pop("last_excess_confirm_captured_mono", None)
+        symbol_state.pop("last_excess_confirm_boot_id", None)
         target_meta = symbol_state.get("last_open_target") or (symbol_state.get("pending_order") or {}).get("target")
         adopted = next(
             (p for p in matching_pos if target_meta and p.direction == target_meta.get("direction")),
@@ -936,6 +1082,8 @@ def reconcile_symbol_state(
     if pending is not None and not orders_complete:
         pending["sync_missing"] = True
         pending["ttl_absent_confirm_count"] = 0
+        pending.pop("last_ttl_absent_captured_mono", None)
+        pending.pop("last_ttl_absent_boot_id", None)
         warnings.append(f"ORDERS_UNAVAILABLE:{contract_id}")
     elif pending is not None and account.orders is not None:
         eff_now = float(time.time() if now_ts is None else now_ts)
@@ -958,11 +1106,13 @@ def reconcile_symbol_state(
                 ("BUY" if p_dir == "LONG" else "SELL") if p_eff == "OPEN" else ("SELL" if p_dir == "LONG" else "BUY")
             )
             # R19: A bound order_id omitted from 2411 can still resolve via conflict-free complete 2412 trades.
+            pending_day = str(pending.get("trading_day") or trading_day or "").strip() or None
             if oid and ambig_count == 0 and is_trades_complete(account):
                 stable_filled = _sum_order_trade_filled(
                     account,
                     oid,
                     target=target,
+                    trading_day=pending_day,
                     stable_only=True,
                     expected_effect=p_eff,
                     expected_side=exp_side,
@@ -1050,14 +1200,19 @@ def reconcile_symbol_state(
                     has_timestamp = False
                     submitted_at = eff_now
                 same_dir_pos_present = any(p.direction == p_dir and p.total_qty > 0 for p in matching_pos)
-                matching_trade_seen = _has_matching_trade_for_pending(account, pending, target=target)
+                matching_trade_seen = _has_matching_trade_for_pending(
+                    account,
+                    pending,
+                    target=target,
+                    trading_day=pending_day,
+                )
                 if matching_trade_seen:
                     warnings.append(f"PENDING_TRADE_SEEN_BLOCK_TTL:{cid or contract_id}")
                 filter_mode = _snapshot_extra(account).get("orders_filter_mode")
                 filter_mode_norm = str(filter_mode).strip().upper() if filter_mode is not None else None
-                filter_blocks_absence = filter_mode_norm in {"CANCELABLE", "CANCELED", "UNKNOWN"}
+                filter_blocks_absence = not orders_scope_all
                 if filter_blocks_absence and not oid:
-                    warnings.append(f"ORDERS_FILTER_NOT_ALL:{filter_mode_norm}")
+                    warnings.append(f"ORDERS_FILTER_NOT_ALL:{filter_mode_norm or 'UNPROBED'}")
                 unnumbered_visible = 0
                 if not oid and orders_complete:
                     unnumbered_count = _count_unnumbered_matching_orders(account.orders, pending, target=target)
@@ -1074,7 +1229,7 @@ def reconcile_symbol_state(
                         warnings.append(f"PENDING_UNNUMBERED_VISIBLE:{cid or contract_id}:{unnumbered_visible}")
                 absent_confirm_eligible = (
                     not oid
-                    and orders_complete
+                    and orders_scope_all
                     and is_positions_complete(account)
                     and ambig_count == 0
                     and not matching_trade_seen
@@ -1084,19 +1239,29 @@ def reconcile_symbol_state(
                     in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value, SendState.CALL_RETURNED.value}
                     and not (p_eff == "OPEN" and symbol_state.get("position") is None and same_dir_pos_present)
                 )
-                captured_mono = _snapshot_extra(account).get("captured_mono")
                 if absent_confirm_eligible:
-                    if captured_mono is not None and pending.get("last_ttl_absent_captured_mono") == captured_mono:
+                    same_boot = pending.get("last_ttl_absent_boot_id") == _PROCESS_BOOT_ID
+                    prev_mono = pending.get("last_ttl_absent_captured_mono")
+                    if captured_mono is not None and same_boot and prev_mono == captured_mono:
                         absent_confirm = int(pending.get("ttl_absent_confirm_count") or 0)
                     else:
-                        absent_confirm = int(pending.get("ttl_absent_confirm_count") or 0) + 1
+                        prev_cnt = (
+                            int(pending.get("ttl_absent_confirm_count") or 0)
+                            if (same_boot or not pending.get("last_ttl_absent_boot_id"))
+                            else 0
+                        )
+                        absent_confirm = prev_cnt + 1
                         pending["ttl_absent_confirm_count"] = absent_confirm
+                        pending["last_ttl_absent_boot_id"] = _PROCESS_BOOT_ID
                         if captured_mono is not None:
                             pending["last_ttl_absent_captured_mono"] = captured_mono
+                        else:
+                            pending.pop("last_ttl_absent_captured_mono", None)
                 else:
                     absent_confirm = 0
                     pending["ttl_absent_confirm_count"] = 0
                     pending.pop("last_ttl_absent_captured_mono", None)
+                    pending.pop("last_ttl_absent_boot_id", None)
                 can_ttl_expire = (
                     absent_confirm_eligible
                     and has_timestamp
@@ -1107,6 +1272,7 @@ def reconcile_symbol_state(
                     archived = dict(pending)
                     archived.pop("ttl_absent_confirm_count", None)
                     archived.pop("last_ttl_absent_captured_mono", None)
+                    archived.pop("last_ttl_absent_boot_id", None)
                     archived["local_ttl_expiry"] = True
                     archived["expired_at"] = eff_now
                     archived["sync_missing"] = True
@@ -1135,13 +1301,21 @@ def reconcile_symbol_state(
         else:
             if (order.order_id or "").strip():
                 claimed_order_ids.add((order.order_id or "").strip())
+                _mark_order_fills_managed(
+                    symbol_state.setdefault("fills", []),
+                    order_id=order.order_id,
+                    effect="OPEN" if order.offset == "OPEN" else "REDUCE",
+                    owner_client_order_id=cid or None,
+                )
             pending["ttl_absent_confirm_count"] = 0
             pending.pop("last_ttl_absent_captured_mono", None)
+            pending.pop("last_ttl_absent_boot_id", None)
             pending["sync_missing"] = False
             pending["order_id"] = order.order_id
             pending["native_id"] = order.order_id
             pending["status"] = order.status.value
-            trade_filled = _sum_order_trade_filled(account, order.order_id, target=target)
+            pending_day = str(pending.get("trading_day") or trading_day or "").strip() or None
+            trade_filled = _sum_order_trade_filled(account, order.order_id, target=target, trading_day=pending_day)
             prev_filled = int(pending.get("filled_qty") or 0)
             observed_filled = max(prev_filled, int(order.filled_quantity or 0), trade_filled)
             pending["filled_qty"] = observed_filled

@@ -629,15 +629,77 @@ class WH6Bridge:
         self._last_filter_probe_mono = 0.0
         self._filter_probe_failures = 0
         self._filter_probe_next_retry_mono = 0.0
+        self._cached_filter_context: tuple[int | None, int | None, str | None] | None = None
+
+    def _invalidate_orders_filter_if_context_changed(self, raw: WH6AccountSnapshot) -> None:
+        ctx = (
+            getattr(raw.process, "pid", None),
+            getattr(raw, "orders_hwnd", None),
+            getattr(raw.process, "masked_account", None),
+        )
+        prev = getattr(self, "_cached_filter_context", None)
+        if prev is not None and prev != ctx:
+            self._reset_orders_filter_cache()
+        self._cached_filter_context = ctx
+
+    def _probe_or_ensure_filter_locked(
+        self,
+        orders_hwnd: int,
+        *,
+        acct_hwnd: int | None = None,
+        expected_pid: int | None = None,
+        ensure_all: bool = False,
+        force: bool = False,
+    ) -> tuple[str | None, bool]:
+        """Must be called while holding self._ui_lock."""
+        now_mono = time.monotonic()
+        if not force:
+            if now_mono < self._filter_probe_next_retry_mono:
+                return self._cached_orders_filter_mode, False
+            if (
+                self._cached_orders_filter_mode == "ALL"
+                and self._last_filter_probe_mono > 0.0
+                and (now_mono - self._last_filter_probe_mono) < self._filter_probe_min_interval_seconds
+            ):
+                return self._cached_orders_filter_mode, False
+        from bridges.wh6.reader import ensure_orders_filter_all, probe_orders_filter_mode
+
+        self._last_filter_probe_mono = time.monotonic()
+        switched = False
+        if ensure_all:
+            mode, switched = ensure_orders_filter_all(
+                orders_hwnd,
+                acct_hwnd=acct_hwnd,
+                expected_pid=expected_pid,
+            )
+        else:
+            probe_kwargs: dict[str, Any] = {"acct_hwnd": acct_hwnd}
+            if expected_pid is not None:
+                probe_kwargs["expected_pid"] = expected_pid
+            mode = probe_orders_filter_mode(orders_hwnd, **probe_kwargs)
+        if mode in {"ALL", "CANCELABLE", "CANCELED"}:
+            self._cached_orders_filter_mode = mode
+            self._filter_probe_failures = 0
+            self._filter_probe_next_retry_mono = 0.0
+        else:
+            self._cached_orders_filter_mode = None
+            self._filter_probe_failures += 1
+            backoff = min(
+                60.0, self._filter_probe_min_interval_seconds * (2 ** min(self._filter_probe_failures - 1, 2))
+            )
+            self._filter_probe_next_retry_mono = time.monotonic() + backoff
+        return self._cached_orders_filter_mode, switched
 
     def refresh_orders_filter_mode(
         self,
         orders_hwnd: int,
         *,
         acct_hwnd: int | None = None,
+        expected_pid: int | None = None,
+        ensure_all: bool = False,
         force: bool = False,
     ) -> str | None:
-        """On-demand cooldown-guarded wrapper around reader.probe_orders_filter_mode (never per-tick)."""
+        """On-demand cooldown-guarded wrapper around reader filter probe/switch (never per-tick)."""
         now_mono = time.monotonic()
         if not force:
             if now_mono < self._filter_probe_next_retry_mono:
@@ -649,22 +711,14 @@ class WH6Bridge:
                 return self._cached_orders_filter_mode
         self._acquire_ui_lock_bounded("probe_orders_filter_mode")
         try:
-            from bridges.wh6.reader import probe_orders_filter_mode
-
-            self._last_filter_probe_mono = time.monotonic()
-            mode = probe_orders_filter_mode(orders_hwnd, acct_hwnd=acct_hwnd)
-            if mode in {"ALL", "CANCELABLE", "CANCELED"}:
-                self._cached_orders_filter_mode = mode
-                self._filter_probe_failures = 0
-                self._filter_probe_next_retry_mono = 0.0
-            else:
-                self._cached_orders_filter_mode = None
-                self._filter_probe_failures += 1
-                backoff = min(
-                    60.0, self._filter_probe_min_interval_seconds * (2 ** min(self._filter_probe_failures - 1, 2))
-                )
-                self._filter_probe_next_retry_mono = time.monotonic() + backoff
-            return self._cached_orders_filter_mode
+            mode, _ = self._probe_or_ensure_filter_locked(
+                orders_hwnd,
+                acct_hwnd=acct_hwnd,
+                expected_pid=expected_pid,
+                ensure_all=ensure_all,
+                force=force,
+            )
+            return mode
         finally:
             self._ui_lock.release()
 
@@ -1024,6 +1078,83 @@ class WH6Bridge:
         finally:
             self._ui_lock.release()
 
+    def _build_account_snapshot(self, raw: WH6AccountSnapshot, *, orders_filter_mode: str | None) -> AccountSnapshot:
+        now_mono = time.monotonic()
+        prev_mono = float(getattr(self, "_last_snapshot_mono", 0.0) or 0.0)
+        captured_mono = now_mono if now_mono > prev_mono else (prev_mono + 1e-6)
+        equity = _to_decimal(raw.funds.get("equity"))
+        available = _to_decimal(raw.funds.get("available"))
+        risk_ratio = _to_decimal(raw.funds.get("risk_ratio"))
+        positions = normalize_wh6_positions(raw.positions, reverse_map=self._reverse_map)
+        orders = normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map)
+        trades = normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map)
+
+        # Derive occupied margin & frozen margin from real WH6 equity/available and 2410 保证金 column.
+        # Never fabricate 0 when equity or available is unreadable (None stays None).
+        margin: Decimal | None = None
+        frozen_margin: Decimal | None = None
+        if equity is not None and available is not None:
+            total_occupied = max(Decimal("0"), equity - available)
+            pos_margin = Decimal("0")
+            pos_margin_seen = False
+            if raw.positions is not None:
+                for row in raw.positions:
+                    pm = _to_decimal(row.get("保证金") or row.get("占用保证金"))
+                    if pm is not None:
+                        pos_margin += max(Decimal("0"), pm)
+                        pos_margin_seen = True
+            if pos_margin_seen:
+                margin = pos_margin
+                frozen_margin = max(Decimal("0"), total_occupied - pos_margin)
+            else:
+                margin = total_occupied
+                frozen_margin = Decimal("0")
+
+        orders_complete = orders is not None and bool(getattr(raw, "orders_complete", False))
+        trades_complete = trades is not None and bool(getattr(raw, "trades_complete", False))
+        order_fill_trades = (
+            derive_trades_from_wh6_orders(raw.orders, reverse_map=self._reverse_map) if orders_complete else []
+        )
+        extra: dict[str, Any] = {
+            "source": "wh6_reader",
+            "captured_mono": captured_mono,
+            "stale": False,
+            "pid": raw.process.pid,
+            "wh6_version": raw.process.wh6_version,
+            "account_id": raw.process.masked_account,
+            "account_window_open": raw.account_hwnd is not None,
+            "account_window_minimized": raw.account_window_minimized,
+            "positions_complete": positions is not None and bool(getattr(raw, "positions_complete", False)),
+            "orders_complete": orders_complete,
+            "trades_complete": trades_complete,
+            "order_fill_trades": order_fill_trades,
+            "orders_filter_mode": orders_filter_mode,
+        }
+        snap = AccountSnapshot(
+            captured_at=raw.captured_at,
+            equity=equity,
+            available=available,
+            risk_ratio=risk_ratio,
+            margin=margin,
+            frozen_margin=frozen_margin,
+            current_contract=(self.to_canonical_contract(raw.current_contract) if raw.current_contract else None),
+            positions=positions,
+            orders=orders,
+            trades=trades,
+            extra=extra,
+        )
+        self._last_snapshot = snap
+        self._last_snapshot_mono = captured_mono
+        st = self._recovery.state
+        st.read_degraded = False
+        if positions is not None and orders is not None:
+            st.snapshot_pending = False
+            if not st.auth_blocked and not st.reconcile_required:
+                st.auto_recovering = False
+        # Merely reading lists does NOT clear reconcile_required / in_flight_uncertain;
+        # Core automatic reconciliation invokes notify_core_reconciled() after verifying outcomes.
+        return snap
+
     def get_account(self) -> AccountSnapshot:
         self._acquire_ui_lock_bounded("get_account")
         try:
@@ -1032,79 +1163,50 @@ class WH6Bridge:
                 raw = self._read_raw_account()
             finally:
                 self._watchdog.mark_operation_end()
-            captured_mono = time.monotonic()
-            equity = _to_decimal(raw.funds.get("equity"))
-            available = _to_decimal(raw.funds.get("available"))
-            risk_ratio = _to_decimal(raw.funds.get("risk_ratio"))
-            positions = normalize_wh6_positions(raw.positions, reverse_map=self._reverse_map)
-            orders = normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map)
-            trades = normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map)
-
-            # Derive occupied margin & frozen margin from real WH6 equity/available and 2410 保证金 column.
-            # Never fabricate 0 when equity or available is unreadable (None stays None).
-            margin: Decimal | None = None
-            frozen_margin: Decimal | None = None
-            if equity is not None and available is not None:
-                total_occupied = max(Decimal("0"), equity - available)
-                pos_margin = Decimal("0")
-                pos_margin_seen = False
-                if raw.positions is not None:
-                    for row in raw.positions:
-                        pm = _to_decimal(row.get("保证金") or row.get("占用保证金"))
-                        if pm is not None:
-                            pos_margin += max(Decimal("0"), pm)
-                            pos_margin_seen = True
-                if pos_margin_seen:
-                    margin = pos_margin
-                    frozen_margin = max(Decimal("0"), total_occupied - pos_margin)
-                else:
-                    margin = total_occupied
-                    frozen_margin = Decimal("0")
-
-            orders_complete = orders is not None and bool(getattr(raw, "orders_complete", False))
-            trades_complete = trades is not None and bool(getattr(raw, "trades_complete", False))
-            order_fill_trades = (
-                derive_trades_from_wh6_orders(raw.orders, reverse_map=self._reverse_map) if orders_complete else []
+            self._invalidate_orders_filter_if_context_changed(raw)
+            return self._build_account_snapshot(
+                raw,
+                orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
             )
-            extra: dict[str, Any] = {
-                "source": "wh6_reader",
-                "captured_mono": captured_mono,
-                "stale": False,
-                "pid": raw.process.pid,
-                "wh6_version": raw.process.wh6_version,
-                "account_id": raw.process.masked_account,
-                "account_window_open": raw.account_hwnd is not None,
-                "account_window_minimized": raw.account_window_minimized,
-                "positions_complete": positions is not None and bool(getattr(raw, "positions_complete", False)),
-                "orders_complete": orders_complete,
-                "trades_complete": trades_complete,
-                "order_fill_trades": order_fill_trades,
-                "orders_filter_mode": getattr(self, "_cached_orders_filter_mode", None),
-            }
-            snap = AccountSnapshot(
-                captured_at=raw.captured_at,
-                equity=equity,
-                available=available,
-                risk_ratio=risk_ratio,
-                margin=margin,
-                frozen_margin=frozen_margin,
-                current_contract=(self.to_canonical_contract(raw.current_contract) if raw.current_contract else None),
-                positions=positions,
-                orders=orders,
-                trades=trades,
-                extra=extra,
+        finally:
+            self._ui_lock.release()
+
+    def get_full_orders_account(self, *, ensure_all: bool = True, force_probe: bool = False) -> AccountSnapshot:
+        """On-demand serialized read that verifies/switches WH6 2411 to '显示全部' and re-reads fresh tables.
+
+        Never attaches 'ALL' retroactively to a pre-switch table; always re-reads under the same UI lock.
+        """
+        self._acquire_ui_lock_bounded("get_full_orders_account")
+        try:
+            self._watchdog.mark_operation_start("get_full_orders_account", category="READ")
+            try:
+                raw = self._read_raw_account()
+                self._invalidate_orders_filter_if_context_changed(raw)
+                orders_hwnd = getattr(raw, "orders_hwnd", None)
+                prev_mode = getattr(self, "_cached_orders_filter_mode", None)
+                if (
+                    orders_hwnd
+                    and raw.account_hwnd is not None
+                    and not raw.account_window_minimized
+                    and (force_probe or prev_mode != "ALL")
+                ):
+                    mode, switched = self._probe_or_ensure_filter_locked(
+                        int(orders_hwnd),
+                        acct_hwnd=raw.account_hwnd,
+                        expected_pid=raw.process.pid,
+                        ensure_all=ensure_all,
+                        force=force_probe,
+                    )
+                    if mode == "ALL" and (switched or prev_mode != "ALL"):
+                        # Always capture a fresh table AFTER verifying/switching to ALL.
+                        raw = self._read_raw_account()
+                        self._invalidate_orders_filter_if_context_changed(raw)
+            finally:
+                self._watchdog.mark_operation_end()
+            return self._build_account_snapshot(
+                raw,
+                orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
             )
-            self._last_snapshot = snap
-            self._last_snapshot_mono = captured_mono
-            st = self._recovery.state
-            st.read_degraded = False
-            if positions is not None and orders is not None:
-                st.snapshot_pending = False
-                if not st.auth_blocked and not st.reconcile_required:
-                    st.auto_recovering = False
-            # Merely reading lists does NOT clear reconcile_required / in_flight_uncertain;
-            # Core automatic reconciliation invokes notify_core_reconciled() after verifying outcomes.
-            return snap
         finally:
             self._ui_lock.release()
 
@@ -1152,8 +1254,16 @@ class WH6Bridge:
 
             def _wrapped_before_send_boundary(baseline: dict[str, Any]) -> None:
                 nonlocal send_boundary_crossed
+                enriched = dict(baseline) if isinstance(baseline, dict) else {}
+                unassigned = enriched.get("unassigned_counts")
+                if isinstance(unassigned, dict) and "baseline_empty_order_count" not in enriched:
+                    from bridges.wh6.confirm_parser import _ACTION_EXPECTATIONS
+
+                    exp_dir, exp_offset = _ACTION_EXPECTATIONS.get(wh6_intent.action, ("", ""))
+                    raw_sig = f"{wh6_intent.contract.strip().upper()}|{exp_dir}|{exp_offset}|{wh6_intent.lots}"
+                    enriched["baseline_empty_order_count"] = max(0, int(unassigned.get(raw_sig, 0) or 0))
                 if before_send_boundary is not None:
-                    before_send_boundary(baseline)
+                    before_send_boundary(enriched)
                 send_boundary_crossed = True
                 self._watchdog.mark_operation_stage("WRITE_SEND")
 
@@ -1220,6 +1330,8 @@ class WH6Bridge:
                 "baseline_order_ids": list(getattr(res, "baseline_order_ids", ()) or ()),
                 "recovery_events": list(getattr(res, "diagnostic_events", ()) or ()),
             }
+            if (res.reason or "").startswith("INTENT_EXPIRED:") and raw_details["definitely_not_sent"]:
+                raw_details["error_code"] = "E_INTENT_EXPIRED"
             if intent.offset != "OPEN":
                 raw_details["close_routing_mode"] = "WH6_TERMINAL_DEFAULT"
             if was_timed_out:

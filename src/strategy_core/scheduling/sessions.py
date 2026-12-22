@@ -240,6 +240,26 @@ def is_in_trading_break(contract_id: str, now: datetime | None = None) -> bool:
     return False
 
 
+def trading_session_segment(contract_id: str, now: datetime | None = None) -> str:
+    """Identify the continuous intraday/night trading sub-segment for cross-break detection."""
+    bj_now = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+    if is_in_trading_break(contract_id, bj_now):
+        return "BREAK"
+    hms = (bj_now.hour, bj_now.minute, bj_now.second)
+    prefix = _contract_prefix(contract_id)
+    exchange = contract_id.split(".")[0].upper() if "." in contract_id else ""
+    is_cffex = exchange == "CFFEX" or prefix in _CFFEX_PREFIXES
+    if is_cffex:
+        return "DAY_AM" if hms <= (11, 30, 0) else "DAY_PM"
+    if hms >= (20, 55, 0) or hms < (3, 0, 0):
+        return "NIGHT"
+    if hms <= (10, 15, 0):
+        return "DAY_1"
+    if hms <= (11, 30, 0):
+        return "DAY_2"
+    return "DAY_3"
+
+
 def in_scheduled_close_window(
     session: SessionWindow,
     now: datetime,

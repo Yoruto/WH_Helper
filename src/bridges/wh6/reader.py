@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 import threading
@@ -14,6 +15,7 @@ import comtypes.client
 import win32api
 import win32con
 import win32gui
+import win32process
 
 from bridges.wh6.guard import (
     WH6ProcessInfo,
@@ -76,6 +78,7 @@ class AccountSnapshot:
     positions_complete: bool = False
     orders_complete: bool = False
     trades_complete: bool = False
+    orders_hwnd: int | None = None
 
 
 def _build_cache_request(uia, client):
@@ -88,6 +91,7 @@ def _build_cache_request(uia, client):
         "AutomationId",
         "Name",
         "IsOffscreen",
+        "NativeWindowHandle",
         "IsValuePatternAvailable",
         "ValueValue",
     ):
@@ -158,6 +162,7 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
         "positions_complete": False,
         "orders_complete": False,
         "trades_complete": False,
+        "orders_hwnd": None,
     }
     stack = [root_el]
     while stack:
@@ -187,6 +192,12 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
             if complete or not result["orders_complete"]:
                 result["orders"] = rows
                 result["orders_complete"] = complete
+                try:
+                    native_hwnd = int(el.CachedNativeWindowHandle or 0)
+                    if native_hwnd > 0:
+                        result["orders_hwnd"] = native_hwnd
+                except Exception:
+                    pass
         elif aid == trd_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
             if complete or not result["trades_complete"]:
@@ -215,58 +226,205 @@ def parse_orders_filter_menu_items(items: Sequence[tuple[str, bool]]) -> str | N
     return None
 
 
-def probe_orders_filter_mode(orders_hwnd: int, *, acct_hwnd: int | None = None) -> str | None:
-    """Read-only on-demand probe of WH6 2411 filter checkmark via Win32 MN_GETHMENU (no periodic polling)."""
-    if not orders_hwnd or not win32gui.IsWindow(orders_hwnd) or not win32gui.IsWindowVisible(orders_hwnd):
+def _is_verified_orders_filter_menu(items: Sequence[tuple[int, str, bool]]) -> int | None:
+    """Verify the menu is a WH6 2411 orders filter menu and return the unique index of '显示全部'."""
+    labels = [(idx, (text or "").strip()) for idx, text, _ in items]
+    all_indices = [idx for idx, label in labels if label == "显示全部"]
+    if len(all_indices) != 1:
         return None
+    label_set = {label for _, label in labels}
+    if not (label_set & {"显示可撤", "显示已撤"}):
+        return None
+    return all_indices[0]
+
+
+def _find_owned_popup_menu(expected_pid: int | None, expected_tid: int | None = None) -> int | None:
+    """Locate a visible Win32 '#32768' popup menu verified to belong to expected_pid."""
+    candidates: list[tuple[int, int]] = []
+
+    def _enum_cb(hwnd: int, _extra: Any) -> bool:
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            if win32gui.GetClassName(hwnd) != "#32768":
+                return True
+            tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if expected_pid is not None and pid != expected_pid:
+                return True
+            candidates.append((hwnd, tid))
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(_enum_cb, None)
+    except Exception:
+        return None
+    if not candidates:
+        return None
+    if expected_tid is not None:
+        for hwnd, tid in candidates:
+            if tid == expected_tid:
+                return hwnd
+    return candidates[0][0]
+
+
+def _read_popup_menu_entries(
+    menu_hwnd: int,
+) -> tuple[int, list[tuple[int, str, bool]]] | tuple[None, list[tuple[int, str, bool]]]:
+    """Read (index, text, checked) entries from a verified Win32 '#32768' popup menu."""
+    # MN_GETHMENU = 0x01E1
+    hmenu = win32api.SendMessage(menu_hwnd, 0x01E1, 0, 0)
+    if not hmenu:
+        return None, []
+    user32 = ctypes.windll.user32
+    count = win32gui.GetMenuItemCount(hmenu)
+    entries: list[tuple[int, str, bool]] = []
+    for idx in range(count):
+        state = win32gui.GetMenuState(hmenu, idx, win32con.MF_BYPOSITION)
+        checked = bool(state & win32con.MF_CHECKED)
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetMenuStringW(hmenu, idx, buf, 256, win32con.MF_BYPOSITION)
+        if buf.value:
+            entries.append((idx, buf.value, checked))
+    return int(hmenu), entries
+
+
+def _dismiss_verified_menu() -> None:
+    try:
+        win32api.keybd_event(win32con.VK_ESCAPE, 0, 0, 0)
+        win32api.keybd_event(win32con.VK_ESCAPE, 0, win32con.KEYEVENTF_KEYUP, 0)
+        time.sleep(0.05)
+    except Exception:
+        pass
+
+
+def _open_orders_context_menu(
+    orders_hwnd: int,
+    *,
+    acct_hwnd: int | None = None,
+    expected_pid: int | None = None,
+) -> tuple[int | None, int | None]:
+    """Right-click the verified 2411 orders list body and return (menu_hwnd, owner_pid) if owned by WH6."""
+    if not orders_hwnd or not win32gui.IsWindow(orders_hwnd) or not win32gui.IsWindowVisible(orders_hwnd):
+        return None, None
+    try:
+        orders_tid, orders_pid = win32process.GetWindowThreadProcessId(orders_hwnd)
+    except Exception:
+        return None, None
+    if expected_pid is not None and orders_pid != expected_pid:
+        return None, None
     left, top, right, bottom = win32gui.GetWindowRect(orders_hwnd)
     if right - left < 80 or bottom - top < 80:
-        return None
+        return None, None
     # Target the list body well away from the horizontal scrollbar at the bottom edge.
     rx = min(right - 40, left + 150)
     ry = min(bottom - 50, top + 120)
     fg = acct_hwnd or win32gui.GetParent(orders_hwnd)
-    menu_opened = False
+    if fg:
+        try:
+            win32gui.SetForegroundWindow(fg)
+        except Exception:
+            pass
+        time.sleep(0.05)
+    win32api.SetCursorPos((rx, ry))
+    win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, rx, ry, 0, 0)
+    win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, rx, ry, 0, 0)
+    time.sleep(0.25)
+    menu_hwnd = _find_owned_popup_menu(orders_pid, orders_tid)
+    return menu_hwnd, orders_pid
+
+
+def probe_orders_filter_mode(
+    orders_hwnd: int,
+    *,
+    acct_hwnd: int | None = None,
+    expected_pid: int | None = None,
+) -> str | None:
+    """Read-only on-demand probe of WH6 2411 filter checkmark via verified Win32 MN_GETHMENU."""
+    menu_hwnd: int | None = None
     try:
-        if fg:
-            try:
-                win32gui.SetForegroundWindow(fg)
-            except Exception:
-                pass
-            time.sleep(0.05)
-        win32api.SetCursorPos((rx, ry))
-        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, rx, ry, 0, 0)
-        win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, rx, ry, 0, 0)
-        menu_opened = True
-        time.sleep(0.25)
-        menu_hwnd = win32gui.FindWindow("#32768", None)
+        menu_hwnd, _owner_pid = _open_orders_context_menu(
+            orders_hwnd,
+            acct_hwnd=acct_hwnd,
+            expected_pid=expected_pid,
+        )
         if not menu_hwnd:
             return None
-        # MN_GETHMENU = 0x01E1
-        hmenu = win32api.SendMessage(menu_hwnd, 0x01E1, 0, 0)
-        if not hmenu:
+        _hmenu, entries = _read_popup_menu_entries(menu_hwnd)
+        if not entries:
             return None
-        user32 = ctypes.windll.user32
-        count = win32gui.GetMenuItemCount(hmenu)
-        items: list[tuple[str, bool]] = []
-        for idx in range(count):
-            state = win32gui.GetMenuState(hmenu, idx, win32con.MF_BYPOSITION)
-            checked = bool(state & win32con.MF_CHECKED)
-            buf = ctypes.create_unicode_buffer(256)
-            user32.GetMenuStringW(hmenu, idx, buf, 256, win32con.MF_BYPOSITION)
-            if buf.value:
-                items.append((buf.value, checked))
-        return parse_orders_filter_menu_items(items)
+        return parse_orders_filter_menu_items([(text, checked) for _, text, checked in entries])
     except Exception:
         return None
     finally:
-        if menu_opened:
-            try:
-                win32api.keybd_event(win32con.VK_ESCAPE, 0, 0, 0)
-                win32api.keybd_event(win32con.VK_ESCAPE, 0, win32con.KEYEVENTF_KEYUP, 0)
-                time.sleep(0.05)
-            except Exception:
-                pass
+        # Never send VK_ESCAPE unless a popup menu verified to belong to the target WH6 PID was opened.
+        if menu_hwnd:
+            _dismiss_verified_menu()
+
+
+def ensure_orders_filter_all(
+    orders_hwnd: int,
+    *,
+    acct_hwnd: int | None = None,
+    expected_pid: int | None = None,
+) -> tuple[str | None, bool]:
+    """Probe WH6 2411 filter mode and click verified '显示全部' menu item when filtered.
+
+    Returns ``(verified_mode, switched)``. Never clicks unverified menus or sends ESC to
+    foreign windows; always re-probes after clicking to confirm the checkmark moved to '显示全部'.
+    """
+    menu_hwnd: int | None = None
+    clicked = False
+    owner_pid: int | None = None
+    try:
+        menu_hwnd, owner_pid = _open_orders_context_menu(
+            orders_hwnd,
+            acct_hwnd=acct_hwnd,
+            expected_pid=expected_pid,
+        )
+        if not menu_hwnd:
+            return None, False
+        hmenu, entries = _read_popup_menu_entries(menu_hwnd)
+        if not hmenu or not entries:
+            return None, False
+        current_mode = parse_orders_filter_menu_items([(text, checked) for _, text, checked in entries])
+        if current_mode == "ALL":
+            return "ALL", False
+        target_idx = _is_verified_orders_filter_menu(entries)
+        if target_idx is None:
+            return current_mode, False
+        rect = wintypes.RECT()
+        user32 = ctypes.windll.user32
+        ok_rect = bool(user32.GetMenuItemRect(0, hmenu, target_idx, ctypes.byref(rect)))
+        if not ok_rect:
+            return current_mode, False
+        m_left, m_top, m_right, m_bottom = win32gui.GetWindowRect(menu_hwnd)
+        if (
+            rect.right <= rect.left
+            or rect.bottom <= rect.top
+            or rect.left < m_left
+            or rect.right > m_right
+            or rect.top < m_top
+            or rect.bottom > m_bottom
+        ):
+            return current_mode, False
+        cx = (rect.left + rect.right) // 2
+        cy = (rect.top + rect.bottom) // 2
+        win32api.SetCursorPos((cx, cy))
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, cx, cy, 0, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, cx, cy, 0, 0)
+        clicked = True
+        time.sleep(0.15)
+    except Exception:
+        return None, False
+    finally:
+        if menu_hwnd and not clicked:
+            _dismiss_verified_menu()
+
+    # Read back the checkmark in a fresh verified probe to confirm the switch took effect.
+    verified_mode = probe_orders_filter_mode(orders_hwnd, acct_hwnd=acct_hwnd, expected_pid=owner_pid)
+    return verified_mode, verified_mode == "ALL"
 
 
 def read_account_snapshot(
@@ -304,6 +462,7 @@ def read_account_snapshot(
         "positions_complete": False,
         "orders_complete": False,
         "trades_complete": False,
+        "orders_hwnd": None,
     }
 
     if acct_hwnd and not minimized:
@@ -336,4 +495,5 @@ def read_account_snapshot(
         positions_complete=bool(parsed.get("positions_complete", False)),
         orders_complete=bool(parsed.get("orders_complete", False)),
         trades_complete=bool(parsed.get("trades_complete", False)),
+        orders_hwnd=parsed.get("orders_hwnd"),
     )

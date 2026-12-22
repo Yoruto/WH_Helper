@@ -43,15 +43,16 @@ def build_lock_identity(
     app_root_dir: str | Path | None = None,
     lock_dir: str | Path | None = None,
 ) -> LockIdentity:
-    """Derive a deterministic lock identity from app_root and resolved state_file."""
+    """Derive a deterministic lock identity keyed solely on the normalized state_file path.
+
+    ``app_root_dir`` is accepted for backward compatibility only; GUI and CLI targeting the
+    same state file must always produce the exact same mutex name and POSIX lock path.
+    """
+    del app_root_dir
     resolved_state = Path(state_file).expanduser().resolve(strict=False)
-    resolved_root = (
-        Path(app_root_dir).expanduser().resolve(strict=False) if app_root_dir is not None else resolved_state.parent
-    )
-    norm_root = os.path.normcase(str(resolved_root))
     norm_state = os.path.normcase(str(resolved_state))
-    digest = hashlib.sha256(f"{norm_root}\0{norm_state}".encode("utf-8")).hexdigest()[:24]
-    meta_base = Path(lock_dir) if lock_dir is not None else (resolved_root / ".local" / "locks")
+    digest = hashlib.sha256(norm_state.encode("utf-8")).hexdigest()[:24]
+    meta_base = Path(lock_dir) if lock_dir is not None else (resolved_state.parent / ".locks")
     return LockIdentity(
         key=digest,
         mutex_name=f"Local\\WH_Helper_{digest}",

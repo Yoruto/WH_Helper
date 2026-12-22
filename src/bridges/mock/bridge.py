@@ -184,6 +184,10 @@ class MockBridge:
 
     def get_account(self) -> AccountSnapshot:
         self._require_connected()
+        now_mono = time.monotonic()
+        prev_mono = float(getattr(self, "_last_captured_mono", 0.0) or 0.0)
+        captured_mono = now_mono if now_mono > prev_mono else (prev_mono + 1e-6)
+        self._last_captured_mono = captured_mono
         return AccountSnapshot(
             captured_at=datetime.now(_BEIJING).isoformat(),
             equity=self.equity,
@@ -198,7 +202,7 @@ class MockBridge:
             extra={
                 "source": "mock_bridge",
                 "account_id": self.account_id,
-                "captured_mono": time.monotonic(),
+                "captured_mono": captured_mono,
                 "stale": False,
                 "positions_complete": True,
                 "orders_complete": True,

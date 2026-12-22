@@ -305,6 +305,7 @@ class WorkbenchIntegrationTests(unittest.TestCase):
 
             tmp_cfg = Path(tmpdir) / "symbols_sim.json"
             cfg = load_app_config(cfg_path).config
+            cfg["bridge"] = "mock"
             cfg["state_file"] = str(bad_state)
             tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 

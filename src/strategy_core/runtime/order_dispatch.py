@@ -58,8 +58,41 @@ _SKIP_OPEN_REJECT_ERROR_CODES = frozenset(
         "E_WH6_PAUSED",
         "E_STATE_PERSIST_FAILED",
         "E_WH6_LOCK_TIMEOUT",
+        "E_INTENT_EXPIRED",
     }
 )
+
+_LOCAL_PRE_SEND_BLOCK_TOKENS = (
+    "INTENT_EXPIRED",
+    "SESSION_CLOSED",
+    "TRADING_BREAK",
+    "SESSION_SEGMENT_CHANGED",
+    "SESSION_CHANGED",
+    "STRATEGY_STOPPED",
+    "CALENDAR_COVERAGE_UNKNOWN",
+    "PRICE_CONTEXT_EXPIRED",
+    "OPENING_WAIT",
+    "STATE_PERSIST_DIRTY",
+    "执行许可已失效",
+)
+
+
+def _is_pre_send_local_block(res: ExecutionResult) -> bool:
+    """Return True when an order was provably blocked locally before any broker submission."""
+    if res.ok or res.status == OrderStatus.UNKNOWN:
+        return False
+    raw = res.raw_details or {}
+    if not bool(raw.get("definitely_not_sent")) or bool(raw.get("send_possible")):
+        return False
+    err_code = str(raw.get("error_code") or "")
+    reason = str(res.reason or "")
+    if err_code in _SKIP_OPEN_REJECT_ERROR_CODES:
+        return True
+    if reason.startswith(("INTENT_EXPIRED:", "执行许可已失效:")):
+        return True
+    if err_code == "E_WH6_PRE_SEND" and any(tok in reason for tok in _LOCAL_PRE_SEND_BLOCK_TOKENS):
+        return True
+    return False
 
 
 def _is_definitely_not_sent_error(exc: BridgeError) -> bool:
@@ -80,6 +113,7 @@ def _build_pending_payload(
     entry_kind: str | None = None,
     baseline_order_ids: list[str] | None = None,
     baseline_unassigned_counts: dict[str, int] | None = None,
+    baseline_empty_order_count: int | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "child_order_id": intent.client_order_id,
@@ -116,6 +150,8 @@ def _build_pending_payload(
         payload["baseline_order_ids"] = list(baseline_order_ids)
     if baseline_unassigned_counts is not None:
         payload["baseline_unassigned_counts"] = dict(baseline_unassigned_counts)
+    if baseline_empty_order_count is not None:
+        payload["baseline_empty_order_count"] = max(0, int(baseline_empty_order_count))
     if target_meta is not None:
         meta = dict(target_meta)
         if entry_kind:
@@ -170,6 +206,15 @@ def _record_order_outcome(
         )
         else None
     )
+    baseline_empty_count: int | None = (
+        int(existing_pending["baseline_empty_order_count"])
+        if (
+            same_staged_pending
+            and isinstance(existing_pending, dict)
+            and existing_pending.get("baseline_empty_order_count") is not None
+        )
+        else None
+    )
 
     if err_code != "E_STATE_PERSIST_FAILED" and not bool(raw.get("definitely_not_sent")):
         _increment_daily_order_count(state, trading_day)
@@ -216,6 +261,7 @@ def _record_order_outcome(
             entry_kind=entry_kind,
             baseline_order_ids=baseline_ids,
             baseline_unassigned_counts=baseline_unassigned,
+            baseline_empty_order_count=baseline_empty_count,
         )
         if target_meta is not None and intent.offset == "OPEN":
             meta = dict(target_meta)
@@ -232,6 +278,7 @@ def _record_order_outcome(
         intent.offset == "OPEN"
         and (not res.ok or res.status in {OrderStatus.REJECTED, OrderStatus.CANCELED})
         and err_code not in _SKIP_OPEN_REJECT_ERROR_CODES
+        and not _is_pre_send_local_block(res)
     ):
         record_open_reject(state)
 
@@ -293,6 +340,25 @@ def _submit_order_with_boundary(
             if isinstance(baseline, dict) and isinstance(baseline.get("unassigned_counts"), dict)
             else None
         )
+        empty_count: int | None = None
+        if isinstance(baseline, dict) and baseline.get("baseline_empty_order_count") is not None:
+            try:
+                empty_count = max(0, int(baseline["baseline_empty_order_count"]))
+            except (TypeError, ValueError):
+                empty_count = None
+        elif account.orders is not None:
+            norm_target = intent.contract.strip().upper()
+            empty_count = sum(
+                1
+                for o in account.orders
+                if not (o.order_id or "").strip()
+                and o.contract.strip().upper() == norm_target
+                and str(o.side or "").upper() == intent.side
+                and (
+                    (intent.offset == "OPEN" and o.offset == "OPEN") or (intent.offset != "OPEN" and o.offset != "OPEN")
+                )
+                and (intent.quantity <= 0 or int(o.quantity or 0) <= 0 or int(o.quantity) == intent.quantity)
+            )
         staged = _build_pending_payload(
             intent,
             trading_day=trading_day,
@@ -304,6 +370,7 @@ def _submit_order_with_boundary(
             entry_kind=entry_kind,
             baseline_order_ids=known_ids,
             baseline_unassigned_counts=unassigned,
+            baseline_empty_order_count=empty_count,
         )
         prev_pending = state.get("pending_order")
         state["pending_order"] = staged

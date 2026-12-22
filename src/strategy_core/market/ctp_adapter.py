@@ -9,21 +9,8 @@ import sys
 from typing import Any
 
 from contracts import MarketQuote, is_frozen
-from strategy_core.market.ctp_market import SubprocessCtpMarketClient
+from strategy_core.market.ctp_market import SubprocessCtpMarketClient, _prefer_console_python
 from strategy_core.market.market_data import CtpFeedConfig, MarketQuoteSnapshot
-
-
-def _prefer_console_python(executable: str) -> str:
-    """When running under ``pythonw.exe``, prefer sibling ``python.exe`` for IPC pipes.
-
-    ``SubprocessCtpMarketClient`` already sets ``CREATE_NO_WINDOW``, so no console window appears.
-    """
-    exe_path = Path(executable)
-    if exe_path.name.lower() == "pythonw.exe":
-        sibling = exe_path.with_name("python.exe")
-        if sibling.is_file():
-            return str(sibling)
-    return executable
 
 
 def resolve_ctp_python(preferred: str | Path | None = None) -> str:

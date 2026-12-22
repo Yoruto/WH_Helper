@@ -877,24 +877,41 @@ class WH6Executor:
                     f"PRICE_MODE_DRIFT:expected={exp_label!r},actual={price_txt!r}",
                 )
 
-        # 4) Action button + position & selected-row verification for close (FIX-R05 / AUD-08)
+        # 4) Action button + position & selected-row verification for close (FIX-R05 / AUD-08 / R17)
         if intent.action in {"SELL_CLOSE", "BUY_CLOSE"}:
             target_dir = "多" if intent.action == "SELL_CLOSE" else "空"
-            pos_row = next(
-                (
-                    r
-                    for r in pre_submit_snap.positions
-                    if (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == target_dir
-                ),
-                None,
-            )
-            if pos_row is None:
+            matched_rows = [
+                r
+                for r in pre_submit_snap.positions
+                if (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == target_dir
+            ]
+            if not matched_rows:
                 raise WH6SafetyError(f"未找到 {intent.contract} {target_dir} 仓，拒绝平仓", send_possible=False)
+            if len(matched_rows) > 1:
+                return (
+                    OperationStep.S06_VERIFY,
+                    pre_submit_snap,
+                    None,
+                    f"CLOSE_POSITION_AMBIGUOUS:{len(matched_rows)}",
+                )
+            pos_row = matched_rows[0]
             avail_raw = pos_row.get("可用")
             if avail_raw is None or not str(avail_raw).strip():
-                avail_raw = pos_row.get("总仓")
+                return (
+                    OperationStep.S06_VERIFY,
+                    pre_submit_snap,
+                    None,
+                    "CLOSE_AVAILABLE_MISSING",
+                )
             avail_qty = parse_wh6_nonneg_int(avail_raw)
-            if avail_qty is not None and avail_qty < intent.lots:
+            if avail_qty is None:
+                return (
+                    OperationStep.S06_VERIFY,
+                    pre_submit_snap,
+                    None,
+                    f"CLOSE_AVAILABLE_INVALID:{avail_raw!r}",
+                )
+            if avail_qty < intent.lots:
                 raise WH6SafetyError(
                     f"{intent.contract} {target_dir} 可平数量不足 (可用={avail_qty}, 需要={intent.lots})，拒绝平仓",
                     send_possible=False,
@@ -1373,6 +1390,15 @@ class WH6Executor:
                 btn_hwnd = verified_btn
                 contract_rb = snap_s06.current_contract or contract_rb
 
+                # Restore window focus before final permission check & send-boundary persistence
+                # so no extra focus-switch delay sits between SEND_POSSIBLE persistence and the click.
+                if not intent.dry_run and not _foreground_belongs_to_pid(ctx.pid):
+                    try:
+                        restore_and_focus(ctx.account_hwnd)
+                        time.sleep(0.05)
+                    except Exception:
+                        pass
+
                 # Re-verify execution permission immediately before crossing S07 (R13)
                 if check_execution_allowed is not None:
                     allowed, deny_reason = check_execution_allowed()
@@ -1431,12 +1457,6 @@ class WH6Executor:
             ctx.send_possible = True
 
             try:
-                if not _foreground_belongs_to_pid(ctx.pid):
-                    try:
-                        restore_and_focus(ctx.account_hwnd)
-                        time.sleep(0.05)
-                    except Exception:
-                        pass
                 _focus_child_by_click(btn_hwnd)
 
                 confirm_wait_start = time.monotonic()

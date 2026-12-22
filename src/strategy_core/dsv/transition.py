@@ -291,12 +291,14 @@ def ordinary_entry(state, frame, market, spec, settings, *, active_symbols, open
     native_time = datetime.fromisoformat(tick["native_time"]).replace(microsecond=0)
     if age_limit > 0 and (_clock(frame, market, "quote_age") - native_time).total_seconds() > age_limit:
         return {"reason": "QUOTE_AGE"}
-    # The frozen loop checks expiry once per configured contract (7933–7953).
-    expiry = state.get("expiry_days_checked")
+    # Always prefer the current frame's resolved days_to_expiry so multi-day runs and
+    # contract expiry updates take effect immediately; fall back to cached state only when absent.
     expiry_observation = {}
-    if expiry is None and market.get("days_to_expiry") is not None:
+    if market.get("days_to_expiry") is not None:
         expiry = int(market["days_to_expiry"])
         expiry_observation["expiry_days_checked"] = expiry
+    else:
+        expiry = state.get("expiry_days_checked")
     if expiry is not None and expiry <= settings["min_days_to_expiry"]:
         return expiry_observation | {"reason": "EXPIRY_ENTRY_BLOCK", "days_to_expiry": expiry}
     return expiry_observation | _ordinary_signal(

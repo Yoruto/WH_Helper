@@ -119,6 +119,7 @@ class StrategyWorkbench(QMainWindow):
         self.pid = pid
         self._auto_refresh_ms = auto_refresh_ms
         self._custom_bridge = bridge is not None
+        self._instance_lock: InstanceLock | None = None
         self._wh6_terminal_lock: InstanceLock | None = None
 
         active_bridge: TradingBridge = bridge or create_bridge(
@@ -742,10 +743,21 @@ class StrategyWorkbench(QMainWindow):
         self._refresh_alert_banner()
 
     def _on_trade_params_saved(self, new_trade: dict[str, Any]) -> None:
-        snapshot = self._config_service.save_trade_settings(new_trade, bridge=self._bridge)
+        try:
+            snapshot = self._config_service.save_trade_settings(new_trade, bridge=self._bridge)
+        except Exception as exc:
+            err_msg = f"未保存，仍使用原参数：{translate_exception(exc)}"
+            self.strategy_params_panel.mark_save_failed(err_msg)
+            self.append_log(f"[ERROR] 保存 DSV 全局策略参数失败: {exc}")
+            return
         self._engine_ctrl.update_trade_settings(snapshot)
+        feedback = (
+            "策略参数已保存，等待下一轮应用。" if self._engine_ctrl.is_running() else "策略参数已保存，下次启动使用。"
+        )
+        self.strategy_params_panel.mark_save_succeeded(snapshot, message=feedback)
+        self._refresh_diagnostics()
         self.append_log("已保存 DSV 全局策略参数 (trade)")
-        self._record_important_event("全局配置", "DSV 策略参数已保存并生效")
+        self._record_important_event("全局配置", feedback)
 
     def add_symbol(self, spec: dict[str, Any]) -> bool:
         res = self._config_service.add_symbol(
@@ -1056,16 +1068,33 @@ class StrategyWorkbench(QMainWindow):
                 QMessageBox.warning(self, "禁止切换", "请先等待策略与后台线程完全退出后再切换 Bridge。")
             return
         target_bridge_name = bridge_name.strip().lower()
+        target_state_file = self._config_service.state_file_path(bridge_name=target_bridge_name)
+        acquired_state_lock: InstanceLock | None = None
+        if self._instance_lock is not None and self._instance_lock.is_acquired:
+            candidate_state_lock = InstanceLock(target_state_file, app_root_dir=self._config_service.base_dir)
+            if candidate_state_lock.identity.key != self._instance_lock.identity.key:
+                try:
+                    candidate_state_lock.acquire()
+                    acquired_state_lock = candidate_state_lock
+                except InstanceAlreadyRunningError as exc:
+                    self._restore_bridge_combo(prev_bridge_name)
+                    self.append_log(f"[ERROR] 切换至 {bridge_name} 失败（状态文件已被占用）: {exc}")
+                    if self._is_interactive_ui(None):
+                        QMessageBox.warning(self, "状态文件已被占用", str(exc))
+                    return
+
         acquired_temp_lock: InstanceLock | None = None
         if target_bridge_name == "wh6" and (self._wh6_terminal_lock is None or not self._wh6_terminal_lock.is_acquired):
             temp_lock = InstanceLock(
-                self._config_service.state_file_path(bridge_name="wh6"),
+                target_state_file,
                 identity=build_wh6_terminal_lock_identity(),
             )
             try:
                 temp_lock.acquire()
                 acquired_temp_lock = temp_lock
             except InstanceAlreadyRunningError as exc:
+                if acquired_state_lock is not None:
+                    acquired_state_lock.release()
                 self._restore_bridge_combo(prev_bridge_name)
                 self.append_log(f"[ERROR] 切换至 WH6 失败: {exc}")
                 if self._is_interactive_ui(None):
@@ -1081,9 +1110,16 @@ class StrategyWorkbench(QMainWindow):
         except Exception as exc:
             if acquired_temp_lock is not None:
                 acquired_temp_lock.release()
+            if acquired_state_lock is not None:
+                acquired_state_lock.release()
             self._restore_bridge_combo(prev_bridge_name)
             self.append_log(f"[ERROR] 切换交易通道失败: {translate_exception(exc)}")
             return
+        if acquired_state_lock is not None:
+            old_state_lock = self._instance_lock
+            self._instance_lock = acquired_state_lock
+            if old_state_lock is not None:
+                old_state_lock.release()
         if acquired_temp_lock is not None:
             self._wh6_terminal_lock = acquired_temp_lock
         elif target_bridge_name != "wh6" and self._wh6_terminal_lock is not None:
@@ -1622,6 +1658,7 @@ def launch_workbench(
             bridge_name=bridge_name,
             pid=pid,
         )
+        win._instance_lock = instance_lock
         win._wh6_terminal_lock = wh6_terminal_lock
         win.show()
         if auto_start:
@@ -1639,8 +1676,11 @@ def launch_workbench(
             QTimer.singleShot(800, _auto_prepare_and_start)
         return app.exec()
     finally:
-        if win_lock := getattr(locals().get("win"), "_wh6_terminal_lock", None):
-            win_lock.release()
+        win_obj = locals().get("win")
+        if win_term_lock := getattr(win_obj, "_wh6_terminal_lock", None):
+            win_term_lock.release()
         if wh6_terminal_lock is not None:
             wh6_terminal_lock.release()
+        if win_state_lock := getattr(win_obj, "_instance_lock", None):
+            win_state_lock.release()
         instance_lock.release()

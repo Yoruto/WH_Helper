@@ -365,12 +365,18 @@ class V031M1S5TicklessAccountSyncTests(unittest.TestCase):
             self.assertEqual(st["same_dir_excess_confirm_count"], 1)
             self.assertEqual(len(bridge.sent_intents), 0)
 
-            # Incomplete snapshot: must not advance confirm or send close
+            # Incomplete snapshot: interrupts continuity and resets confirm count to 0
             runner.step(now=datetime(2026, 12, 22, 10, 0, 3, tzinfo=_BJ))
+            self.assertEqual(st["same_dir_excess_confirm_count"], 0)
             self.assertEqual(len(bridge.sent_intents), 0)
 
-            # 2nd complete excess snapshot: confirm_count=2 -> sends 1 lot close ONLY
+            # 1st complete excess snapshot after interruption: restarts confirm_count at 1 (no close yet)
             runner.step(now=datetime(2026, 12, 22, 10, 0, 5, tzinfo=_BJ))
+            self.assertEqual(st["same_dir_excess_confirm_count"], 1)
+            self.assertEqual(len(bridge.sent_intents), 0)
+
+            # 2nd consecutive complete excess snapshot: confirm_count=2 -> sends 1 lot close ONLY
+            runner.step(now=datetime(2026, 12, 22, 10, 0, 7, tzinfo=_BJ))
             self.assertEqual(len(bridge.sent_intents), 1)
             self.assertEqual(bridge.sent_intents[0].quantity, 1)
             self.assertEqual(bridge.sent_intents[0].side, "SELL")

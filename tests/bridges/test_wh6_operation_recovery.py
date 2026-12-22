@@ -499,7 +499,7 @@ class WH6OperationRecoveryMatrixTests(unittest.TestCase):
             panel_contract="IF2701",
             lots_edit="1",
             price_edit="对手价",
-            positions=[{"合约": "IF2701", "方向": "多", "总仓": "3"}],
+            positions=[{"合约": "IF2701", "方向": "多", "总仓": "3", "可用": "3"}],
         )
         reset_once = {"done": False}
 

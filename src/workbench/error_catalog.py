@@ -63,6 +63,7 @@ ERROR_CODES: dict[str, ErrorInfo] = {
     "E_WH6_LOCK_TIMEOUT": ErrorInfo("E207", "终端界面繁忙（等待超时）", "上一笔界面操作尚未完成，稍后自动重试。"),
     "OPERATION_TIMEOUT": ErrorInfo("E208", "终端操作超时", "系统将自动检查终端状态并重新核对。"),
     "E_WH6_SAFETY": ErrorInfo("E209", "WH6 安全校验未通过", "为保障账户安全已拦截操作，请查看日志详情。"),
+    "E_INTENT_EXPIRED": ErrorInfo("E401", "交易意图发送前已失效", "当前已过可交易时段或策略已停止，本次未发单。"),
     "E_UI_BLOCKING_POPUP": ErrorInfo("E210", "终端出现阻断弹窗", "请查看 WH6 窗口中的提示弹窗并手动处理。"),
     "E_UI_NAV_FAILED": ErrorInfo("E211", "终端界面切换失败", "系统将自动重试或等待界面恢复。"),
     "E_UI_NO_PATH": ErrorInfo("E212", "无法定位终端目标界面", "请确认 WH6 模拟版界面布局为默认状态。"),

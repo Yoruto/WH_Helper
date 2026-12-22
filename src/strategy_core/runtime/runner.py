@@ -67,6 +67,7 @@ from strategy_core.runtime.order_dispatch import (
     _dispatch_close,
     _is_definitely_not_sent_error,
     _is_dry_run_diagnostic,
+    _is_pre_send_local_block,
     _plan_close_offsets,
     _record_order_outcome,
     _save_state_with_short_retry,
@@ -80,6 +81,7 @@ from strategy_core.scheduling import (
     is_night_session,
     resolve_session_window,
 )
+from strategy_core.scheduling.sessions import trading_session_segment
 from strategy_core.state import (
     StateStore,
     apply_order_fill_to_state,
@@ -92,7 +94,9 @@ from strategy_core.state.reconcile import (
     active_close_reserved_qty,
     active_open_orders_for_contract,
     is_orders_complete,
+    is_orders_scope_all,
     is_positions_complete,
+    is_trades_complete,
     normalize_position_quantities,
     position_actual_qty,
     position_target_max_qty,
@@ -368,6 +372,15 @@ def run_once(
         days_to_expiry=_resolve_days_to_expiry(frame, eff_spec, session.trading_day),
     )
     reconcile_day = state.get("trading_day") or session.trading_day
+    had_local_fills_before_sync = bool(
+        reconcile_day
+        and any(
+            isinstance(f, dict)
+            and str(f.get("trading_day") or "") == reconcile_day
+            and (bool(f.get("managed")) or str(f.get("trade_key") or "").startswith("ord-"))
+            for f in (state.get("fills") or [])
+        )
+    )
     reconcile_warnings = reconcile_symbol_state(
         state,
         target_contract,
@@ -383,6 +396,7 @@ def run_once(
         trade_settings=eff_settings,
         trading_day=reconcile_day,
         allow_reverify_legacy=allow_reverify_legacy,
+        pre_sync_has_local_fills=had_local_fills_before_sync,
     )
     if infer_warning is not None:
         reconcile_warnings.append(infer_warning)
@@ -421,6 +435,79 @@ def run_once(
                 "warnings": reconcile_warnings,
             }
         }, None
+
+    origin_segment = trading_session_segment(target_contract, wall_dt)
+
+    def _make_action_check(
+        action: str,
+        *,
+        entry_target: dict[str, Any] | None = None,
+        is_continuation: bool = False,
+    ) -> Callable[[], tuple[bool, str]] | None:
+        if eff_check_execution_allowed is None and clock is None:
+            return None
+
+        def _check() -> tuple[bool, str]:
+            if eff_check_execution_allowed is not None:
+                allowed, deny_reason = eff_check_execution_allowed()
+                if not allowed:
+                    return False, deny_reason
+            if clock is not None:
+                now_dt = clock().astimezone(_BEIJING)
+                cur_sess = resolve_session_window(target_contract, now_dt, calendar=calendar)
+                cur_break = cur_sess.is_break or (
+                    not cur_sess.from_calendar and is_in_trading_break(target_contract, now_dt)
+                )
+                if cur_break:
+                    return False, "TRADING_BREAK"
+                if cur_sess.session_close:
+                    try:
+                        close_dt = datetime.fromisoformat(cur_sess.session_close)
+                        if now_dt >= close_dt:
+                            return False, "SESSION_CLOSED"
+                    except ValueError:
+                        pass
+                if (
+                    cur_sess.trading_day != session.trading_day
+                    or cur_sess.session_open != session.session_open
+                    or cur_sess.session_close != session.session_close
+                ):
+                    return False, "SESSION_CHANGED"
+                cur_segment = trading_session_segment(target_contract, now_dt)
+                if origin_segment != "BREAK" and cur_segment != origin_segment:
+                    return False, "SESSION_SEGMENT_CHANGED"
+                if action == "OPEN":
+                    if cur_sess.from_calendar and cur_sess.calendar_status != "COMPLETE":
+                        return False, "CALENDAR_COVERAGE_UNKNOWN"
+                    if eff_settings.get("no_open_after_open") and cur_sess.is_opening_session:
+                        wait_sec = float(eff_settings.get("no_open_after_open_minutes", 5) or 0) * 60.0
+                        if wait_sec > 0 and cur_sess.session_open:
+                            try:
+                                open_dt = datetime.fromisoformat(cur_sess.session_open)
+                                elapsed = (now_dt - open_dt).total_seconds()
+                                if is_continuation:
+                                    if not eff_settings.get("continuation_ignore_no_open") and 0 <= elapsed < wait_sec:
+                                        return False, "OPENING_WAIT"
+                                elif 0 <= elapsed <= wait_sec:
+                                    return False, "OPENING_WAIT"
+                            except ValueError:
+                                pass
+                    if isinstance(entry_target, dict):
+                        t_mode = str(entry_target.get("mode") or "ACTIVE").upper()
+                        ctx_at = entry_target.get("context_at")
+                        if t_mode in {"CAP", "PASSIVE"} and ctx_at is not None:
+                            try:
+                                age_ms = (now_dt.timestamp() - float(ctx_at)) * 1000.0
+                                if age_ms > 90_000.0:
+                                    return False, "PRICE_CONTEXT_EXPIRED"
+                            except (TypeError, ValueError):
+                                pass
+            return True, ""
+
+        return _check
+
+    cancel_exec_check = _make_action_check("CANCEL")
+    close_exec_check = _make_action_check("CLOSE")
 
     pending = state.get("pending_order")
     if pending is not None:
@@ -546,14 +633,14 @@ def run_once(
 
                 try:
                     cancel_kwargs: dict[str, Any] = {}
-                    if supports_cancel_allow_cb and eff_check_execution_allowed is not None:
-                        cancel_kwargs["check_execution_allowed"] = eff_check_execution_allowed
+                    if supports_cancel_allow_cb and cancel_exec_check is not None:
+                        cancel_kwargs["check_execution_allowed"] = cancel_exec_check
                     if supports_cancel_boundary_cb:
                         cancel_kwargs["before_cancel_boundary"] = _persist_before_cancel
                         res = bridge.cancel_order(order_id, **cancel_kwargs)
                     else:
-                        if eff_check_execution_allowed is not None:
-                            allowed, deny_reason = eff_check_execution_allowed()
+                        if cancel_exec_check is not None:
+                            allowed, deny_reason = cancel_exec_check()
                             if not allowed:
                                 raise BridgeError(
                                     f"执行许可已失效: {deny_reason}",
@@ -710,44 +797,11 @@ def run_once(
         bridge=bridge,
         store=store,
         all_states=all_states,
-        check_execution_allowed=eff_check_execution_allowed,
+        check_execution_allowed=cancel_exec_check,
         reconcile_warnings=reconcile_warnings,
     )
     if ext_cancel_outcome is not None:
         return ext_cancel_outcome
-
-    def _make_action_check(action: str) -> Callable[[], tuple[bool, str]] | None:
-        if eff_check_execution_allowed is None and clock is None:
-            return None
-
-        def _check() -> tuple[bool, str]:
-            if eff_check_execution_allowed is not None:
-                allowed, deny_reason = eff_check_execution_allowed()
-                if not allowed:
-                    return False, deny_reason
-            if clock is not None:
-                now_dt = clock().astimezone(_BEIJING)
-                cur_sess = resolve_session_window(target_contract, now_dt, calendar=calendar)
-                cur_break = cur_sess.is_break or (
-                    not cur_sess.from_calendar and is_in_trading_break(target_contract, now_dt)
-                )
-                if cur_break:
-                    return False, "TRADING_BREAK"
-                if cur_sess.session_close:
-                    try:
-                        close_dt = datetime.fromisoformat(cur_sess.session_close)
-                        if now_dt >= close_dt:
-                            return False, "SESSION_CLOSED"
-                    except ValueError:
-                        pass
-                if action == "OPEN" and cur_sess.from_calendar and cur_sess.calendar_status != "COMPLETE":
-                    return False, "CALENDAR_COVERAGE_UNKNOWN"
-            return True, ""
-
-        return _check
-
-    open_exec_check = _make_action_check("OPEN")
-    close_exec_check = _make_action_check("CLOSE")
 
     exit_now_ts = wall_dt.timestamp()
     reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
@@ -1239,13 +1293,22 @@ def run_once(
         state["day_stop"] = True
         if decision.get("day_stop_reason"):
             state["day_stop_reason"] = decision["day_stop_reason"]
+    prev_continuation_attempted = state.get("continuation_attempted")
     if decision.get("reason") == "CONTINUATION_ENTRY":
         state["continuation_attempted"] = True
+
+    def _rollback_continuation_attempted() -> None:
+        if decision.get("reason") == "CONTINUATION_ENTRY":
+            if prev_continuation_attempted is None:
+                state.pop("continuation_attempted", None)
+            else:
+                state["continuation_attempted"] = prev_continuation_attempted
 
     if decision.get("reason") in {"NORMAL_ENTRY", "CONTINUATION_ENTRY"} and "target" in decision:
         if eff_check_execution_allowed is not None:
             allowed, deny_reason = eff_check_execution_allowed()
             if not allowed:
+                _rollback_continuation_attempted()
                 return {
                     "decision": {
                         "reason": f"EXECUTION_STOPPED:{deny_reason}",
@@ -1263,6 +1326,7 @@ def run_once(
             wall_dt=wall_dt,
         )
         if ctx_error is not None:
+            _rollback_continuation_attempted()
             return {
                 "decision": {
                     "reason": f"ENTRY_PRICE_BLOCKED:{ctx_error}",
@@ -1274,6 +1338,7 @@ def run_once(
 
         price_proposal = select_price(side, policy_market, contexts=price_contexts)
         if target_mode in {"CAP", "PASSIVE"} and price_proposal.get("mode") != target_mode:
+            _rollback_continuation_attempted()
             return {
                 "decision": {
                     "reason": "ENTRY_PRICE_CONTEXT_EXPIRED",
@@ -1285,6 +1350,7 @@ def run_once(
             }, None
 
         if not bool(price_proposal.get("allowed")):
+            _rollback_continuation_attempted()
             return {
                 "decision": {
                     "reason": "ENTRY_PRICE_BLOCKED",
@@ -1296,9 +1362,15 @@ def run_once(
                 "warnings": reconcile_warnings,
             }, None
 
-        if open_exec_check is not None:
-            allowed, deny_reason = open_exec_check()
+        entry_exec_check = _make_action_check(
+            "OPEN",
+            entry_target=target,
+            is_continuation=(decision.get("reason") == "CONTINUATION_ENTRY"),
+        )
+        if entry_exec_check is not None:
+            allowed, deny_reason = entry_exec_check()
             if not allowed:
+                _rollback_continuation_attempted()
                 return {
                     "decision": {
                         "reason": f"EXECUTION_STOPPED:{deny_reason}",
@@ -1339,17 +1411,18 @@ def run_once(
             is_night=is_night,
             store=store,
             all_states=all_states,
-            check_execution_allowed=open_exec_check,
+            check_execution_allowed=entry_exec_check,
         )
         if res.raw_details and res.raw_details.get("persist_save_error"):
             reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
-        if _is_dry_run_diagnostic(res):
+        if _is_dry_run_diagnostic(res) or _is_pre_send_local_block(res):
             state["last_order_ms"] = prev_last_order_ms
             state["last_order_direction"] = prev_last_order_dir
             if prev_target_count is None:
                 state.pop("target_count", None)
             else:
                 state["target_count"] = prev_target_count
+            _rollback_continuation_attempted()
         return {
             "decision": decision,
             "price_proposal": price_proposal,
@@ -1430,6 +1503,24 @@ def reconcile_pending_orders_once(
             error_stage="load",
             error_message=str(exc),
         )
+    has_unnumbered_pending = any(
+        isinstance(st, dict)
+        and isinstance(st.get("pending_order"), dict)
+        and not str(st["pending_order"].get("order_id") or st["pending_order"].get("native_id") or "").strip()
+        for st in states.values()
+    )
+    if (
+        has_unnumbered_pending
+        and not is_orders_scope_all(snapshot)
+        and bridge is not None
+        and callable(getattr(bridge, "get_full_orders_account", None))
+    ):
+        try:
+            full_snap = bridge.get_full_orders_account(ensure_all=True)  # type: ignore[attr-defined]
+            if is_positions_complete(full_snap) and is_orders_complete(full_snap):
+                snapshot = full_snap
+        except Exception:
+            pass
     before_json = json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     resolved: list[str] = []
     warnings_by_contract: dict[str, list[str]] = {}
@@ -1486,6 +1577,7 @@ class MultiSymbolRunner:
         broker_id: str = "9999",
         state_path: str | Path = ".local/wh6-bridge/state.json",
         check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.ctp_front = ctp_front
         self.broker_id = broker_id
@@ -1493,6 +1585,8 @@ class MultiSymbolRunner:
         self.bridge = bridge
         self.calendar = calendar
         self.check_execution_allowed = check_execution_allowed
+        self._clock_explicit: bool = clock is not None
+        self._clock: Callable[[], datetime] = clock if clock is not None else (lambda: datetime.now(_BEIJING))
         self.symbols_by_contract = {resolve_contract_id(s): s for s in symbols}
         self.aggregators = {cid: BarAggregator() for cid in self.symbols_by_contract}
         self.store = StateStore(state_path, backup_interval_seconds=300.0)
@@ -1508,7 +1602,7 @@ class MultiSymbolRunner:
         self._last_account_sync_error: str | None = None
         # In-memory only: distinguish cold-start vs live cross-day rolls per contract.
         self._seen_live_day_by_symbol: dict[str, str] = {}
-        self._startup_verified_by_symbol: set[str] = set()
+        self._startup_verified_by_symbol: set[tuple[str, str]] = set()
         self._settings_lock = threading.Lock()
         self._pending_settings: dict[str, Any] | None = None
         self.client: MarketFeed = market_feed or create_ctp_market_client(
@@ -1827,12 +1921,40 @@ class MultiSymbolRunner:
             extra=extra,
         )
 
-    def _fetch_account_safe(self, now_mono: float, *, force: bool = False) -> tuple[AccountSnapshot, str | None]:
+    def _needs_full_orders_scope(self, snapshot: AccountSnapshot | None = None) -> bool:
+        """Return True when pending absence confirmation or 2411 startup fallback requires ALL orders scope."""
+        for st in self.state_by_symbol.values():
+            if not isinstance(st, dict):
+                continue
+            pending = st.get("pending_order")
+            if isinstance(pending, dict) and not str(pending.get("order_id") or pending.get("native_id") or "").strip():
+                return True
+            if int(st.get("same_dir_excess_confirm_count") or 0) > 0:
+                return True
+        if snapshot is not None and not is_trades_complete(snapshot):
+            for st in self.state_by_symbol.values():
+                if isinstance(st, dict) and st.get("startup_inferred_source") not in {"trades", "live_roll"}:
+                    return True
+        return False
+
+    def _fetch_account_safe(
+        self,
+        now_mono: float,
+        *,
+        force: bool = False,
+        require_all_orders: bool = False,
+    ) -> tuple[AccountSnapshot, str | None]:
         """Fetch account snapshot with bounded backoff on transient errors, never forging fresh completeness."""
         if not force and now_mono < self._account_sync_next_retry_mono:
             return self._make_stale_account_snapshot(self._last_valid_account), self._last_account_sync_error
         try:
-            snap = self.bridge.get_account()
+            full_fetch = getattr(self.bridge, "get_full_orders_account", None)
+            if require_all_orders and callable(full_fetch):
+                snap = full_fetch(ensure_all=True)
+            else:
+                snap = self.bridge.get_account()
+                if callable(full_fetch) and not is_orders_scope_all(snap) and self._needs_full_orders_scope(snap):
+                    snap = full_fetch(ensure_all=True)
         except BridgeError as exc:
             if exc.code == "E_WH6_ACCOUNT_MISMATCH":
                 raise
@@ -1850,7 +1972,11 @@ class MultiSymbolRunner:
     def reconcile_now(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """Immediately query account snapshot and reconcile active, pending, or broker-occupied symbols."""
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
-        account, acct_err = self._fetch_account_safe(time.monotonic(), force=True)
+        account, acct_err = self._fetch_account_safe(
+            time.monotonic(),
+            force=True,
+            require_all_orders=self._needs_full_orders_scope(),
+        )
         resolved_contracts: list[str] = []
         events: list[dict[str, Any]] = []
         pos_contracts = (
@@ -1892,7 +2018,7 @@ class MultiSymbolRunner:
                 and st.get("startup_inferred_source") == "orders_fill_fallback"
             )
             needs_legacy_check = (
-                cid not in self._startup_verified_by_symbol
+                (cid, reconcile_day) not in self._startup_verified_by_symbol
                 and st.get("startup_inferred_day") == reconcile_day
                 and st.get("startup_inferred_source") is None
             )
@@ -1910,6 +2036,15 @@ class MultiSymbolRunner:
             ):
                 continue
             had_pending = st.get("pending_order") is not None
+            had_local_fills_before_sync = bool(
+                reconcile_day
+                and any(
+                    isinstance(f, dict)
+                    and str(f.get("trading_day") or "") == reconcile_day
+                    and (bool(f.get("managed")) or str(f.get("trade_key") or "").startswith("ord-"))
+                    for f in (st.get("fills") or [])
+                )
+            )
             warns = reconcile_symbol_state(
                 st,
                 cid,
@@ -1927,9 +2062,14 @@ class MultiSymbolRunner:
                     trade_settings=eff_settings,
                     trading_day=reconcile_day,
                     allow_reverify_legacy=needs_legacy_check,
+                    pre_sync_has_local_fills=had_local_fills_before_sync,
                 )
-                if startup_kind == "trades":
-                    self._startup_verified_by_symbol.add(cid)
+                if (
+                    reconcile_day
+                    and st.get("startup_inferred_day") == reconcile_day
+                    and st.get("startup_inferred_source") in {"trades", "live_roll"}
+                ):
+                    self._startup_verified_by_symbol.add((cid, reconcile_day))
                 if infer_warning is not None:
                     warns.append(infer_warning)
                     _apply_reduce_stops(st, cid, reconcile_day, _effective_spec(spec), eff_settings, self.calendar)
@@ -1982,6 +2122,11 @@ class MultiSymbolRunner:
         self.client.poll_supervision()
         snaps = self.client.drain_snapshots()
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+        if self._clock_explicit or now is None:
+            step_clock = self._clock
+        else:
+            step_offset = wall_dt - datetime.now(_BEIJING)
+            step_clock = lambda _off=step_offset: datetime.now(_BEIJING) + _off
         eff_settings = _effective_settings(self.settings)
 
         # Separate clock-driven tasks from tick-driven tasks: every managed contract
@@ -2023,7 +2168,7 @@ class MultiSymbolRunner:
             force=bool(urgent_close_contracts),
         )
         # Also include managed contracts with untracked/opposite broker positions, unmatched active OPEN
-        # orders, or same-direction excess even without a fresh tick.
+        # orders, same-direction excess, or in-progress confirmation counters that must be reset on incomplete reads.
         if is_positions_complete(account) and is_orders_complete(account):
             assert account.positions is not None
             for cid, st in self.state_by_symbol.items():
@@ -2062,6 +2207,22 @@ class MultiSymbolRunner:
                         or int(st.get("same_dir_excess_confirm_count") or 0) > 0
                     )
                 if has_excess or has_unmatched_open or has_same_dir_excess or pos_changed_or_confirming:
+                    due_contracts.append(cid)
+        else:
+            for cid, st in self.state_by_symbol.items():
+                if (
+                    cid not in self.symbols_by_contract
+                    or cid in snapped_contracts
+                    or cid in urgent_close_contracts
+                    or cid in due_contracts
+                ):
+                    continue
+                has_excess_progress = int(st.get("same_dir_excess_confirm_count") or 0) > 0
+                pending_cur = st.get("pending_order")
+                has_absent_progress = (
+                    isinstance(pending_cur, dict) and int(pending_cur.get("ttl_absent_confirm_count") or 0) > 0
+                )
+                if has_excess_progress or has_absent_progress:
                     due_contracts.append(cid)
         if not snapped_contracts and not urgent_close_contracts and not due_contracts:
             return []
@@ -2135,7 +2296,8 @@ class MultiSymbolRunner:
             can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
             prev_live_day = self._seen_live_day_by_symbol.get(cid)
             is_live_roll = bool(can_roll_day and prev_live_day and session.trading_day > prev_live_day)
-            allow_reverify_legacy = cid not in self._startup_verified_by_symbol
+            reverify_day = st.get("trading_day") or session.trading_day
+            allow_reverify_legacy = bool(reverify_day and (cid, reverify_day) not in self._startup_verified_by_symbol)
             last_snap = self._last_snapshots.get(cid)
             outcome, exec_res = run_once(
                 state=st,
@@ -2158,14 +2320,20 @@ class MultiSymbolRunner:
                 allow_convergence=True,
                 store=self.store,
                 all_states=self.state_by_symbol,
+                clock=step_clock,
                 check_execution_allowed=self.check_execution_allowed,
                 is_live_roll=is_live_roll,
                 allow_reverify_legacy=allow_reverify_legacy,
             )
             if can_roll_day and session.trading_day:
                 self._seen_live_day_by_symbol[cid] = session.trading_day
-            if st.get("startup_inferred_source") in {"trades", "live_roll"}:
-                self._startup_verified_by_symbol.add(cid)
+            eff_verified_day = st.get("trading_day") or session.trading_day
+            if (
+                eff_verified_day
+                and st.get("startup_inferred_day") == eff_verified_day
+                and st.get("startup_inferred_source") in {"trades", "live_roll"}
+            ):
+                self._startup_verified_by_symbol.add((cid, eff_verified_day))
             _attach_sync_err(outcome)
             if had_uncertain_pending and not self._is_pending_uncertain(st.get("pending_order")):
                 resolved_contracts.append(cid)
@@ -2226,7 +2394,10 @@ class MultiSymbolRunner:
             can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
             prev_live_day = self._seen_live_day_by_symbol.get(snap.contract_id)
             is_live_roll = bool(can_roll_day and prev_live_day and session.trading_day > prev_live_day)
-            allow_reverify_legacy = snap.contract_id not in self._startup_verified_by_symbol
+            reverify_day = st.get("trading_day") or session.trading_day
+            allow_reverify_legacy = bool(
+                reverify_day and (snap.contract_id, reverify_day) not in self._startup_verified_by_symbol
+            )
             frame = {"wall_time": wall_dt.isoformat()}
             outcome, exec_res = run_once(
                 state=st,
@@ -2251,14 +2422,20 @@ class MultiSymbolRunner:
                 block_entry_reason=block_reason,
                 store=self.store,
                 all_states=self.state_by_symbol,
+                clock=step_clock,
                 check_execution_allowed=self.check_execution_allowed,
                 is_live_roll=is_live_roll,
                 allow_reverify_legacy=allow_reverify_legacy,
             )
             if can_roll_day and session.trading_day:
                 self._seen_live_day_by_symbol[snap.contract_id] = session.trading_day
-            if st.get("startup_inferred_source") in {"trades", "live_roll"}:
-                self._startup_verified_by_symbol.add(snap.contract_id)
+            eff_verified_day = st.get("trading_day") or session.trading_day
+            if (
+                eff_verified_day
+                and st.get("startup_inferred_day") == eff_verified_day
+                and st.get("startup_inferred_source") in {"trades", "live_roll"}
+            ):
+                self._startup_verified_by_symbol.add((snap.contract_id, eff_verified_day))
             _attach_sync_err(outcome)
             if had_uncertain_pending and not self._is_pending_uncertain(st.get("pending_order")):
                 resolved_contracts.append(snap.contract_id)

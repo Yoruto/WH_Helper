@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
+from strategy_core.runtime.context_helpers import default_trade_settings
 from strategy_core.scheduling.calendar import TradingCalendar
 
 
@@ -39,13 +40,17 @@ def diagnose_config_combinations(
     Does not mutate inputs or alter any strategy execution rules.
     """
     diags: list[dict[str, Any]] = []
+    effective_trade: dict[str, Any] = default_trade_settings() | dict(trade or {})
 
     # 1) Continuation/chase window completely shadowed by opening wait without exemption (R23).
-    no_open_after = bool(trade.get("no_open_after_open", True))
-    exempt_cont = bool(trade.get("continuation_ignore_no_open", False))
-    wait_min = _to_decimal(trade.get("no_open_after_open_minutes"), Decimal("5"))
-    chase_min = _to_decimal(trade.get("chase_window_minutes"), Decimal("1"))
-    if no_open_after and not exempt_cont and chase_min > 0 and wait_min >= chase_min:
+    # In transition.py, continuation wait uses `0 <= wait < wait_sec` while chase window uses
+    # `0 <= elapsed <= chase_sec`, so the intersection is empty strictly when wait_min > chase_min.
+    cont_enabled = bool(effective_trade.get("continuation_entry", True))
+    no_open_after = bool(effective_trade.get("no_open_after_open", False))
+    exempt_cont = bool(effective_trade.get("continuation_ignore_no_open", False))
+    wait_min = _to_decimal(effective_trade.get("no_open_after_open_minutes"), Decimal("5"))
+    chase_min = _to_decimal(effective_trade.get("chase_window_minutes"), Decimal("1"))
+    if cont_enabled and no_open_after and not exempt_cont and chase_min > 0 and wait_min > chase_min:
         diags.append(
             {
                 "code": "CONTINUATION_WINDOW_UNREACHABLE",
@@ -59,7 +64,7 @@ def diagnose_config_combinations(
         )
 
     # 2) month_stop_days enabled without a complete trading calendar (R24).
-    month_stop_days = _to_int(trade.get("month_stop_days"), 0)
+    month_stop_days = _to_int(effective_trade.get("month_stop_days"), 0)
     if month_stop_days > 0:
         if calendar_load_failed:
             diags.append(
@@ -85,7 +90,7 @@ def diagnose_config_combinations(
             )
 
     # 3) min_days_to_expiry enabled with contracts missing expiry metadata (R24).
-    min_expiry_days = _to_int(trade.get("min_days_to_expiry"), 0)
+    min_expiry_days = _to_int(effective_trade.get("min_days_to_expiry"), 0)
     if min_expiry_days > 0:
         missing_contracts: list[str] = []
         for sym in symbols:
@@ -110,7 +115,7 @@ def diagnose_config_combinations(
             )
 
     # 4) max_quote_age_seconds disabled (0).
-    max_quote_age = _to_decimal(trade.get("max_quote_age_seconds"), Decimal("0"))
+    max_quote_age = _to_decimal(effective_trade.get("max_quote_age_seconds"), Decimal("0"))
     if max_quote_age <= 0:
         diags.append(
             {

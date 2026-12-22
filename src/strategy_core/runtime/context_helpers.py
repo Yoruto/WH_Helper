@@ -197,6 +197,7 @@ _DEFAULT_TRADE_SETTINGS: dict[str, Any] = {
     "month_stop_days": 4,
     "max_symbols_enabled": False,
     "max_symbols_on": 4,
+    "limit_fallback_ratio": "0.01",
     "participate_auction": False,
     "no_open_after_open": False,
     "no_open_after_open_minutes": "5",
@@ -311,6 +312,7 @@ def _roll_day_if_needed(
     state["open_half_reached"] = False
     state["need_hyst"] = False
     state["hyst_armed"] = False
+    state["expiry_days_checked"] = None
     pending_cur = state.get("pending_order")
     has_open_pending = isinstance(pending_cur, dict) and str(pending_cur.get("effect") or "").upper() == "OPEN"
     if state.get("position") is None and not has_open_pending:

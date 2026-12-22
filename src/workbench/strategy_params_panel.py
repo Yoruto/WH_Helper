@@ -928,10 +928,24 @@ class StrategyParametersPanel(QWidget):
                 edit.setFocus()
                 edit.selectAll()
             return
-        self._baseline = dict(parsed)
-        self._refresh_dirty_state()
-        self.set_feedback("策略参数已保存并生效。")
+        # Keep baseline and dirty state intact until the caller confirms persistence succeeded (R25).
+        self.set_feedback("")
         self.save_requested.emit(parsed)
+
+    def mark_save_succeeded(
+        self,
+        saved_settings: dict[str, Any],
+        *,
+        message: str = "策略参数已保存并生效。",
+    ) -> None:
+        """Update baseline and clear dirty state only after persistence is confirmed."""
+        self.load_settings(saved_settings)
+        self.set_feedback(message, error=False)
+
+    def mark_save_failed(self, error_message: str) -> None:
+        """Keep existing baseline and user edits so the operator can retry after a save error."""
+        self._refresh_dirty_state()
+        self.set_feedback(error_message, error=True)
 
     def set_feedback(self, message: str, *, error: bool = False) -> None:
         self.feedback_label.setText(message)
