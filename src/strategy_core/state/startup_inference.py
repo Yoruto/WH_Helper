@@ -111,12 +111,18 @@ def summarize_today_trades(
     """Reduce confirmed daily broker trades without restoring a strategy position."""
     target = _normalize_contract(contract_id)
     exchange = target.partition(".")[0]
+    seen_trade_ids: set[str] = set()
     parsed: list[dict[str, Any]] = []
     for sequence, trd in enumerate(today_trades or ()):
         if _normalize_contract(trd.contract) != target:
             continue
         if _is_other_trading_day(trd.traded_at, trading_day):
             continue
+        trade_id = str(getattr(trd, "trade_id", "") or "").strip()
+        if trade_id:
+            if trade_id in seen_trade_ids:
+                continue
+            seen_trade_ids.add(trade_id)
         side = str(trd.side or "").upper()
         offset = str(trd.offset or "").upper()
         quantity = int(trd.quantity or 0)
@@ -130,10 +136,12 @@ def summarize_today_trades(
             continue
         if quantity <= 0 or price is None:
             continue
+        raw_order_id = str(trd.order_id or "").strip()
         parsed.append(
             {
                 "sequence": sequence,
-                "order_id": str(trd.order_id or "").strip() or f"seq-{sequence}",
+                "order_id": raw_order_id or f"seq-{sequence}",
+                "has_real_order_id": bool(raw_order_id),
                 "side": side,
                 "offset": offset,
                 "quantity": quantity,
@@ -156,6 +164,9 @@ def summarize_today_trades(
 
     profit_offset = Decimal(str(spec.get("profit_offset") or "0"))
     stop_offset = Decimal(str(spec.get("stop_offset") or "0"))
+
+    exit_groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+    exit_group_order: list[tuple[str, str, str]] = []
 
     for row in parsed:
         if row["offset"] == "OPEN":
@@ -198,7 +209,24 @@ def summarize_today_trades(
             active_open_identity[pos_dir] = None
         if matched_quantity <= 0:
             continue
-        average_move = matched_pnl / Decimal(matched_quantity)
+        # Group split fills belonging to the same real close order so one exit updates
+        # net_loss and stop_streak exactly once with quantity-weighted average move.
+        group_key = (
+            (pos_dir, row["offset"], row["order_id"])
+            if row["has_real_order_id"]
+            else (pos_dir, row["offset"], f"seq-{row['sequence']}")
+        )
+        grp = exit_groups.get(group_key)
+        if grp is None:
+            grp = {"matched_pnl": Decimal("0"), "matched_quantity": 0}
+            exit_groups[group_key] = grp
+            exit_group_order.append(group_key)
+        grp["matched_pnl"] += matched_pnl
+        grp["matched_quantity"] += matched_quantity
+
+    for group_key in exit_group_order:
+        grp = exit_groups[group_key]
+        average_move = grp["matched_pnl"] / Decimal(grp["matched_quantity"])
         net_loss -= average_move
         stop_streak = stop_streak + 1 if average_move < 0 else 0
         if profit_offset > 0 and average_move >= profit_offset and trade_settings.get("stop_day_on_profit", True):
@@ -260,6 +288,7 @@ def apply_startup_trade_inference(
     spec: dict[str, Any],
     trade_settings: dict[str, Any],
     trading_day: str | None,
+    allow_reverify_legacy: bool = False,
 ) -> str | None:
     """Hydrate missing daily loss/streak/day-stop facts once per trading day from complete trades.
 
@@ -267,19 +296,10 @@ def apply_startup_trade_inference(
     """
     if not trading_day:
         return None
-    if state.get("startup_inferred_day") == trading_day:
-        return None
     source_trades, source_kind = select_startup_trades(account)
-    if source_trades is None or source_kind is None:
-        return None
-
-    summary = summarize_today_trades(
-        contract_id=contract_id,
-        spec=spec,
-        trade_settings=trade_settings,
-        trading_day=trading_day,
-        today_trades=source_trades,
-    )
+    already_same_day = state.get("startup_inferred_day") == trading_day
+    prev_source = state.get("startup_inferred_source")
+    replacing_fallback = already_same_day and prev_source == "orders_fill_fallback" and source_kind == "trades"
 
     local_target_count = int(state.get("target_count") or 0)
     local_net_loss = Decimal(str(state.get("net_loss") or "0"))
@@ -294,10 +314,29 @@ def apply_startup_trade_inference(
         and not state.get("day_stop")
         and not local_fills_today
     )
+    reverifying_legacy = already_same_day and allow_reverify_legacy and prev_source is None and is_fresh_local
+    if already_same_day and not replacing_fallback and not reverifying_legacy:
+        return None
+    if source_trades is None or source_kind is None:
+        return None
+
+    summary = summarize_today_trades(
+        contract_id=contract_id,
+        spec=spec,
+        trade_settings=trade_settings,
+        trading_day=trading_day,
+        today_trades=source_trades,
+    )
+
+    # Empty 2411 fallback must not lock the trading day before real 2412 arrives.
+    if source_kind == "orders_fill_fallback" and int(summary["target_count"]) == 0:
+        return None
+
     local_missing_trades = int(summary["target_count"]) > local_target_count
 
     state["startup_inferred_day"] = trading_day
-    if not (is_fresh_local or local_missing_trades):
+    state["startup_inferred_source"] = source_kind
+    if not (is_fresh_local or local_missing_trades or replacing_fallback):
         return None
     if int(summary["target_count"]) == 0 and local_net_loss == 0 and local_stop_streak == 0:
         return None

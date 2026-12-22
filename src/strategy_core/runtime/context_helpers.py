@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any
 
 from contracts import AccountSnapshot, MarketQuote
@@ -108,11 +108,62 @@ def _canonical_policy_market(tick: dict[str, Any]) -> dict[str, Any]:
         "tick_size": _canon(tick.get("tick_size")),
         "lower_limit": _canon(tick.get("lower_limit")),
         "upper_limit": _canon(tick.get("upper_limit")),
-        "complete": True,
-        "fresh": True,
-        "is_trading": True,
-        "quality": "CONTIGUOUS",
+        "complete": bool(tick.get("complete", True)) if "complete" in tick else True,
+        "fresh": bool(tick.get("fresh", True)) if "fresh" in tick else True,
+        "is_trading": bool(tick.get("is_trading", True)) if "is_trading" in tick else True,
+        "quality": str(tick.get("quality")) if "quality" in tick and tick.get("quality") is not None else "CONTIGUOUS",
     }
+
+
+def _align_price_for_side(value: Any, tick_size: Any, side: str) -> str | None:
+    """Align a reference price to tick_size using Decimal (BUY down, SELL up)."""
+    if value is None or tick_size is None:
+        return None
+    try:
+        dec_val = Decimal(str(value))
+        dec_tick = Decimal(str(tick_size))
+    except Exception:
+        return None
+    if not dec_val.is_finite() or dec_val <= 0 or not dec_tick.is_finite() or dec_tick <= 0:
+        return None
+    rounding = ROUND_FLOOR if side == "BUY" else ROUND_CEILING
+    aligned = (dec_val / dec_tick).to_integral_value(rounding=rounding) * dec_tick
+    if aligned <= 0:
+        return None
+    return decimal_text(aligned)
+
+
+def _build_entry_price_contexts(
+    target: dict[str, Any],
+    *,
+    side: str,
+    tick: dict[str, Any],
+    wall_dt: datetime,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Build single-mode ``select_price`` contexts aligned with OnlineTrader controller.
+
+    Returns ``(target_mode, contexts, error_reason)``.
+    """
+    mode = str(target.get("mode") or "ACTIVE").upper()
+    if mode not in {"CAP", "PASSIVE"}:
+        return "ACTIVE", None, None
+
+    raw_context_at = target.get("context_at")
+    if raw_context_at is None:
+        return mode, None, "ENTRY_PRICE_CONTEXT_MISSING"
+    try:
+        context_ts = float(raw_context_at)
+    except (TypeError, ValueError):
+        return mode, None, "ENTRY_PRICE_CONTEXT_INVALID"
+    age_ms = max(0, int((wall_dt.timestamp() - context_ts) * 1000))
+
+    ref_key = "cap" if mode == "CAP" else "theory"
+    ctx_field = "cap" if mode == "CAP" else "level"
+    aligned_ref = _align_price_for_side(target.get(ref_key), tick.get("tick_size"), side)
+    if aligned_ref is None:
+        return mode, None, "ENTRY_PRICE_REF_INVALID"
+
+    return mode, {mode: {"side": side, "age_ms": age_ms, ctx_field: aligned_ref}}, None
 
 
 def _increment_daily_order_count(state: dict[str, Any], trading_day: str) -> None:
@@ -223,6 +274,7 @@ def _roll_day_if_needed(
     trading_day: str | None,
     *,
     allow_reset: bool = True,
+    is_live_roll: bool = False,
 ) -> None:
     if not allow_reset or not trading_day:
         return
@@ -245,8 +297,14 @@ def _roll_day_if_needed(
     state["continuation_stopped"] = False
     state["night_had_open_fill"] = False
     state["night_reference"] = None
-    # Process rolled live into a brand-new trading day; never backfill stale broker trades into it.
-    state["startup_inferred_day"] = trading_day
+    if is_live_roll:
+        # Process rolled live into a brand-new trading day; never backfill stale broker trades into it.
+        state["startup_inferred_day"] = trading_day
+        state["startup_inferred_source"] = "live_roll"
+    else:
+        # Cold start loading a previous day's state must still run today's startup inference.
+        state["startup_inferred_day"] = None
+        state["startup_inferred_source"] = None
     state["consecutive_rejects"] = 0
     state["reject_cooldown_until"] = None
     state["opening_observation_start"] = None

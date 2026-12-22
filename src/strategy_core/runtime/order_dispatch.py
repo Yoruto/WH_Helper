@@ -478,7 +478,7 @@ def _plan_close_offsets(
         None,
     )
     if pos_rec is None:
-        return [("CLOSE", close_lots)]
+        return []
 
     cycle_id = state.get("position_cycle_id")
     active_close_orders, reserved_total, reserved_today, _reserved_hist = _collect_active_close_orders(
@@ -488,8 +488,10 @@ def _plan_close_offsets(
         trading_day=trading_day,
         cycle_id=cycle_id,
     )
+    # close_lots is the gross reduction request (A - T) before deducting active reservations R.
+    uncovered_lots = max(0, int(close_lots) - reserved_total)
     available_total = max(0, int(pos_rec.total_qty) - reserved_total)
-    effective_close_lots = min(max(0, int(close_lots)), available_total)
+    effective_close_lots = min(uncovered_lots, available_total)
     if effective_close_lots <= 0:
         return []
 
@@ -534,7 +536,13 @@ def _plan_close_offsets(
             mapped.append((off, int(r["quantity"])))
         if mapped:
             return mapped
-        if "TARGET_COVERED_BY_PENDING" in (plan.get("routing_reasons") or []):
+        reasons = set(plan.get("routing_reasons") or [])
+        if reasons & {
+            "TARGET_COVERED_BY_PENDING",
+            "NATIVE_POSITION_CONFLICT",
+            "CLOSE_RESERVATION_CONFLICT",
+            "CLOSE_RESERVATION_UNKNOWN",
+        }:
             return []
         return _fallback_routes()
     except TraderError:
@@ -566,7 +574,12 @@ def _dispatch_close(
     store: StateStore | None = None,
     all_states: dict[str, dict[str, Any]] | None = None,
     check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    now_ts: float | None = None,
 ) -> tuple[list[OrderIntent], ExecutionResult | None]:
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+    if eff_now < reduce_cd_until:
+        return [], None
     side: Side = "SELL" if direction == "LONG" else "BUY"
     routes = _plan_close_offsets(
         state=state,

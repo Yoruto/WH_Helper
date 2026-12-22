@@ -42,6 +42,7 @@ from strategy_core.runtime.context_helpers import (
     _DEFAULT_SYMBOL_SPEC,
     _DEFAULT_TRADE_SETTINGS,
     _apply_reduce_stops,
+    _build_entry_price_contexts,
     _canonical_policy_market,
     _daily_orders_exhausted,
     _effective_settings,
@@ -301,6 +302,9 @@ def run_once(
     store: StateStore | None = None,
     all_states: dict[str, dict[str, Any]] | None = None,
     check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    is_live_roll: bool = False,
+    allow_reverify_legacy: bool = False,
+    clock: Callable[[], datetime] | None = None,
 ) -> tuple[dict[str, Any], ExecutionResult | None]:
     """Evaluate one market snapshot against Strategy Core and dispatch via TradingBridge."""
     eff_settings = _effective_settings(settings)
@@ -316,7 +320,7 @@ def run_once(
     in_break = session.is_break or (not session.from_calendar and is_in_trading_break(target_contract, wall_dt))
     can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
 
-    _roll_day_if_needed(state, session.trading_day, allow_reset=can_roll_day)
+    _roll_day_if_needed(state, session.trading_day, allow_reset=can_roll_day, is_live_roll=is_live_roll)
 
     if snapshot is not None:
         tick = snapshot_to_dsv_tick(snapshot, tick_size=eff_spec.get("tick_size"))
@@ -376,6 +380,7 @@ def run_once(
         spec=eff_spec,
         trade_settings=eff_settings,
         trading_day=reconcile_day,
+        allow_reverify_legacy=allow_reverify_legacy,
     )
     if infer_warning is not None:
         reconcile_warnings.append(infer_warning)
@@ -709,6 +714,42 @@ def run_once(
     if ext_cancel_outcome is not None:
         return ext_cancel_outcome
 
+    def _make_action_check(action: str) -> Callable[[], tuple[bool, str]] | None:
+        if eff_check_execution_allowed is None and clock is None:
+            return None
+
+        def _check() -> tuple[bool, str]:
+            if eff_check_execution_allowed is not None:
+                allowed, deny_reason = eff_check_execution_allowed()
+                if not allowed:
+                    return False, deny_reason
+            if clock is not None:
+                now_dt = clock().astimezone(_BEIJING)
+                cur_sess = resolve_session_window(target_contract, now_dt, calendar=calendar)
+                cur_break = cur_sess.is_break or (
+                    not cur_sess.from_calendar and is_in_trading_break(target_contract, now_dt)
+                )
+                if cur_break:
+                    return False, "TRADING_BREAK"
+                if cur_sess.session_close:
+                    try:
+                        close_dt = datetime.fromisoformat(cur_sess.session_close)
+                        if now_dt >= close_dt:
+                            return False, "SESSION_CLOSED"
+                    except ValueError:
+                        pass
+                if action == "OPEN" and cur_sess.from_calendar and cur_sess.calendar_status != "COMPLETE":
+                    return False, "CALENDAR_COVERAGE_UNKNOWN"
+            return True, ""
+
+        return _check
+
+    open_exec_check = _make_action_check("OPEN")
+    close_exec_check = _make_action_check("CLOSE")
+
+    exit_now_ts = wall_dt.timestamp()
+    reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+
     if state.get("position") is not None:
         prev_pos = state["position"]
         close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
@@ -718,6 +759,15 @@ def run_once(
             close_before_seconds=close_before,
         ):
             close_lots = position_actual_qty(prev_pos)
+            if exit_now_ts < reduce_cd_until:
+                return {
+                    "decision": {
+                        "reason": "SCHEDULED_CLOSE_COOLDOWN",
+                        "remaining": 0,
+                        "cooldown_until": reduce_cd_until,
+                    },
+                    "warnings": reconcile_warnings,
+                }, None
             if eff_check_execution_allowed is not None:
                 allowed, deny_reason = eff_check_execution_allowed()
                 if not allowed:
@@ -753,7 +803,8 @@ def run_once(
                     urgent=True,
                     store=store,
                     all_states=all_states,
-                    check_execution_allowed=eff_check_execution_allowed,
+                    check_execution_allowed=close_exec_check,
+                    now_ts=exit_now_ts,
                 )
                 if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
                     reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
@@ -799,6 +850,16 @@ def run_once(
                 position_actual_qty(updated_pos) if remaining == 0 else max(0, int(prev_target) - int(remaining))
             )
             if close_lots > 0:
+                if exit_now_ts < reduce_cd_until:
+                    return {
+                        "decision": {
+                            "reason": "EXIT_TTL_COOLDOWN",
+                            "blocked_action": selected_exit.get("reason"),
+                            "remaining": int(remaining),
+                            "cooldown_until": reduce_cd_until,
+                        },
+                        "warnings": reconcile_warnings,
+                    }, None
                 if eff_check_execution_allowed is not None:
                     allowed, deny_reason = eff_check_execution_allowed()
                     if not allowed:
@@ -821,7 +882,8 @@ def run_once(
                     urgent=str(selected_exit.get("reason") or "") in _URGENT_CLOSE_REASONS,
                     store=store,
                     all_states=all_states,
-                    check_execution_allowed=eff_check_execution_allowed,
+                    check_execution_allowed=close_exec_check,
+                    now_ts=exit_now_ts,
                 )
                 if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
                     reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
@@ -836,7 +898,16 @@ def run_once(
         ):
             retry_cooldown = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
             last_retry = float(state.get("last_exit_retry_at") or 0.0)
-            now_ts = time.time()
+            now_ts = exit_now_ts
+            if now_ts < reduce_cd_until:
+                return {
+                    "decision": {
+                        "reason": "EXIT_RETRY_TTL_COOLDOWN",
+                        "remaining": int(updated_pos["exit_target"]),
+                        "cooldown_until": reduce_cd_until,
+                    },
+                    "warnings": reconcile_warnings,
+                }, None
             if retry_cooldown > 0 and (now_ts - last_retry) < retry_cooldown:
                 return {
                     "decision": {
@@ -870,7 +941,8 @@ def run_once(
                 urgent=True,
                 store=store,
                 all_states=all_states,
-                check_execution_allowed=eff_check_execution_allowed,
+                check_execution_allowed=close_exec_check,
+                now_ts=exit_now_ts,
             )
             if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
                 reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
@@ -896,14 +968,14 @@ def run_once(
                     None,
                 )
                 if opp_pos is not None:
+                    gross_lots = int(opp_pos.total_qty)
                     reserved = active_close_reserved_qty(account, target_contract, opp_pos.direction)
-                    closable_lots = max(0, int(opp_pos.total_qty) - reserved)
-                    now_ts = wall_dt.timestamp()
-                    reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+                    uncovered_lots = max(0, gross_lots - reserved)
+                    now_ts = exit_now_ts
                     last_conv = float(state.get("last_converge_retry_at") or 0.0)
                     conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
                     if (
-                        closable_lots > 0
+                        uncovered_lots > 0
                         and now_ts >= reduce_cd_until
                         and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd)
                     ):
@@ -913,7 +985,7 @@ def run_once(
                             state=state,
                             contract_id=target_contract,
                             direction=opp_pos.direction,
-                            close_lots=closable_lots,
+                            close_lots=gross_lots,
                             trading_day=session.trading_day,
                             account=account,
                             tick=tick,
@@ -921,7 +993,8 @@ def run_once(
                             urgent=True,
                             store=store,
                             all_states=all_states,
-                            check_execution_allowed=eff_check_execution_allowed,
+                            check_execution_allowed=close_exec_check,
+                            now_ts=exit_now_ts,
                         )
                         if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
                             reconcile_warnings.append(
@@ -931,7 +1004,7 @@ def run_once(
                             "decision": {
                                 "reason": "CONVERGE_EXCESS_POS",
                                 "direction": opp_pos.direction,
-                                "lots": closable_lots,
+                                "lots": uncovered_lots,
                             },
                             "intent": conv_intents[-1] if conv_intents else None,
                             "intents": conv_intents,
@@ -947,13 +1020,12 @@ def run_once(
                     and not active_open_orders_for_contract(account, target_contract)
                 ):
                     reserved_same = active_close_reserved_qty(account, target_contract, updated_pos["direction"])
-                    closable_same = max(0, excess_same_dir - reserved_same)
-                    now_ts = wall_dt.timestamp()
-                    reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+                    uncovered_same = max(0, excess_same_dir - reserved_same)
+                    now_ts = exit_now_ts
                     last_conv = float(state.get("last_converge_retry_at") or 0.0)
                     conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
                     if (
-                        closable_same > 0
+                        uncovered_same > 0
                         and now_ts >= reduce_cd_until
                         and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd)
                     ):
@@ -964,7 +1036,7 @@ def run_once(
                             state=state,
                             contract_id=target_contract,
                             direction=updated_pos["direction"],
-                            close_lots=closable_same,
+                            close_lots=excess_same_dir,
                             trading_day=session.trading_day,
                             account=account,
                             tick=tick,
@@ -972,7 +1044,8 @@ def run_once(
                             urgent=True,
                             store=store,
                             all_states=all_states,
-                            check_execution_allowed=eff_check_execution_allowed,
+                            check_execution_allowed=close_exec_check,
+                            now_ts=exit_now_ts,
                         )
                         if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
                             reconcile_warnings.append(
@@ -982,7 +1055,7 @@ def run_once(
                             "decision": {
                                 "reason": "CONVERGE_EXCESS_POS",
                                 "direction": updated_pos["direction"],
-                                "lots": closable_same,
+                                "lots": uncovered_same,
                                 "excess_kind": "SAME_DIR",
                             },
                             "intent": conv_intents[-1] if conv_intents else None,
@@ -1014,14 +1087,14 @@ def run_once(
                 None,
             )
             if excess_pos is not None:
+                gross_lots = int(excess_pos.total_qty)
                 reserved = active_close_reserved_qty(account, target_contract, excess_pos.direction)
-                closable_lots = max(0, int(excess_pos.total_qty) - reserved)
-                now_ts = wall_dt.timestamp()
-                reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+                uncovered_lots = max(0, gross_lots - reserved)
+                now_ts = exit_now_ts
                 last_conv = float(state.get("last_converge_retry_at") or 0.0)
                 conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
                 if (
-                    closable_lots > 0
+                    uncovered_lots > 0
                     and now_ts >= reduce_cd_until
                     and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd)
                 ):
@@ -1031,7 +1104,7 @@ def run_once(
                         state=state,
                         contract_id=target_contract,
                         direction=excess_pos.direction,
-                        close_lots=closable_lots,
+                        close_lots=gross_lots,
                         trading_day=session.trading_day,
                         account=account,
                         tick=tick,
@@ -1039,7 +1112,8 @@ def run_once(
                         urgent=True,
                         store=store,
                         all_states=all_states,
-                        check_execution_allowed=eff_check_execution_allowed,
+                        check_execution_allowed=close_exec_check,
+                        now_ts=exit_now_ts,
                     )
                     if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
                         reconcile_warnings.append(f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}")
@@ -1047,7 +1121,7 @@ def run_once(
                         "decision": {
                             "reason": "CONVERGE_EXCESS_POS",
                             "direction": excess_pos.direction,
-                            "lots": closable_lots,
+                            "lots": uncovered_lots,
                         },
                         "intent": conv_intents[-1] if conv_intents else None,
                         "intents": conv_intents,
@@ -1178,6 +1252,59 @@ def run_once(
                     }
                 }, None
         target = decision["target"]
+        side: Side = "BUY" if target["direction"] == "LONG" else "SELL"
+        policy_market = _canonical_policy_market(tick)
+        target_mode, price_contexts, ctx_error = _build_entry_price_contexts(
+            target,
+            side=side,
+            tick=tick,
+            wall_dt=wall_dt,
+        )
+        if ctx_error is not None:
+            return {
+                "decision": {
+                    "reason": f"ENTRY_PRICE_BLOCKED:{ctx_error}",
+                    "blocked_action": decision.get("reason"),
+                    "mode": target_mode,
+                },
+                "warnings": reconcile_warnings,
+            }, None
+
+        price_proposal = select_price(side, policy_market, contexts=price_contexts)
+        if target_mode in {"CAP", "PASSIVE"} and price_proposal.get("mode") != target_mode:
+            return {
+                "decision": {
+                    "reason": "ENTRY_PRICE_CONTEXT_EXPIRED",
+                    "blocked_action": decision.get("reason"),
+                    "mode": target_mode,
+                },
+                "price_proposal": price_proposal,
+                "warnings": reconcile_warnings,
+            }, None
+
+        if not bool(price_proposal.get("allowed")):
+            return {
+                "decision": {
+                    "reason": "ENTRY_PRICE_BLOCKED",
+                    "blocked_action": decision.get("reason"),
+                    "mode": price_proposal.get("mode"),
+                    "price_reasons": list(price_proposal.get("reasons") or []),
+                },
+                "price_proposal": price_proposal,
+                "warnings": reconcile_warnings,
+            }, None
+
+        if open_exec_check is not None:
+            allowed, deny_reason = open_exec_check()
+            if not allowed:
+                return {
+                    "decision": {
+                        "reason": f"EXECUTION_STOPPED:{deny_reason}",
+                        "blocked_action": decision.get("reason"),
+                        "warnings": reconcile_warnings,
+                    }
+                }, None
+
         is_dry = bool(getattr(bridge, "dry_run", False))
         prev_last_order_ms = state.get("last_order_ms")
         prev_last_order_dir = state.get("last_order_direction")
@@ -1187,15 +1314,8 @@ def run_once(
             state["last_order_direction"] = target["direction"]
             state["target_count"] = int(state.get("target_count", 0)) + 1
 
-        side: Side = "BUY" if target["direction"] == "LONG" else "SELL"
-        policy_market = _canonical_policy_market(tick)
-        price_proposal = select_price(side, policy_market)
-
-        # Prefer explicit LIMIT at CTP live opponent price whenever available;
-        # avoids WH6 terminal "盘面没有对手价！" rejects when switching contracts quickly.
-        use_limit = bool(price_proposal.get("allowed"))
-        price_type: PriceType = "LIMIT" if use_limit else "OPPONENT"
-        price = price_proposal.get("price") if price_type == "LIMIT" else None
+        price_type: PriceType = "LIMIT"
+        price = price_proposal.get("price")
 
         intent = OrderIntent(
             contract=target_contract,
@@ -1217,7 +1337,7 @@ def run_once(
             is_night=is_night,
             store=store,
             all_states=all_states,
-            check_execution_allowed=eff_check_execution_allowed,
+            check_execution_allowed=open_exec_check,
         )
         if res.raw_details and res.raw_details.get("persist_save_error"):
             reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
@@ -1273,6 +1393,9 @@ class MultiSymbolRunner:
         self._account_sync_failures: int = 0
         self._account_sync_next_retry_mono: float = 0.0
         self._last_account_sync_error: str | None = None
+        # In-memory only: distinguish cold-start vs live cross-day rolls per contract.
+        self._seen_live_day_by_symbol: dict[str, str] = {}
+        self._startup_verified_by_symbol: set[str] = set()
         self._settings_lock = threading.Lock()
         self._pending_settings: dict[str, Any] | None = None
         self.client: MarketFeed = market_feed or create_ctp_market_client(
@@ -1646,7 +1769,7 @@ class MultiSymbolRunner:
             if is_orders_complete(account) and account.orders is not None
             else set()
         )
-        startup_trades, _startup_kind = select_startup_trades(account)
+        startup_trades, startup_kind = select_startup_trades(account)
         trade_contracts = (
             {t.contract.strip().upper() for t in startup_trades if t.contract} if startup_trades is not None else set()
         )
@@ -1654,11 +1777,29 @@ class MultiSymbolRunner:
         for cid, st in self.state_by_symbol.items():
             norm_cid = cid.strip().upper()
             session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+            calendar_unknown = session.from_calendar and session.calendar_status != "COMPLETE"
+            in_break = session.is_break or (not session.from_calendar and is_in_trading_break(cid, wall_dt))
+            can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
+            prev_live_day = self._seen_live_day_by_symbol.get(cid)
+            is_live_roll = bool(can_roll_day and prev_live_day and session.trading_day > prev_live_day)
+            _roll_day_if_needed(st, session.trading_day, allow_reset=can_roll_day, is_live_roll=is_live_roll)
+            if can_roll_day and session.trading_day:
+                self._seen_live_day_by_symbol[cid] = session.trading_day
             reconcile_day = st.get("trading_day") or session.trading_day
+            replacing_fallback = (
+                startup_kind == "trades"
+                and st.get("startup_inferred_day") == reconcile_day
+                and st.get("startup_inferred_source") == "orders_fill_fallback"
+            )
+            needs_legacy_check = (
+                cid not in self._startup_verified_by_symbol
+                and st.get("startup_inferred_day") == reconcile_day
+                and st.get("startup_inferred_source") is None
+            )
             needs_startup_infer = (
                 startup_trades is not None
-                and st.get("startup_inferred_day") != reconcile_day
                 and norm_cid in trade_contracts
+                and (st.get("startup_inferred_day") != reconcile_day or replacing_fallback or needs_legacy_check)
             )
             if (
                 st.get("pending_order") is None
@@ -1685,7 +1826,10 @@ class MultiSymbolRunner:
                     spec=_effective_spec(spec),
                     trade_settings=eff_settings,
                     trading_day=reconcile_day,
+                    allow_reverify_legacy=needs_legacy_check,
                 )
+                if startup_kind == "trades":
+                    self._startup_verified_by_symbol.add(cid)
                 if infer_warning is not None:
                     warns.append(infer_warning)
                     _apply_reduce_stops(st, cid, reconcile_day, _effective_spec(spec), eff_settings, self.calendar)
@@ -1805,7 +1949,19 @@ class MultiSymbolRunner:
                 has_same_dir_excess = isinstance(pos_cur, dict) and position_actual_qty(
                     pos_cur
                 ) > position_target_max_qty(pos_cur)
-                if has_excess or has_unmatched_open or has_same_dir_excess:
+                pos_changed_or_confirming = False
+                if isinstance(pos_cur, dict):
+                    same_dir_qty = sum(
+                        int(p.total_qty)
+                        for p in account.positions
+                        if p.contract.strip().upper() == norm_cid and p.direction == exp_dir
+                    )
+                    pos_changed_or_confirming = (
+                        same_dir_qty != position_actual_qty(pos_cur)
+                        or same_dir_qty != position_target_max_qty(pos_cur)
+                        or int(st.get("same_dir_excess_confirm_count") or 0) > 0
+                    )
+                if has_excess or has_unmatched_open or has_same_dir_excess or pos_changed_or_confirming:
                     due_contracts.append(cid)
         if not snapped_contracts and not urgent_close_contracts and not due_contracts:
             return []
@@ -1874,6 +2030,12 @@ class MultiSymbolRunner:
             had_uncertain_pending = self._is_pending_uncertain(st.get("pending_order"))
             agg = self.aggregators[cid]
             session = resolve_session_window(cid, wall_dt, calendar=self.calendar)
+            calendar_unknown = session.from_calendar and session.calendar_status != "COMPLETE"
+            in_break = session.is_break or (not session.from_calendar and is_in_trading_break(cid, wall_dt))
+            can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
+            prev_live_day = self._seen_live_day_by_symbol.get(cid)
+            is_live_roll = bool(can_roll_day and prev_live_day and session.trading_day > prev_live_day)
+            allow_reverify_legacy = cid not in self._startup_verified_by_symbol
             last_snap = self._last_snapshots.get(cid)
             outcome, exec_res = run_once(
                 state=st,
@@ -1897,7 +2059,13 @@ class MultiSymbolRunner:
                 store=self.store,
                 all_states=self.state_by_symbol,
                 check_execution_allowed=self.check_execution_allowed,
+                is_live_roll=is_live_roll,
+                allow_reverify_legacy=allow_reverify_legacy,
             )
+            if can_roll_day and session.trading_day:
+                self._seen_live_day_by_symbol[cid] = session.trading_day
+            if st.get("startup_inferred_source") in {"trades", "live_roll"}:
+                self._startup_verified_by_symbol.add(cid)
             _attach_sync_err(outcome)
             if had_uncertain_pending and not self._is_pending_uncertain(st.get("pending_order")):
                 resolved_contracts.append(cid)
@@ -1951,6 +2119,14 @@ class MultiSymbolRunner:
                 wall_dt,
                 calendar=self.calendar,
             )
+            calendar_unknown = session.from_calendar and session.calendar_status != "COMPLETE"
+            in_break = session.is_break or (
+                not session.from_calendar and is_in_trading_break(snap.contract_id, wall_dt)
+            )
+            can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
+            prev_live_day = self._seen_live_day_by_symbol.get(snap.contract_id)
+            is_live_roll = bool(can_roll_day and prev_live_day and session.trading_day > prev_live_day)
+            allow_reverify_legacy = snap.contract_id not in self._startup_verified_by_symbol
             frame = {"wall_time": wall_dt.isoformat()}
             outcome, exec_res = run_once(
                 state=st,
@@ -1976,7 +2152,13 @@ class MultiSymbolRunner:
                 store=self.store,
                 all_states=self.state_by_symbol,
                 check_execution_allowed=self.check_execution_allowed,
+                is_live_roll=is_live_roll,
+                allow_reverify_legacy=allow_reverify_legacy,
             )
+            if can_roll_day and session.trading_day:
+                self._seen_live_day_by_symbol[snap.contract_id] = session.trading_day
+            if st.get("startup_inferred_source") in {"trades", "live_roll"}:
+                self._startup_verified_by_symbol.add(snap.contract_id)
             _attach_sync_err(outcome)
             if had_uncertain_pending and not self._is_pending_uncertain(st.get("pending_order")):
                 resolved_contracts.append(snap.contract_id)
