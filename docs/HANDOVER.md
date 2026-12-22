@@ -16,6 +16,7 @@
 | 任务 | 业务合同与工作入口 |
 | --- | --- |
 | 设计方案与模块边界 | [架构](architecture.md) · [开发规范](../AGENTS.md) |
+| v0.3.1 修复计划（待实现） | [实施顺序与范围](v0.3.1/README.md) · [交易执行](v0.3.1/M1-runtime.md) · [账户与配置](v0.3.1/M2-recovery.md) · [验收](v0.3.1/M3-acceptance.md) |
 | 运行时、自动连接、心跳与恢复 | [运行时](runtime.md) · [自动运行能力重建方案](v0.1/automatic-runtime-recovery.md) |
 | WH6 UI 分步恢复与现场控件 | [Bridge 自恢复](v0.1/bridge-recovery.md) · [WH6 操作手册](wh6-operation-manual.md) · [UI 空间树](wh6-ui-tree.md) |
 | DSV 策略规则与 OnlineTrader 对齐 | [策略](strategy.md) |

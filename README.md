@@ -57,6 +57,7 @@ python -X utf8 release/build_portable.py --tag v0.3.0
 | 文档 | 核心职责 |
 | --- | --- |
 | [HANDOVER.md](docs/HANDOVER.md) | 启动入口、任务导航、未决事项与版本核实 |
+| [v0.3.1 开发实施计划](docs/v0.3.1/README.md) | 待实现的交易执行、账户协调、配置修复及回归验收 |
 | [AGENTS.md](AGENTS.md) | AI 与工程师开发规范、安全红线、授权门禁与交付约束 |
 | [architecture.md](docs/architecture.md) | 系统分层、执行路径（`wh6` / `mock`）、完整模块边界地图 |
 | [runtime.md](docs/runtime.md) | 自动连接/心跳/恢复、三类操作超时、`UNKNOWN` 自动协调、Runner 主循环与风险控制 |
