@@ -1,4 +1,4 @@
-"""CLI runner for CTP market feed + pluggable TradingBridge (live execution by default)."""
+"""CLI runner for CTP market feed + pluggable TradingBridge (read-only dry_run by default)."""
 
 from __future__ import annotations
 
@@ -38,12 +38,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--broker-id", default=None, help="覆盖 CTP BrokerID")
     parser.add_argument("--contract", default=None, help="单合约观察模式，如 CFFEX.IF2612")
     parser.add_argument("--seconds", type=float, default=30.0, help="运行时长（秒），0 表示持续运行直至 Ctrl+C")
-    parser.add_argument("--live-sim", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--live-sim",
+        action="store_true",
+        help="显式授权向模拟终端执行报撤单（默认只读 dry_run=True，不发单）",
+    )
     args = parser.parse_args(argv)
 
     loaded = load_app_config(args.config, symbols_override=args.symbols)
     cfg = loaded.config
     bridge_name = str(args.bridge or cfg.get("bridge", "wh6")).strip().lower()
+    dry_run = not bool(args.live_sim)
+    mode_label = "DRY_RUN" if dry_run else "LIVE"
     state_path = resolve_bridge_state_path(cfg, bridge_name, base=loaded.base_dir)
     calendar, cal_diag, cal_failed = load_trading_calendar(cfg, loaded.config_path, base_dir=loaded.base_dir)
     print(f"[CALENDAR] {cal_diag}", flush=True)
@@ -55,10 +61,17 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print(f"[DIAG:{diag['level'].upper()}:{diag['code']}] {diag['message']}", flush=True)
     if not args.contract:
-        print(
-            "[WARN] 不带 --contract 的 CLI 模式默认 dry_run=False（可向模拟终端发单）；请确认已获授权。",
-            flush=True,
-        )
+        if dry_run:
+            print(
+                "[INFO] CLI 默认只读模式 (dry_run=True)：仅查询账户与评估信号，不向终端报撤单；"
+                "如需模拟发单请显式传入 --live-sim。",
+                flush=True,
+            )
+        else:
+            print(
+                "[WARN] 已显式启用 --live-sim (dry_run=False)：可向模拟终端执行报撤单，请确认已获授权。",
+                flush=True,
+            )
 
     instance_lock = InstanceLock(state_path)
     wh6_terminal_lock: InstanceLock | None = (
@@ -79,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
 
     bridge = None
     try:
-        bridge = create_bridge(bridge_name, cfg, pid=args.pid, dry_run=False, base_dir=loaded.base_dir)
+        bridge = create_bridge(bridge_name, cfg, pid=args.pid, dry_run=dry_run, base_dir=loaded.base_dir)
         status = bridge.connect()
         acct = bridge.get_account()
         check_fn = getattr(bridge, "check_account_connection", None)
@@ -106,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[BRIDGE] name={status.bridge_name} account={status.account_id} "
             f"account_state={acct_report.state.value if acct_report else 'CONNECTED'} "
-            f"Equity={acct.equity} Available={acct.available} Mode=LIVE",
+            f"Equity={acct.equity} Available={acct.available} Mode={mode_label}",
             flush=True,
         )
 

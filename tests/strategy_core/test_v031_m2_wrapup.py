@@ -152,6 +152,53 @@ class V031M2WrapupTests(unittest.TestCase):
             verify_lock.acquire()
             verify_lock.release()
 
+    def test_cli_defaults_to_dry_run_and_requires_live_sim_flag(self) -> None:
+        cli = _load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "mock_state.json"
+            cfg_path = Path(tmp) / "runtime.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "bridge": "mock",
+                        "state_file": str(state_path),
+                        "trade": {"max_daily_orders": 20},
+                        "symbols": [
+                            {
+                                "contract_id": "SHFE.ru2705",
+                                "tick_size": "5",
+                                "multiplier": "10",
+                                "open_offset": "160",
+                                "stop_offset": "40",
+                                "profit_offset": "145",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            seen_dry_run: list[bool] = []
+
+            class _StopBridge:
+                def connect(self):
+                    raise RuntimeError("stop-after-create")
+
+                def disconnect(self):
+                    return True
+
+            def _fake_create(*_args, **kwargs):
+                seen_dry_run.append(bool(kwargs.get("dry_run")))
+                return _StopBridge()
+
+            with patch.object(cli, "create_bridge", side_effect=_fake_create):
+                with self.assertRaises(RuntimeError):
+                    cli.main(["--config", str(cfg_path), "--bridge", "mock", "--seconds", "0.1"])
+                with self.assertRaises(RuntimeError):
+                    cli.main(["--config", str(cfg_path), "--bridge", "mock", "--live-sim", "--seconds", "0.1"])
+
+            self.assertEqual(seen_dry_run, [True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

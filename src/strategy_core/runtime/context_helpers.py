@@ -198,7 +198,7 @@ _DEFAULT_TRADE_SETTINGS: dict[str, Any] = {
     "max_symbols_enabled": False,
     "max_symbols_on": 4,
     "participate_auction": False,
-    "no_open_after_open": True,
+    "no_open_after_open": False,
     "no_open_after_open_minutes": "5",
     "no_open_before_close_minutes": "10",
     "close_before_seconds": 90,

@@ -15,7 +15,7 @@
   "max_symbols_on": 4,
   "limit_fallback_ratio": "0.01",
   "participate_auction": false,
-  "no_open_after_open": true,
+  "no_open_after_open": false,
   "no_open_after_open_minutes": "5",
   "no_open_before_close_minutes": "10",
   "close_before_seconds": 90,

@@ -408,7 +408,10 @@ class StrategyParametersPanel(QWidget):
                     "账户风险度上限",
                     "ratio",
                     card,
-                    tooltip="全账户风险度（保证金占用 ÷ 动态权益）达到该比例时禁止新开仓（如 0.85 = 85%）",
+                    tooltip=(
+                        "仅自动算量（下单手数 = 0）时生效：全账户风险度（保证金占用 ÷ 动态权益）达到该比例时禁止新开仓"
+                        "（如 0.85 = 85%）。固定手数不套用该上限，仅受可用资金、每手保证金与单次开仓最大手数约束"
+                    ),
                 ),
                 self._make_input(
                     "total_margin_cap",

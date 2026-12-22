@@ -42,7 +42,7 @@ def diagnose_config_combinations(
 
     # 1) Continuation/chase window completely shadowed by opening wait without exemption (R23).
     no_open_after = bool(trade.get("no_open_after_open", True))
-    exempt_cont = bool(trade.get("allow_continuation_during_open_wait", False))
+    exempt_cont = bool(trade.get("continuation_ignore_no_open", False))
     wait_min = _to_decimal(trade.get("no_open_after_open_minutes"), Decimal("5"))
     chase_min = _to_decimal(trade.get("chase_window_minutes"), Decimal("1"))
     if no_open_after and not exempt_cont and chase_min > 0 and wait_min >= chase_min:

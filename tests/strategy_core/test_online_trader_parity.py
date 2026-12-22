@@ -291,7 +291,7 @@ class OnlineTraderParityTests(unittest.TestCase):
             "stop_day_on_trailing": True,
             "stop_day_on_profit": True,
             "no_chase_after_act": True,
-            "no_open_after_open": True,
+            "no_open_after_open": False,
             "geometry_filter_enabled": True,
             "first_minute_jump_block_enabled": True,
             "first_minute_hysteresis_enabled": True,
