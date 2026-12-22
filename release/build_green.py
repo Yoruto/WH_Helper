@@ -626,7 +626,7 @@ def build_green(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default=f"v{APP_VERSION}", help="发布版本标记，如 v0.3.0")
+    parser.add_argument("--tag", default=f"v{APP_VERSION}", help="发布版本标记，如 v0.4.0")
     parser.add_argument(
         "--without-credentials",
         action="store_true",

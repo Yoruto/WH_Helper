@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wh-helper"
-version = "0.3.0"
+version = "0.4.0"
 description = "Bridge-pluggable DSV strategy core, WH6 simulation terminal adapter, and desktop workbench"
 requires-python = ">=3.11"
 dependencies = []

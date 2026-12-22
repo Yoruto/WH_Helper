@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 DEFAULT_RUNTIME_CONFIG_REL = Path("config") / "runtime.json"
 LEGACY_SINGLE_CONFIG_REL = Path("config") / "symbols_sim.json"
 DEFAULT_WH6_STATE_FILE = ".local/wh6-bridge/state.json"

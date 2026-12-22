@@ -221,7 +221,7 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
 
         pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["version"], APP_VERSION)
-        self.assertEqual(APP_VERSION, "0.3.0")
+        self.assertEqual(APP_VERSION, "0.4.0")
         self.assertEqual(resolve_app_path("config/runtime.json"), (_REPO_ROOT / "config" / "runtime.json").resolve())
 
     def test_verify_runtime_output_file_and_none_stdout_fallback(self) -> None:
