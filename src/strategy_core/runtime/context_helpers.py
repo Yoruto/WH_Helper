@@ -36,7 +36,7 @@ def build_market_context(
     entry_close: str | None = None,
     liquidation_at: str | None = None,
     pending_margin: str = "0",
-    symbol_margin: str = "0",
+    symbol_margin: str | None = "0",
     wall_reads: dict[str, str] | None = None,
     morning_open_price: str | None = None,
     days_to_expiry: int | None = None,
@@ -101,6 +101,25 @@ def _canonical_policy_market(tick: dict[str, Any]) -> dict[str, Any]:
             d = (d / Decimal(str(ts))).to_integral_value() * Decimal(str(ts))
         return decimal_text(d)
 
+    raw_quality = tick.get("quality")
+    reject_reason = tick.get("reject_reason")
+    if reject_reason or raw_quality == "INVALID":
+        policy_quality = "INVALID"
+        policy_complete = False
+    elif raw_quality is None or str(raw_quality) in {"VALID", "CONTIGUOUS"}:
+        policy_quality = "CONTIGUOUS"
+        policy_complete = bool(tick.get("complete", True)) if "complete" in tick else True
+    else:
+        policy_quality = str(raw_quality)
+        policy_complete = bool(tick.get("complete", False)) if "complete" in tick else False
+
+    if "fresh" in tick:
+        policy_fresh = bool(tick.get("fresh"))
+    elif "native_time" in tick and tick.get("native_time") is None:
+        policy_fresh = False
+    else:
+        policy_fresh = True
+
     return {
         "last": _canon(tick.get("last")),
         "bid1": _canon(tick.get("bid1")),
@@ -108,10 +127,10 @@ def _canonical_policy_market(tick: dict[str, Any]) -> dict[str, Any]:
         "tick_size": _canon(tick.get("tick_size")),
         "lower_limit": _canon(tick.get("lower_limit")),
         "upper_limit": _canon(tick.get("upper_limit")),
-        "complete": bool(tick.get("complete", True)) if "complete" in tick else True,
-        "fresh": bool(tick.get("fresh", True)) if "fresh" in tick else True,
+        "complete": policy_complete,
+        "fresh": policy_fresh,
         "is_trading": bool(tick.get("is_trading", True)) if "is_trading" in tick else True,
-        "quality": str(tick.get("quality")) if "quality" in tick and tick.get("quality") is not None else "CONTIGUOUS",
+        "quality": policy_quality,
     }
 
 
@@ -328,6 +347,8 @@ def _update_night_reference(
 ) -> None:
     open_dt = datetime.fromisoformat(eff_open)
     if is_night_session(open_dt):
+        if tick.get("quality") == "INVALID" or tick.get("reject_reason"):
+            return
         native_time = tick.get("native_time")
         if not native_time:
             return

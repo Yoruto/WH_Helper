@@ -8,6 +8,12 @@ import re
 from types import MappingProxyType
 from typing import Iterable, Sequence
 
+from contracts.instruments import (
+    PRODUCT_SPECS,
+    estimate_contract_expiry_date,
+    validate_iso_expiry_date,
+)
+
 CHINA_TIME = timezone(timedelta(hours=8))
 
 EXCHANGE_LABELS = MappingProxyType(
@@ -141,91 +147,7 @@ _EXTRA_ALIASES = (
     ("CFFEX", "TL", "30年国债", "30年期国债"),
 )
 
-# Standard exchange tick_size and contract multiplier defaults: (tick_size, multiplier)
-PRODUCT_SPECS: MappingProxyType[str, tuple[str, str]] = MappingProxyType(
-    {
-        # SHFE
-        "SHFE.cu": ("10", "5"),
-        "SHFE.al": ("5", "5"),
-        "SHFE.zn": ("5", "5"),
-        "SHFE.pb": ("5", "5"),
-        "SHFE.ni": ("10", "1"),
-        "SHFE.sn": ("10", "1"),
-        "SHFE.au": ("0.02", "1000"),
-        "SHFE.ag": ("1", "15"),
-        "SHFE.rb": ("1", "10"),
-        "SHFE.hc": ("1", "10"),
-        "SHFE.bu": ("1", "10"),
-        "SHFE.fu": ("1", "10"),
-        "SHFE.ru": ("5", "10"),
-        "SHFE.sp": ("2", "10"),
-        "SHFE.ss": ("5", "5"),
-        "SHFE.ao": ("1", "20"),
-        "SHFE.br": ("5", "5"),
-        "SHFE.wr": ("1", "10"),
-        # DCE
-        "DCE.a": ("1", "10"),
-        "DCE.b": ("1", "10"),
-        "DCE.m": ("1", "10"),
-        "DCE.y": ("2", "10"),
-        "DCE.p": ("2", "10"),
-        "DCE.c": ("1", "10"),
-        "DCE.cs": ("1", "10"),
-        "DCE.jd": ("1", "10"),
-        "DCE.lh": ("5", "16"),
-        "DCE.l": ("1", "5"),
-        "DCE.v": ("1", "5"),
-        "DCE.pp": ("1", "5"),
-        "DCE.eg": ("1", "10"),
-        "DCE.eb": ("1", "5"),
-        "DCE.pg": ("1", "20"),
-        "DCE.j": ("0.5", "100"),
-        "DCE.jm": ("0.5", "60"),
-        "DCE.i": ("0.5", "100"),
-        "DCE.lg": ("0.5", "90"),
-        "DCE.rr": ("1", "10"),
-        # CZCE
-        "CZCE.TA": ("2", "5"),
-        "CZCE.OI": ("1", "10"),
-        "CZCE.SR": ("1", "10"),
-        "CZCE.CF": ("5", "5"),
-        "CZCE.CY": ("5", "5"),
-        "CZCE.MA": ("1", "10"),
-        "CZCE.FG": ("1", "20"),
-        "CZCE.SA": ("1", "20"),
-        "CZCE.ZC": ("0.2", "100"),
-        "CZCE.RM": ("1", "10"),
-        "CZCE.AP": ("1", "10"),
-        "CZCE.CJ": ("5", "5"),
-        "CZCE.PK": ("2", "5"),
-        "CZCE.SF": ("2", "5"),
-        "CZCE.SM": ("2", "5"),
-        "CZCE.UR": ("1", "20"),
-        "CZCE.PF": ("2", "5"),
-        "CZCE.SH": ("1", "30"),
-        "CZCE.PX": ("2", "5"),
-        "CZCE.PR": ("2", "15"),
-        # CFFEX
-        "CFFEX.IF": ("0.2", "300"),
-        "CFFEX.IH": ("0.2", "300"),
-        "CFFEX.IC": ("0.2", "200"),
-        "CFFEX.IM": ("0.2", "200"),
-        "CFFEX.T": ("0.005", "10000"),
-        "CFFEX.TF": ("0.005", "10000"),
-        "CFFEX.TS": ("0.002", "20000"),
-        "CFFEX.TL": ("0.01", "10000"),
-        # INE
-        "INE.sc": ("0.1", "1000"),
-        "INE.nr": ("5", "10"),
-        "INE.lu": ("1", "10"),
-        "INE.bc": ("10", "5"),
-        "INE.ec": ("0.1", "50"),
-        # GFEX
-        "GFEX.si": ("5", "5"),
-        "GFEX.lc": ("20", "1"),
-        "GFEX.ps": ("5", "3"),
-    }
-)
+# Standard exchange tick_size and contract multiplier defaults are shared from contracts.instruments.PRODUCT_SPECS.
 
 _ALL_GROUPS = _GROUPS + _EXTENDED_GROUPS
 EXCHANGES = frozenset(row[0] for row in _ALL_GROUPS)
@@ -476,6 +398,12 @@ def default_tick_and_multiplier(code: str) -> tuple[str, str] | None:
     if parsed is None:
         return None
     return PRODUCT_SPECS.get(parsed.product_key)
+
+
+def default_expiry_date(code: str, *, today: date | None = None) -> str | None:
+    """Return exchange-rule last trading day (YYYY-MM-DD) for a contract code, or None if unknown."""
+    expiry, _source = estimate_contract_expiry_date(code, today=today)
+    return expiry
 
 
 def default_active_catalog(*, today: date | None = None) -> tuple[str, ...]:

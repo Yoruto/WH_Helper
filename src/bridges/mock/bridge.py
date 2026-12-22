@@ -76,6 +76,9 @@ class MockBridge:
         today_qty: int = 0,
         yesterday_qty: int = 0,
         avg_price: Decimal | str | None = None,
+        available_qty: int | None = None,
+        today_available_qty: int | None = None,
+        margin: Decimal | str | None = None,
     ) -> None:
         """Seed an initial position directly for test setup."""
         total = today_qty + yesterday_qty
@@ -90,6 +93,9 @@ class MockBridge:
             yesterday_qty=yesterday_qty,
             total_qty=total,
             avg_price=Decimal(str(avg_price)) if avg_price is not None else None,
+            available_qty=total if available_qty is None else available_qty,
+            today_available_qty=today_qty if today_available_qty is None else today_available_qty,
+            margin=Decimal(str(margin)) if margin is not None else None,
         )
 
     def connect(self) -> BridgeStatus:
@@ -212,7 +218,43 @@ class MockBridge:
 
     def get_positions(self) -> list[Position]:
         self._require_connected()
-        return list(self._positions.values())
+        result: list[Position] = []
+        for pos in self._positions.values():
+            reserved_total = 0
+            reserved_today = 0
+            for o in self._orders.values():
+                if o.contract.strip().upper() != pos.contract.strip().upper():
+                    continue
+                if o.offset == "OPEN" or is_terminal_order_status(o.status):
+                    continue
+                close_dir: PositionDirection = "LONG" if o.side == "SELL" else "SHORT"
+                if close_dir != pos.direction:
+                    continue
+                rem = max(0, o.quantity - o.filled_quantity - (o.canceled_quantity or 0))
+                reserved_total += rem
+                if o.offset == "CLOSE_TODAY":
+                    reserved_today += rem
+            base_avail = pos.total_qty if pos.available_qty is None else pos.available_qty
+            base_today_avail = pos.today_qty if pos.today_available_qty is None else pos.today_available_qty
+            eff_avail = max(0, min(pos.total_qty, base_avail) - reserved_total)
+            eff_today_avail = max(0, min(pos.today_qty, base_today_avail, eff_avail) - reserved_today)
+            if eff_avail == pos.available_qty and eff_today_avail == pos.today_available_qty:
+                result.append(pos)
+            else:
+                result.append(
+                    Position(
+                        contract=pos.contract,
+                        direction=pos.direction,
+                        today_qty=pos.today_qty,
+                        yesterday_qty=pos.yesterday_qty,
+                        total_qty=pos.total_qty,
+                        avg_price=pos.avg_price,
+                        available_qty=eff_avail,
+                        today_available_qty=eff_today_avail,
+                        margin=pos.margin,
+                    )
+                )
+        return result
 
     def get_orders(self) -> list[Order]:
         self._require_connected()
@@ -289,6 +331,8 @@ class MockBridge:
             status=OrderStatus.SUBMITTED,
             submitted_at=now_iso,
             raw_status="已报",
+            canceled_quantity=0,
+            cancelable_quantity=intent.quantity,
         )
         self._orders[order_id] = order
 
@@ -350,6 +394,8 @@ class MockBridge:
             status=new_status,
             submitted_at=order.submitted_at,
             raw_status=raw_status,
+            canceled_quantity=order.canceled_quantity or 0,
+            cancelable_quantity=max(0, order.quantity - new_filled - (order.canceled_quantity or 0)),
         )
         self._orders[order_id] = updated
 
@@ -389,6 +435,8 @@ class MockBridge:
                     yesterday_qty=0,
                     total_qty=qty,
                     avg_price=price,
+                    available_qty=qty,
+                    today_available_qty=qty,
                 )
             else:
                 new_today = prev.today_qty + qty
@@ -400,6 +448,9 @@ class MockBridge:
                     yesterday_qty=prev.yesterday_qty,
                     total_qty=new_total,
                     avg_price=price,
+                    available_qty=new_total,
+                    today_available_qty=new_today,
+                    margin=prev.margin,
                 )
             return
 
@@ -432,6 +483,9 @@ class MockBridge:
                 yesterday_qty=yesterday,
                 total_qty=total,
                 avg_price=prev.avg_price,
+                available_qty=total,
+                today_available_qty=today,
+                margin=prev.margin,
             )
 
     def cancel_order(self, order_id: str) -> ExecutionResult:
@@ -481,6 +535,8 @@ class MockBridge:
             status=OrderStatus.CANCELED,
             submitted_at=order.submitted_at,
             raw_status="已撤",
+            canceled_quantity=max(0, order.quantity - order.filled_quantity),
+            cancelable_quantity=0,
         )
         self._orders[order_id] = canceled
         return ExecutionResult(

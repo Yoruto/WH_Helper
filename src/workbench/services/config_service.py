@@ -25,6 +25,7 @@ from contracts import (
 from strategy_core.runtime import default_symbol_spec, resolve_contract_id
 from strategy_core.state import StateStore
 from workbench.factory import extract_wh6_contract_map
+from workbench.instrument_identity import default_expiry_date, validate_iso_expiry_date
 from workbench.services.models import ActionLevel, ActionResult
 
 
@@ -343,6 +344,12 @@ class WorkbenchConfigService:
         normalized.setdefault("enabled", True)
         for k, v in default_symbol_spec().items():
             normalized.setdefault(k, v)
+        if not validate_iso_expiry_date(normalized.get("expiry_date")):
+            auto_exp = default_expiry_date(cid)
+            if auto_exp:
+                normalized["expiry_date"] = auto_exp
+            else:
+                normalized.pop("expiry_date", None)
         self.symbols.append(normalized)
         self.save_symbols(bridge=bridge)
         return ActionResult(
@@ -372,6 +379,7 @@ class WorkbenchConfigService:
         idx = next((i for i, s in enumerate(self.symbols) if resolve_contract_id(s) == contract_id), None)
         if idx is None:
             return ActionResult(ok=False, level=ActionLevel.WARN, message=f"未找到合约: {contract_id}")
+        old_spec = self.symbols[idx]
         normalized = dict(updated_spec)
         new_cid = resolve_contract_id(normalized)
         if new_cid != contract_id:
@@ -395,6 +403,14 @@ class WorkbenchConfigService:
                 or normalized.get("wh6_code") == contract_id.split(".", 1)[-1]
             ):
                 normalized["wh6_code"] = new_cid.split(".", 1)[-1]
+            old_exp = str(old_spec.get("expiry_date") or "").strip()
+            cur_exp = str(normalized.get("expiry_date") or "").strip()
+            if not cur_exp or cur_exp == old_exp:
+                auto_exp = default_expiry_date(new_cid)
+                if auto_exp:
+                    normalized["expiry_date"] = auto_exp
+                else:
+                    normalized.pop("expiry_date", None)
         self.symbols[idx] = normalized
         self.save_symbols(bridge=bridge)
         msg = (
@@ -533,6 +549,11 @@ class WorkbenchConfigService:
         updated["contract_id"] = target_contract_id
         updated["wh6_code"] = target_contract_id.split(".", 1)[-1]
         updated.pop("code_new", None)
+        auto_exp = default_expiry_date(target_contract_id)
+        if auto_exp:
+            updated["expiry_date"] = auto_exp
+        else:
+            updated.pop("expiry_date", None)
         self.symbols[idx] = updated
         self.save_symbols(bridge=bridge)
         msg = f"已完成换月: {contract_id} -> {target_contract_id}"

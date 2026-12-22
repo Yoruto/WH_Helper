@@ -11,7 +11,7 @@
 Workbench (PySide6, src/workbench/)
   ├── app.py / factory.py                 ──► 壳层装配、引擎启停、配置热加载与弹窗/告警呈现
   ├── view_state.py / reasons.py          ──► 纯状态投影（无 Qt 依赖）：4 类用户状态与原因文案
-  ├── instrument_identity.py              ──► 合约代码标准化、品种元数据、交割月校验
+  ├── instrument_identity.py              ──► 合约代码标准化、品种元数据、交割月与到期日校验
   ├── services/                           ──► account_service / config_service / engine_controller /
   │                                           params_schema / symbol_io (CSV+XLSX, 无 Qt 依赖)
   └── views/                              ──► 纯渲染视图（header_bar / workspace_view / orders_view /
@@ -57,7 +57,7 @@ Bridges (src/bridges/)
 
 | 模块领域 | 核心源码入口 | 负责职责 (`owns`) | 禁止越权 (`must_not_own`) |
 | --- | --- | --- | --- |
-| **跨层协议与路径锚定** | [contracts/bridge.py](../src/contracts/bridge.py)、[contracts/models.py](../src/contracts/models.py)、[contracts/market.py](../src/contracts/market.py)、[contracts/paths.py](../src/contracts/paths.py) | `TradingBridge` 抽象、标准快照/委托/持仓模型、`app_root()` / `bundle_root()` 与拆分配置原子读写 | 依赖 Qt、Win32/UIA 或 CTP 原生库 |
+| **跨层协议与路径锚定** | [contracts/bridge.py](../src/contracts/bridge.py)、[contracts/models.py](../src/contracts/models.py)、[contracts/instruments.py](../src/contracts/instruments.py)、[contracts/market.py](../src/contracts/market.py)、[contracts/paths.py](../src/contracts/paths.py) | `TradingBridge` 抽象、标准快照/委托/持仓/成交模型、共享合约规格与节假日到期日规则、`app_root()` / `bundle_root()` 与拆分配置原子读写 | 依赖 Qt、Win32/UIA 或 CTP 原生库 |
 | **DSV 策略规则（纯逻辑）** | `src/strategy_core/dsv/`（`entry_rules.py`、`sizing_rules.py`、`price_rules.py`、`protection_rules.py`、`transition.py`、`business_statistics.py`）、`src/strategy_core/domain/` | 信号评估、手数计算、价格规则、保护状态机、日内业务统计 | 访问 UI、Win32、文件 I/O、bridge 实现 |
 | **执行风控与调度** | `src/strategy_core/execution/`（`order_risk.py`、`close_routes.py`、`policy.py`、`types.py`）、`src/strategy_core/scheduling/`（`calendar.py`、`sessions.py`） | 风险校验、平仓路由、交易时段与日历判定 | 直接操控终端控件或绕过 Runner 发单 |
 | **策略运行时与状态** | `src/strategy_core/runtime/`（`runner.py`、`bars.py`）、`src/strategy_core/state/`（`reconcile.py`、`store.py`） | 多合约主循环、K 线聚合、`UNKNOWN` 自动协调、`StateStore` 单写者原子持久化 | 依赖文华 UI 控件、以空表推断未发送 |

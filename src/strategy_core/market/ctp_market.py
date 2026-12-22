@@ -620,10 +620,9 @@ class SubprocessCtpMarketClient:
                     return
                 self._recv_seq += 1
                 seq = self._recv_seq
-            raw_mono = msg.get("received_mono_ns")
-            first_obs_mono_ns = (
-                int(raw_mono) if isinstance(raw_mono, int) and not isinstance(raw_mono, bool) else parent_mono_ns
-            )
+            # Anchor received_mono_ns to the parent process monotonic clock so parent-side
+            # queue latency (owner_consumed_mono_ns - received_mono_ns) shares one clock domain.
+            first_obs_mono_ns = int(parent_mono_ns)
             snap = normalize_ctp_depth(
                 raw,
                 contract_id=contract_id,

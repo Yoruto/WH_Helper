@@ -172,6 +172,8 @@ def _morning_gap_check(state, frame, market, local_start, direction, theory, ope
 
 def continuation_entry(state, frame, market, spec, settings, *, active_symbols, open_symbols):
     tick, night = market["tick"], state.get("night_reference")
+    if tick.get("quality") == "INVALID" or tick.get("reject_reason") or not tick.get("native_time"):
+        return None
     if (
         not settings["continuation_entry"]
         or state.get("continuation_attempted")
@@ -253,6 +255,10 @@ def continuation_entry(state, frame, market, spec, settings, *, active_symbols, 
 def ordinary_entry(state, frame, market, spec, settings, *, active_symbols, open_symbols, allow_algo_split=False):
     """Evaluate ordinary entry and report the outcome and any consumed bar."""
     tick = market["tick"]
+    if tick.get("quality") == "INVALID" or tick.get("reject_reason"):
+        return {"reason": "QUOTE_INVALID"}
+    if not tick.get("native_time"):
+        return {"reason": "QUOTE_SOURCE_TIME_MISSING"}
     last, high, low = (price_value(tick.get(key)) for key in ("last", "day_high", "day_low"))
     if None in (last, high, low):
         return {"reason": "QUOTE_UNAVAILABLE"}

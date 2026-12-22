@@ -35,7 +35,7 @@ from strategy_core.runtime.context_helpers import (
 )
 from strategy_core.scheduling import TradingCalendar
 from strategy_core.state import StateStore, apply_order_fill_to_state
-from strategy_core.state.reconcile import record_open_reject
+from strategy_core.state.reconcile import order_remaining_qty, record_open_reject
 
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -499,10 +499,10 @@ def _collect_active_close_orders(
         if pos_dir != exp_dir:
             continue
         orig_qty = int(o.quantity or 0)
-        filled_qty = int(o.filled_quantity or 0)
-        remaining = max(0, orig_qty - filled_qty)
+        remaining = order_remaining_qty(o)
         if remaining <= 0:
             continue
+        effective_filled_for_routes = max(0, orig_qty - remaining)
         is_today = o.offset == "CLOSE_TODAY"
         reserved_total += remaining
         if is_today:
@@ -513,8 +513,8 @@ def _collect_active_close_orders(
             "contract_id": contract_id,
             "direction": direction,
             "original_qty": orig_qty,
-            "filled_qty": filled_qty,
-            "reported_fill_qty": filled_qty,
+            "filled_qty": effective_filled_for_routes,
+            "reported_fill_qty": effective_filled_for_routes,
             "terminal_confirmed": False,
             "send_state": SendState.UNKNOWN.value if o.status == OrderStatus.UNKNOWN else SendState.NATIVE_SEEN.value,
             "trading_day": trading_day,
@@ -556,15 +556,41 @@ def _plan_close_offsets(
         cycle_id=cycle_id,
     )
     # close_lots is the gross reduction request (A - T) before deducting active reservations R.
+    # Broker available_qty already reflects broker-frozen active close orders, so apply it as
+    # an independent cap without double-subtracting reserved_total.
     uncovered_lots = max(0, int(close_lots) - reserved_total)
     available_total = max(0, int(pos_rec.total_qty) - reserved_total)
+    broker_available = max(0, int(pos_rec.available_qty)) if pos_rec.available_qty is not None else None
+    broker_today_available = (
+        max(0, int(pos_rec.today_available_qty)) if pos_rec.today_available_qty is not None else None
+    )
     effective_close_lots = min(uncovered_lots, available_total)
+    if broker_available is not None:
+        effective_close_lots = min(effective_close_lots, broker_available)
     if effective_close_lots <= 0:
         return []
+
+    def _cap_routes(routes: list[tuple[Offset, int]]) -> list[tuple[Offset, int]]:
+        remaining_cap = effective_close_lots
+        today_cap = broker_today_available
+        capped: list[tuple[Offset, int]] = []
+        for off, qty in routes:
+            if remaining_cap <= 0 or qty <= 0:
+                continue
+            take = min(qty, remaining_cap)
+            if off == "CLOSE_TODAY" and today_cap is not None:
+                take = min(take, today_cap)
+                today_cap -= take
+            if take > 0:
+                capped.append((off, take))
+                remaining_cap -= take
+        return capped
 
     def _fallback_routes() -> list[tuple[Offset, int]]:
         if contract_id.split(".")[0].upper() in {"SHFE", "INE"} and pos_rec.today_qty > 0:
             today_avail = max(0, int(pos_rec.today_qty) - reserved_today)
+            if broker_today_available is not None:
+                today_avail = min(today_avail, broker_today_available)
             take_today = min(effective_close_lots, today_avail)
             routes: list[tuple[Offset, int]] = []
             if take_today > 0:
@@ -602,7 +628,7 @@ def _plan_close_offsets(
             off: Offset = "CLOSE_TODAY" if r["native_offset"] == "CLOSETODAY" else "CLOSE"
             mapped.append((off, int(r["quantity"])))
         if mapped:
-            return mapped
+            return _cap_routes(mapped)
         reasons = set(plan.get("routing_reasons") or [])
         if reasons & {
             "TARGET_COVERED_BY_PENDING",

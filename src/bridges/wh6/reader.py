@@ -31,6 +31,8 @@ _BEIJING = timezone(timedelta(hours=8))
 
 _UIA_LOCAL = threading.local()
 _UI_MAP: WH6UIMap | None = None
+_UPPER_TAB_X_CACHE: dict[tuple[int, int, str], int] = {}
+_UPPER_TAB_CTRL_ID = 1516
 
 
 def _get_ui_map() -> WH6UIMap:
@@ -427,14 +429,107 @@ def ensure_orders_filter_all(
     return verified_mode, verified_mode == "ALL"
 
 
+def _find_upper_tab_hwnd(acct_hwnd: int, expected_pid: int) -> int | None:
+    """Locate the WH6 account window's CCustomTabCtrl (aid=1516) verified to belong to expected_pid."""
+    found: list[int] = []
+
+    def _cb(ch: int, _extra: Any) -> bool:
+        try:
+            if win32gui.GetDlgCtrlID(ch) != _UPPER_TAB_CTRL_ID:
+                return True
+            if not win32gui.IsWindowVisible(ch):
+                return True
+            _tid, ch_pid = win32process.GetWindowThreadProcessId(ch)
+            if ch_pid != expected_pid:
+                return True
+            found.append(ch)
+            return False
+        except Exception:
+            return True
+
+    try:
+        win32gui.EnumChildWindows(acct_hwnd, _cb, None)
+    except Exception:
+        return None
+    return found[0] if found else None
+
+
+def _send_bg_tab_click(tab_hwnd: int, cx: int, cy: int) -> None:
+    """Send a background WM_LBUTTONDOWN/UP directly to CCustomTabCtrl without stealing focus or cursor."""
+    lparam = win32api.MAKELONG(int(cx), int(cy))
+    win32gui.SendMessage(tab_hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
+    time.sleep(0.03)
+    win32gui.SendMessage(tab_hwnd, win32con.WM_LBUTTONUP, 0, lparam)
+
+
+def _switch_upper_tab_bg(
+    uia: Any,
+    client: Any,
+    acct_hwnd: int,
+    pid: int,
+    target: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Background-switch WH6 account upper tab (aid=1516) to 'TRADES' (2412) or 'POSITIONS' (2410)."""
+    tab_hwnd = _find_upper_tab_hwnd(acct_hwnd, pid)
+    if not tab_hwnd:
+        return False, None
+    try:
+        left, top, right, bottom = win32gui.GetWindowRect(tab_hwnd)
+    except Exception:
+        return False, None
+    width = right - left
+    height = bottom - top
+    if width < 80 or height < 10:
+        return False, None
+    cy = max(1, height // 2)
+    cache_key = (width, height, target)
+    candidates: list[int] = []
+    cached = _UPPER_TAB_X_CACHE.get(cache_key)
+    if cached is not None:
+        candidates.append(cached)
+    if target == "TRADES":
+        raw_xs = (round(height * 3.5), round(height * 4.2), 85, 105, 70, 125)
+    else:
+        raw_xs = (min(30, max(10, round(height * 1.25))), 20, 40)
+    for x in raw_xs:
+        clamped = max(4, min(width - 4, int(x)))
+        if clamped not in candidates:
+            candidates.append(clamped)
+
+    for cx in candidates:
+        try:
+            _send_bg_tab_click(tab_hwnd, cx, cy)
+            time.sleep(0.18)
+            cache = _build_cache_request(uia, client)
+            root_el = client.ElementFromHandleBuildCache(acct_hwnd, cache)
+            if root_el.CachedProcessId != pid:
+                continue
+            parsed = _walk_account_tree(uia, root_el, pid)
+            if target == "TRADES" and parsed.get("trades_complete"):
+                _UPPER_TAB_X_CACHE[cache_key] = cx
+                return True, parsed
+            if target == "POSITIONS" and parsed.get("positions_complete"):
+                _UPPER_TAB_X_CACHE[cache_key] = cx
+                return True, parsed
+        except (comtypes.COMError, OSError):
+            continue
+    return False, None
+
+
 def read_account_snapshot(
     pid: int | None = None,
     *,
     account_hwnd: int | None = None,
     expected_account: str | None = None,
     auto_recover_window: bool = True,
+    include_trades: bool = False,
 ) -> AccountSnapshot:
-    """Read current funds, contract, positions, orders, and trades from a verified WH6 simulation terminal."""
+    """Read current funds, contract, positions, orders, and trades from a verified WH6 simulation terminal.
+
+    When ``include_trades=True``, performs a background-only Win32 click on ``CCustomTabCtrl (aid=1516)``
+    to read 2412 (trades) and immediately restores 2410 (positions) without stealing foreground focus or
+    moving the mouse cursor. Default ``include_trades=False`` never switches tabs.
+    """
     info = verify_simulation_process(pid, expected_account=expected_account)
     live_caption = read_window_text(info.main_hwnd) or info.caption
     funds = parse_main_caption_funds(live_caption)
@@ -481,6 +576,30 @@ def read_account_snapshot(
                         break
                     continue
                 break
+
+        if include_trades and acct_hwnd and not bool(win32gui.IsIconic(acct_hwnd)):
+            if parsed.get("positions_complete") and not parsed.get("trades_complete"):
+                try:
+                    ok_trd, trd_parsed = _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "TRADES")
+                    if ok_trd and trd_parsed is not None:
+                        parsed["trades"] = trd_parsed["trades"]
+                        parsed["trades_complete"] = True
+                finally:
+                    # Always restore the account window back to 2410 (持仓) for subsequent fast reads.
+                    restored, _ = _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "POSITIONS")
+                    if not restored:
+                        _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "POSITIONS")
+            elif parsed.get("trades_complete") and not parsed.get("positions_complete"):
+                ok_pos, pos_parsed = _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "POSITIONS")
+                if ok_pos and pos_parsed is not None:
+                    parsed["positions"] = pos_parsed["positions"]
+                    parsed["positions_complete"] = True
+                    if pos_parsed.get("orders_complete") and not parsed.get("orders_complete"):
+                        parsed["orders"] = pos_parsed["orders"]
+                        parsed["orders_complete"] = True
+                        parsed["orders_hwnd"] = pos_parsed.get("orders_hwnd")
+                    if pos_parsed.get("current_contract") and not parsed.get("current_contract"):
+                        parsed["current_contract"] = pos_parsed["current_contract"]
 
     return AccountSnapshot(
         captured_at=datetime.now(_BEIJING).isoformat(timespec="milliseconds"),

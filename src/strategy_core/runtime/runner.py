@@ -98,6 +98,7 @@ from strategy_core.state.reconcile import (
     is_positions_complete,
     is_trades_complete,
     normalize_position_quantities,
+    order_remaining_qty,
     position_actual_qty,
     position_target_max_qty,
     record_open_reject,
@@ -282,6 +283,43 @@ def _auto_cancel_unmatched_open_orders(
     }, res
 
 
+def _resolve_symbol_margin(account: AccountSnapshot, contract_id: str) -> str | None:
+    """Resolve per-contract occupied margin from Position.margin facts (never fabricating 0 when unknown on WH6)."""
+    if not is_positions_complete(account) or account.positions is None:
+        return "0"
+    norm_cid = contract_id.strip().upper()
+    matched = [p for p in account.positions if p.contract.strip().upper() == norm_cid and int(p.total_qty) > 0]
+    if not matched:
+        return "0"
+    if all(p.margin is not None for p in matched):
+        total = sum((max(Decimal("0"), p.margin) for p in matched if p.margin is not None), Decimal("0"))
+        return decimal_text(total)
+    extra = account.extra if isinstance(account.extra, dict) else {}
+    if str(extra.get("source") or "").strip().lower() == "wh6_reader" or extra.get("margin_source") in {
+        "POSITIONS_TABLE",
+        "TOTAL_OCCUPIED_ONLY",
+    }:
+        return None
+    return "0"
+
+
+def _resolve_margin_per_lot(spec: dict[str, Any], account: AccountSnapshot, contract_id: str) -> str | None:
+    """Resolve explicit per-lot margin from symbol spec or account extra without fabricating estimates."""
+    raw_spec = spec.get("margin_per_lot")
+    if raw_spec is not None and str(raw_spec).strip():
+        return str(raw_spec).strip()
+    extra = account.extra if isinstance(account.extra, dict) else {}
+    extra_map = extra.get("margin_per_lot")
+    if isinstance(extra_map, dict):
+        if contract_id in extra_map and extra_map[contract_id] is not None:
+            return str(extra_map[contract_id]).strip()
+        norm_cid = contract_id.strip().upper()
+        for k, v in extra_map.items():
+            if str(k).strip().upper() == norm_cid and v is not None:
+                return str(v).strip()
+    return None
+
+
 def run_once(
     *,
     state: dict[str, Any],
@@ -301,7 +339,8 @@ def run_once(
     active_symbols: int = 1,
     open_symbols: int | None = None,
     pending_margin: str = "0",
-    symbol_margin: str = "0",
+    symbol_margin: str | None = "0",
+    margin_per_lot: str | None = None,
     allow_entry: bool = True,
     allow_convergence: bool = False,
     block_entry_reason: str | None = None,
@@ -330,6 +369,8 @@ def run_once(
 
     if snapshot is not None:
         tick = snapshot_to_dsv_tick(snapshot, tick_size=eff_spec.get("tick_size"))
+        if tick.get("owner_consumed_mono_ns") is None:
+            tick["owner_consumed_mono_ns"] = time.monotonic_ns()
     else:
         tick = {
             "instrument": target_contract,
@@ -345,10 +386,9 @@ def run_once(
         }
     if not tick.get("candle_id"):
         tick["candle_id"] = candle_id or wall_dt.astimezone(_BEIJING).strftime("%Y-%m-%d %H:%M")
-    if not tick.get("native_time"):
-        tick["native_time"] = wall_dt.isoformat()
+    is_invalid_quote = bool(tick.get("quality") == "INVALID" or tick.get("reject_reason"))
 
-    if snapshot is not None and allow_entry and not in_break and not calendar_unknown:
+    if snapshot is not None and not is_invalid_quote and allow_entry and not in_break and not calendar_unknown:
         _update_night_reference(state, tick, eff_open, eff_close, trading_day=session.trading_day)
 
     eff_wall_reads = (
@@ -356,12 +396,16 @@ def run_once(
         if "wall_reads" in frame and isinstance(frame["wall_reads"], dict)
         else {"opening_observation": wall_dt.isoformat()}
     )
+    eff_margin_per_lot = (
+        margin_per_lot if margin_per_lot is not None else _resolve_margin_per_lot(eff_spec, account, target_contract)
+    )
     market = build_market_context(
         account,
         tick,
         session_open=eff_open,
         session_close=eff_close,
         multiplier=eff_multiplier,
+        margin_per_lot=eff_margin_per_lot,
         opening_session=session.is_opening_session,
         entry_close=eff_close,
         liquidation_at=eff_close if session.force_close_at_end else None,
@@ -538,7 +582,7 @@ def run_once(
                 if in_scheduled_close_window(session, wall_dt, close_before_seconds=close_before_partial):
                     force_cancel_open_for_exit = True
                     exit_trigger_reason = "SCHEDULED_CLOSE"
-                else:
+                elif not is_invalid_quote:
                     updated_partial, partial_events = protect(cur_pos_partial, tick, eff_settings, eff_spec)
                     state["position"] = updated_partial
                     selected_partial_exit = _apply_protect_event_side_effects(
@@ -564,10 +608,29 @@ def run_once(
                             else "EXIT_RETRY"
                         )
 
+            acct_pending_order = (
+                next((o for o in (account.orders or []) if (o.order_id or "").strip() == order_id), None)
+                if order_id
+                else None
+            )
+            broker_zero_cancelable = (
+                acct_pending_order is not None
+                and not is_terminal_order_status(acct_pending_order.status)
+                and acct_pending_order.cancelable_quantity == 0
+            )
             if (
                 order_id
                 and (age_sec >= ttl_sec or force_cancel_open_for_exit)
                 and can_cancel
+                and broker_zero_cancelable
+            ):
+                reconcile_warnings.append(f"CANCEL_SKIPPED_ZERO_CANCELABLE:{order_id}")
+
+            if (
+                order_id
+                and (age_sec >= ttl_sec or force_cancel_open_for_exit)
+                and can_cancel
+                and not broker_zero_cancelable
                 and attempts < MAX_CANCEL_ATTEMPTS
                 and (time.time() - last_cancel) >= CANCEL_RETRY_INTERVAL_SECONDS
             ):
@@ -886,8 +949,11 @@ def run_once(
         prev_target = (
             prev_actual_qty if prev_pos.get("exit_target") is None else min(prev_actual_qty, prev_pos["exit_target"])
         )
-        updated_pos, events = protect(prev_pos, tick, eff_settings, eff_spec)
-        state["position"] = updated_pos
+        if is_invalid_quote:
+            updated_pos, events = prev_pos, []
+        else:
+            updated_pos, events = protect(prev_pos, tick, eff_settings, eff_spec)
+            state["position"] = updated_pos
         selected_exit = _apply_protect_event_side_effects(
             state=state,
             updated_pos=updated_pos,
@@ -1838,7 +1904,7 @@ class MultiSymbolRunner:
         for o in account.orders or []:
             if o.offset != "OPEN" or is_terminal_order_status(o.status):
                 continue
-            rem_qty = max(0, int(o.quantity or 0) - int(o.filled_quantity or 0))
+            rem_qty = order_remaining_qty(o)
             if rem_qty <= 0:
                 continue
             o_oid = (o.order_id or "").strip()
@@ -1943,14 +2009,18 @@ class MultiSymbolRunner:
         *,
         force: bool = False,
         require_all_orders: bool = False,
+        require_trades: bool = False,
     ) -> tuple[AccountSnapshot, str | None]:
         """Fetch account snapshot with bounded backoff on transient errors, never forging fresh completeness."""
         if not force and now_mono < self._account_sync_next_retry_mono:
             return self._make_stale_account_snapshot(self._last_valid_account), self._last_account_sync_error
         try:
             full_fetch = getattr(self.bridge, "get_full_orders_account", None)
+            trades_fetch = getattr(self.bridge, "get_full_account_with_trades", None)
             if require_all_orders and callable(full_fetch):
                 snap = full_fetch(ensure_all=True)
+            elif require_trades and callable(trades_fetch):
+                snap = trades_fetch(force=False)
             else:
                 snap = self.bridge.get_account()
                 if callable(full_fetch) and not is_orders_scope_all(snap) and self._needs_full_orders_scope(snap):
@@ -1972,10 +2042,16 @@ class MultiSymbolRunner:
     def reconcile_now(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """Immediately query account snapshot and reconcile active, pending, or broker-occupied symbols."""
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+        needs_all_orders = self._needs_full_orders_scope()
+        needs_trades = any(
+            isinstance(st, dict) and st.get("startup_inferred_source") not in {"trades", "live_roll"}
+            for st in self.state_by_symbol.values()
+        )
         account, acct_err = self._fetch_account_safe(
             time.monotonic(),
             force=True,
-            require_all_orders=self._needs_full_orders_scope(),
+            require_all_orders=needs_all_orders,
+            require_trades=needs_trades and not needs_all_orders,
         )
         resolved_contracts: list[str] = []
         events: list[dict[str, Any]] = []
@@ -1988,9 +2064,7 @@ class MultiSymbolRunner:
             {
                 o.contract.strip().upper()
                 for o in account.orders
-                if o.offset == "OPEN"
-                and not is_terminal_order_status(o.status)
-                and max(0, int(o.quantity or 0) - int(o.filled_quantity or 0)) > 0
+                if o.offset == "OPEN" and not is_terminal_order_status(o.status) and order_remaining_qty(o) > 0
             }
             if is_orders_complete(account) and account.orders is not None
             else set()
@@ -2354,11 +2428,13 @@ class MultiSymbolRunner:
             spec = self.symbols_by_contract.get(snap.contract_id)
             if spec is None:
                 return
-            self._last_snapshots[snap.contract_id] = snap
+            snap_valid = getattr(snap, "quality", "VALID") != "INVALID" and not getattr(snap, "reject_reason", None)
             agg = self.aggregators[snap.contract_id]
-            if snap.last and snap.source_time_utc:
-                dt = datetime.fromisoformat(snap.source_time_utc.replace("Z", "+00:00")).astimezone(_BEIJING)
-                agg.update(float(snap.last), dt)
+            if snap_valid:
+                self._last_snapshots[snap.contract_id] = snap
+                if snap.last and snap.source_time_utc:
+                    dt = datetime.fromisoformat(snap.source_time_utc.replace("Z", "+00:00")).astimezone(_BEIJING)
+                    agg.update(float(snap.last), dt)
             st = self.state_by_symbol[snap.contract_id]
             had_uncertain_pending = self._is_pending_uncertain(st.get("pending_order"))
             is_risk_increasing_candidate = st.get("position") is None and st.get("pending_order") is None
@@ -2417,6 +2493,7 @@ class MultiSymbolRunner:
                 active_symbols=active_count,
                 open_symbols=effective_open_symbols,
                 pending_margin=decimal_text(extra_pending_margin),
+                symbol_margin=_resolve_symbol_margin(account, snap.contract_id),
                 allow_entry=allow_this_entry,
                 allow_convergence=True,
                 block_entry_reason=block_reason,

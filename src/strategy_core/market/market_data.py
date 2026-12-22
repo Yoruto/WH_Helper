@@ -8,11 +8,12 @@ directly into ``runtime.json`` without changing the section parser or schema.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 
@@ -24,6 +25,47 @@ _MAX_CONFIG_BYTES = 131_072
 FEED_MODES = frozenset({"TQ_ONLY", "DUAL_OBSERVE"})
 CTP_ISOLATION_MODES = frozenset({"SUBPROCESS"})
 CTP_SENTINEL_THRESHOLD = 1e100
+_BEIJING_TZ = timezone(timedelta(hours=8))
+_CTP_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_CTP_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})$")
+
+
+def _derive_ctp_source_time_utc(
+    action_day: str,
+    trading_day: str,
+    update_time: str,
+    update_ms: int | None,
+) -> str | None:
+    """Derive canonical UTC 'Z' strictly from explicit CTP date/time fields (never using local wall clock)."""
+    tm = _CTP_TIME_RE.match(update_time)
+    if not tm:
+        return None
+    hour, minute, second = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+    ms = 0 if update_ms is None else int(update_ms)
+    if not (0 <= ms <= 999):
+        ms = 0
+    date_str = action_day if _CTP_DATE_RE.match(action_day) else ""
+    if not date_str and 8 <= hour < 16 and _CTP_DATE_RE.match(trading_day):
+        date_str = trading_day
+    dm = _CTP_DATE_RE.match(date_str)
+    if not dm:
+        return None
+    try:
+        dt_bj = datetime(
+            int(dm.group(1)),
+            int(dm.group(2)),
+            int(dm.group(3)),
+            hour,
+            minute,
+            second,
+            ms * 1000,
+            tzinfo=_BEIJING_TZ,
+        )
+    except ValueError:
+        return None
+    return dt_bj.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def clean_decimal_price(value: Any, *, allow_zero: bool = False) -> str | None:
@@ -528,6 +570,10 @@ def normalize_ctp_depth(
         else (raw_trading_day or None)
     )
 
+    resolved_source_time_utc = normalize_utc_z(source_time_utc)
+    if resolved_source_time_utc is None and quality == "VALID":
+        resolved_source_time_utc = _derive_ctp_source_time_utc(action_day, raw_trading_day, update_time, update_ms)
+
     return MarketQuoteSnapshot(
         contract_id=contract_id,
         source="CTP",
@@ -537,7 +583,7 @@ def normalize_ctp_depth(
         trading_day=trading_day or normalized_raw_day,
         session_id=session_id,
         source_time_raw=source_time_raw,
-        source_time_utc=normalize_utc_z(source_time_utc),
+        source_time_utc=resolved_source_time_utc,
         source_precision_ns=1_000_000 if update_ms is not None else 1_000_000_000,
         received_mono_ns=int(received_mono_ns),
         received_utc_ns=received_utc_ns,

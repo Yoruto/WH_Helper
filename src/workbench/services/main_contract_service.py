@@ -8,7 +8,7 @@ Futures (`hq.sinajs.cn`) and resolves the concrete active delivery-month contrac
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import re
 import threading
 import time
@@ -51,6 +51,22 @@ def _to_float(raw: str) -> float:
         return float(raw.strip())
     except (TypeError, ValueError):
         return 0.0
+
+
+def _parse_valid_trade_date(raw: str, *, reference: date) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.isoformat() != text:
+        return None
+    # Reject implausibly far-future dates while permitting night-session next-day rollover.
+    if parsed > reference + timedelta(days=2):
+        return None
+    return text
 
 
 def _upcoming_year_months(reference: date, count: int = _UPCOMING_MONTHS) -> list[tuple[int, int]]:
@@ -126,7 +142,14 @@ def parse_sina_main_contract(
                 continue
             volume = _to_float(fields[4])
             open_interest = _to_float(fields[6])
-            trade_date = fields[36].strip()
+            trade_date = _parse_valid_trade_date(fields[36], reference=ref)
+            if trade_date is None:
+                continue
+            ref_date = (
+                _parse_valid_trade_date(ref_fields[36], reference=ref)
+                if ref_fields is not None and len(ref_fields) >= 37
+                else None
+            )
             exact_match = (
                 ref_fields is not None
                 and len(ref_fields) >= 37
@@ -136,7 +159,7 @@ def parse_sina_main_contract(
                 and fields[3] == ref_fields[3]
                 and fields[4] == ref_fields[4]
                 and fields[6] == ref_fields[6]
-                and trade_date == ref_fields[36].strip()
+                and ref_date == trade_date
             )
             is_main = exact_match
         else:
@@ -144,7 +167,14 @@ def parse_sina_main_contract(
                 continue
             open_interest = _to_float(fields[13])
             volume = _to_float(fields[14])
-            trade_date = fields[17].strip()
+            trade_date = _parse_valid_trade_date(fields[17], reference=ref)
+            if trade_date is None:
+                continue
+            ref_date = (
+                _parse_valid_trade_date(ref_fields[17], reference=ref)
+                if ref_fields is not None and len(ref_fields) >= 19
+                else None
+            )
             flag_main = fields[18].strip() == "1"
             exact_match = (
                 ref_fields is not None
@@ -155,7 +185,7 @@ def parse_sina_main_contract(
                 and fields[5] == ref_fields[5]
                 and fields[13] == ref_fields[13]
                 and fields[14] == ref_fields[14]
-                and trade_date == ref_fields[17].strip()
+                and ref_date == trade_date
             )
             is_main = flag_main or exact_match
 
@@ -175,12 +205,16 @@ def parse_sina_main_contract(
     if not candidates:
         return None
 
-    # Sort descending by (is_main, trade_date, open_interest, volume), tie-break ascending by contract_id.
+    # Validate freshness first: restrict selection to the latest valid trading date across candidates
+    # (works on weekends/holidays/pre-open while preventing stale is_main flags from beating newer quotes).
+    latest_date = max(item.trade_date for item in candidates)
+    fresh_candidates = [item for item in candidates if item.trade_date == latest_date]
+
+    # Within the latest trading day, prefer is_main, then open_interest, volume, tie-break earliest contract_id.
     best = max(
-        candidates,
+        fresh_candidates,
         key=lambda item: (
             item.is_main,
-            item.trade_date,
             item.open_interest,
             item.volume,
             _ReverseStr(item.contract_id),

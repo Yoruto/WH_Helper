@@ -178,7 +178,16 @@ def _load_ticks(symbol: str, *, limit: int = 3000, stride: int = 10) -> list[dic
 class StrategyCoreRuntimeParityTests(unittest.TestCase):
     """Runtime edge-case & OnlineTrader behavioral parity tests (no external fixture needed)."""
 
-    def _make_snap(self, contract_id: str, last: float, bid1: float, ask1: float, tick_size: str = "1"):
+    def _make_snap(
+        self,
+        contract_id: str,
+        last: float,
+        bid1: float,
+        ask1: float,
+        tick_size: str = "1",
+        *,
+        update_time: str = "14:59:50",
+    ):
         symbol = contract_id.split(".")[-1]
         exchange = contract_id.split(".")[0]
         return normalize_ctp_depth(
@@ -187,7 +196,7 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
                 "ExchangeID": exchange,
                 "ActionDay": "20261215",
                 "TradingDay": "20261215",
-                "UpdateTime": "14:59:50",
+                "UpdateTime": update_time,
                 "UpdateMillisec": 0,
                 "LastPrice": last,
                 "BidPrice1": bid1,
@@ -369,7 +378,7 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
             "stop_day_on_profit": False,
         }
         # Entry tick at 10:00
-        s1 = self._make_snap("DCE.y2701", 8020.0, 8018.0, 8020.0, tick_size="2")
+        s1 = self._make_snap("DCE.y2701", 8020.0, 8018.0, 8020.0, tick_size="2", update_time="10:00:05")
         out1, _ = run_once(
             state=st,
             snapshot=s1,
@@ -385,7 +394,7 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
         self.assertEqual(st["target_count"], 1)
 
         # Stop loss tick -> updates net_loss & triggers DAY_STOP via reduce_stops
-        s2 = self._make_snap("DCE.y2701", 7985.0, 7984.0, 7986.0, tick_size="2")
+        s2 = self._make_snap("DCE.y2701", 7985.0, 7984.0, 7986.0, tick_size="2", update_time="10:00:20")
         out2, _ = run_once(
             state=st,
             snapshot=s2,

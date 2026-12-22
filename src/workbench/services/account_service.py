@@ -274,8 +274,11 @@ class AccountService:
         status = self.bridge.get_status()
         if blocking and err_msg is None and status.connected:
             try:
+                trades_fn = getattr(self.bridge, "get_full_account_with_trades", None)
                 try_fn = getattr(self.bridge, "try_get_account", None)
-                if callable(try_fn):
+                if callable(trades_fn):
+                    snap = trades_fn(force=False)
+                elif callable(try_fn):
                     snap = try_fn(timeout=eff_timeout)
                 else:
                     snap = self.bridge.get_account()

@@ -84,6 +84,11 @@
   - 部分成交 `OPEN` 在持有实际仓位时仍实时评估尾盘强平与 `protect()`；触发退出立即先撤剩余活动 `OPEN`（`PENDING_EXIT_CANCEL_OPEN`），确认终态后立即平仓。
   - 真实成交仅在具有稳定唯一 `trade_id`（过滤 `wh6-trd-*` 行号回退；WH6 实测对应 `2412` 表 `主场号`）时独立幂等导入，并与 `ord-{order_id}` 合成键双向防双重记账。
 - **M6 调度顺序与周期账户同步**：`MultiSymbolRunner.step()` 复用 `_pending_reconcile_interval`（默认 `2.0s`），无新 Tick 且空仓时仍周期性同步账户快照；读失败时保留上次有效快照仅作 `stale=True, *_complete=False` 参考（禁用新开仓）并指数退避 `2s → 4s → 8s → 15s`（`E_WH6_ACCOUNT_MISMATCH` 仍硬阻断）。执行顺序严格为：**尾盘强平（无 Tick → 有 Tick） → 已有持仓保护/退出/活动委托/收敛（有 Tick → 无 Tick `due_contracts`） → 空仓新开仓候选**。
+- **外部事实无损传递与防伪造约束**：
+  - **模型扩展**：`Position` 保留 `available_qty` / `today_available_qty` / `margin`；`Order` 保留 `canceled_quantity` / `cancelable_quantity` / `filled_quantity_known`；`Trade` 保留 `close_profit_by_trade` / `close_profit_by_mark` / `commission`（并提供按稳定 `trade_id` 去重的 `summarize_broker_trade_pnl()`，与策略点数亏损统计解耦）。
+  - **平仓可用量与撤单核验**：平仓优先使用柜台 `available_qty` / `today_available_qty` 作为可平上限，且只扣除尚未反映到柜台冻结的本地预留（防止双重扣减）；`Order.cancelable_quantity == 0` 时暂缓撤单点击（`CANCEL_SKIPPED_ZERO_CANCELABLE`）；无法确认已成交量时标记 `filled_quantity_known=False` 并上报 `ORDER_FILLED_QUANTITY_UNKNOWN`，不伪装为 `0`。
+  - **行情质量与源时间门控**：`INVALID` 或缺少真实交易所 `source_time_utc` 的实时行情直接阻断新开仓（`QUOTE_INVALID` / `QUOTE_SOURCE_TIME_MISSING`），且不覆盖最新有效快照、不更新夜盘参考价、不喂给 `BarAggregator` 或触发 `protect()`，但不阻断尾盘强平、退出重试与持仓收敛；实盘路径严禁用本机时钟伪造 `native_time`。
+  - **保证金传递与 `2412` 按需同步**：常规 1–2s 轮询保持驻留 `2410` 不切页；仅在账户连接检查与「立即核对」（`reconcile_now()`）时通过冷却门控后台切页至 `2412` 读取当日逐笔/盯市盈亏与手续费，并在 `finally` 中切回 `2410`。单合约实测保证金传入 `symbol_margin` 与 `margin_per_lot`；`2410` 缺少保证金列时明确置 `margin=None, frozen_margin=None`（在 `extra["total_occupied_margin"]` 保留总占用），不将冻结保证金伪造为 `0`。
 - **局部限制而非全局冻结**：存在 `UNKNOWN` 开仓委托的合约按最大可能剩余占用计入风控并限制冲突动作；无关合约在账户身份、必要数据与风险额度明确时继续正常执行。
 - **Bridge 与 Core 恢复同步**：Core 完成协调后通知 Bridge 自动清除对应恢复标记，无需用户点击二次确认或重启软件。
 

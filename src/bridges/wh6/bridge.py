@@ -24,7 +24,7 @@ from bridges.wh6.guard import (
 from bridges.wh6.launcher import launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
 from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager, _MANUAL_AUTH_ERROR_CODES
-from bridges.wh6.status import parse_row_filled_qty, parse_wh6_order_status
+from bridges.wh6.status import parse_row_filled_qty, parse_wh6_nonneg_int, parse_wh6_order_status
 from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
 from bridges.wh6.window import ensure_account_window
@@ -45,6 +45,7 @@ from contracts import (
     Trade,
     WatchlistSyncResult,
     resolve_app_path,
+    summarize_broker_trade_pnl,
 )
 
 
@@ -136,6 +137,10 @@ def normalize_wh6_positions(
         elif yesterday_qty < 0:
             yesterday_qty = max(0, total_qty - today_qty)
         avg_price = _to_decimal(r.get("开仓均价") or r.get("持仓均价") or r.get("均价"))
+        available_qty = parse_wh6_nonneg_int(r.get("可用"))
+        today_available_qty = parse_wh6_nonneg_int(r.get("今可用"))
+        raw_margin = _to_decimal(r.get("保证金") or r.get("占用保证金"))
+        pos_margin = max(Decimal("0"), raw_margin) if raw_margin is not None else None
         result.append(
             Position(
                 contract=contract,
@@ -144,6 +149,9 @@ def normalize_wh6_positions(
                 yesterday_qty=yesterday_qty,
                 total_qty=total_qty,
                 avg_price=avg_price,
+                available_qty=available_qty,
+                today_available_qty=today_available_qty,
+                margin=pos_margin,
             )
         )
     return result
@@ -168,6 +176,11 @@ def normalize_wh6_orders(
         qty = _to_int(r.get("委托量") or r.get("委托数量") or r.get("手数") or r.get("数量"), 0)
         parsed_filled = parse_row_filled_qty(r)
         filled = 0 if parsed_filled is None else parsed_filled
+        filled_known = parsed_filled is not None
+        canceled_raw = r.get("已撤单") if "已撤单" in r else r.get("已撤")
+        cancelable_raw = r.get("可撤") if "可撤" in r else r.get("可撤数量")
+        canceled_qty = parse_wh6_nonneg_int(canceled_raw)
+        cancelable_qty = parse_wh6_nonneg_int(cancelable_raw)
         raw_status = (r.get("状态") or "").strip()
         result.append(
             Order(
@@ -181,6 +194,9 @@ def normalize_wh6_orders(
                 price=_to_decimal(r.get("委托价") or r.get("委托价格") or r.get("价格")),
                 submitted_at=(r.get("时间") or r.get("委托时间") or None),
                 raw_status=raw_status or None,
+                canceled_quantity=canceled_qty,
+                cancelable_quantity=cancelable_qty,
+                filled_quantity_known=filled_known,
             )
         )
     return result
@@ -241,6 +257,9 @@ def normalize_wh6_trades(
         contract = rev.get(raw_contract.upper(), raw_contract)
         price = _to_decimal(r.get("成交价格") or r.get("成交价") or r.get("价格")) or Decimal("0")
         trade_id = (r.get("成交号") or r.get("成交编号") or r.get("主场号") or "").strip() or f"wh6-trd-{idx}"
+        close_profit_by_trade = _to_decimal(r.get("平仓盈亏(逐笔)") or r.get("平仓盈亏（逐笔）"))
+        close_profit_by_mark = _to_decimal(r.get("平仓盈亏(盯市)") or r.get("平仓盈亏（盯市）"))
+        commission = _to_decimal(r.get("手续费"))
         result.append(
             Trade(
                 trade_id=trade_id,
@@ -251,6 +270,9 @@ def normalize_wh6_trades(
                 quantity=_to_int(r.get("成交手数") or r.get("成交数量") or r.get("成交量") or r.get("手数"), 0),
                 price=price,
                 traded_at=(r.get("成交时间") or r.get("时间") or None),
+                close_profit_by_trade=close_profit_by_trade,
+                close_profit_by_mark=close_profit_by_mark,
+                commission=commission,
             )
         )
     return result
@@ -303,6 +325,9 @@ class WH6Bridge:
         self._filter_probe_failures: int = 0
         self._filter_probe_next_retry_mono: float = 0.0
         self._filter_probe_min_interval_seconds: float = 15.0
+        self._last_trades_sync_mono: float = 0.0
+        self._trades_sync_min_interval_seconds: float = 15.0
+        self._last_broker_pnl_summary: dict[str, Any] | None = None
         self._recovery = WH6RecoveryManager(
             config=self._recovery_config,
             exe_path=self.exe_path,
@@ -732,6 +757,8 @@ class WH6Bridge:
             self._executor = None
             self._last_account_report = None
             self._reset_orders_filter_cache()
+            self._last_trades_sync_mono = 0.0
+            self._last_broker_pnl_summary = None
             return True
         finally:
             self._ui_lock.release()
@@ -1036,12 +1063,12 @@ class WH6Bridge:
         assert self._executor is not None
         return self._executor
 
-    def _read_raw_account(self) -> WH6AccountSnapshot:
+    def _read_raw_account(self, *, include_trades: bool = False) -> WH6AccountSnapshot:
         try:
-            snap = read_account_snapshot(
-                self.pid,
-                expected_account=self._resolve_expected_account(),
-            )
+            read_kwargs: dict[str, Any] = {"expected_account": self._resolve_expected_account()}
+            if include_trades:
+                read_kwargs["include_trades"] = True
+            snap = read_account_snapshot(self.pid, **read_kwargs)
         except WH6SafetyError as exc:
             self._process = None
             self._executor = None
@@ -1089,29 +1116,49 @@ class WH6Bridge:
         orders = normalize_wh6_orders(raw.orders, reverse_map=self._reverse_map)
         trades = normalize_wh6_trades(raw.trades, reverse_map=self._reverse_map)
 
+        # Guard against transient 0-equity main caption immediately after login while 2410 already shows held margin.
+        funds_settling = bool(
+            equity == Decimal("0")
+            and available == Decimal("0")
+            and positions
+            and any(p.total_qty > 0 and (p.margin or Decimal("0")) > 0 for p in positions)
+        )
+        if funds_settling:
+            equity = None
+            available = None
+            risk_ratio = None
+
+        positions_complete = positions is not None and bool(getattr(raw, "positions_complete", False))
         # Derive occupied margin & frozen margin from real WH6 equity/available and 2410 保证金 column.
-        # Never fabricate 0 when equity or available is unreadable (None stays None).
+        # Never fabricate 0 when equity/available is unreadable, or misattribute frozen margin to position
+        # margin when flat or when 2410 保证金 cells are missing.
         margin: Decimal | None = None
         frozen_margin: Decimal | None = None
+        total_occupied: Decimal | None = None
+        margin_source = "UNAVAILABLE"
         if equity is not None and available is not None:
             total_occupied = max(Decimal("0"), equity - available)
-            pos_margin = Decimal("0")
-            pos_margin_seen = False
-            if raw.positions is not None:
-                for row in raw.positions:
-                    pm = _to_decimal(row.get("保证金") or row.get("占用保证金"))
-                    if pm is not None:
-                        pos_margin += max(Decimal("0"), pm)
-                        pos_margin_seen = True
-            if pos_margin_seen:
+            if positions_complete and positions is not None and len(positions) == 0:
+                margin = Decimal("0")
+                frozen_margin = total_occupied
+                margin_source = "EMPTY_POSITIONS"
+            elif positions is not None and len(positions) > 0 and all(p.margin is not None for p in positions):
+                pos_margin = sum((max(Decimal("0"), p.margin) for p in positions if p.margin is not None), Decimal("0"))
                 margin = pos_margin
                 frozen_margin = max(Decimal("0"), total_occupied - pos_margin)
+                margin_source = "POSITIONS_TABLE"
             else:
-                margin = total_occupied
-                frozen_margin = Decimal("0")
+                margin = None
+                frozen_margin = None
+                margin_source = "TOTAL_OCCUPIED_ONLY"
 
         orders_complete = orders is not None and bool(getattr(raw, "orders_complete", False))
         trades_complete = trades is not None and bool(getattr(raw, "trades_complete", False))
+        broker_pnl_summary: dict[str, Any] | None = None
+        if trades_complete and trades is not None:
+            broker_pnl_summary = summarize_broker_trade_pnl(trades)
+            broker_pnl_summary["captured_at"] = raw.captured_at
+            self._last_broker_pnl_summary = dict(broker_pnl_summary)
         order_fill_trades = (
             derive_trades_from_wh6_orders(raw.orders, reverse_map=self._reverse_map) if orders_complete else []
         )
@@ -1124,11 +1171,18 @@ class WH6Bridge:
             "account_id": raw.process.masked_account,
             "account_window_open": raw.account_hwnd is not None,
             "account_window_minimized": raw.account_window_minimized,
-            "positions_complete": positions is not None and bool(getattr(raw, "positions_complete", False)),
+            "positions_complete": positions_complete,
             "orders_complete": orders_complete,
             "trades_complete": trades_complete,
             "order_fill_trades": order_fill_trades,
             "orders_filter_mode": orders_filter_mode,
+            "margin_source": margin_source,
+            "total_occupied_margin": str(total_occupied) if total_occupied is not None else None,
+            "funds_settling": funds_settling,
+            "broker_pnl_summary": broker_pnl_summary,
+            "last_broker_pnl_summary": (
+                dict(self._last_broker_pnl_summary) if self._last_broker_pnl_summary is not None else None
+            ),
         }
         snap = AccountSnapshot(
             captured_at=raw.captured_at,
@@ -1164,6 +1218,42 @@ class WH6Bridge:
             finally:
                 self._watchdog.mark_operation_end()
             self._invalidate_orders_filter_if_context_changed(raw)
+            return self._build_account_snapshot(
+                raw,
+                orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
+            )
+        finally:
+            self._ui_lock.release()
+
+    def get_full_account_with_trades(
+        self,
+        *,
+        force: bool = False,
+        min_interval_seconds: float | None = None,
+    ) -> AccountSnapshot:
+        """On-demand serialized read that background-switches to 2412 (trades) and restores 2410 (positions).
+
+        Cooldown-guarded so it never fires on every polling tick; when cooled down, falls back to normal
+        non-switching ``get_account()``.
+        """
+        interval = (
+            self._trades_sync_min_interval_seconds
+            if min_interval_seconds is None
+            else max(0.0, float(min_interval_seconds))
+        )
+        now_mono = time.monotonic()
+        if not force and self._last_trades_sync_mono > 0.0 and (now_mono - self._last_trades_sync_mono) < interval:
+            return self.get_account()
+        self._acquire_ui_lock_bounded("get_full_account_with_trades")
+        try:
+            self._watchdog.mark_operation_start("get_full_account_with_trades", category="READ")
+            try:
+                raw = self._read_raw_account(include_trades=True)
+            finally:
+                self._watchdog.mark_operation_end()
+            self._invalidate_orders_filter_if_context_changed(raw)
+            if bool(getattr(raw, "trades_complete", False)):
+                self._last_trades_sync_mono = time.monotonic()
             return self._build_account_snapshot(
                 raw,
                 orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),

@@ -458,16 +458,30 @@ def derive_funds_strip(snapshot: AccountSnapshot | None) -> FundsStripState:
     """Derive funds & margin summary strip text from an AccountSnapshot."""
     if snapshot is None:
         return DISCONNECTED_FUNDS_STRIP
+    margin_text = (
+        f"保证金: {snapshot.margin if snapshot.margin is not None else '--'}   "
+        f"冻结: {snapshot.frozen_margin if snapshot.frozen_margin is not None else '--'}"
+    )
+    extra = snapshot.extra if isinstance(snapshot.extra, dict) else {}
+    pnl_summary = extra.get("broker_pnl_summary") or extra.get("last_broker_pnl_summary")
+    if (
+        isinstance(pnl_summary, Mapping)
+        and pnl_summary.get("available")
+        and int(pnl_summary.get("trade_count") or 0) > 0
+    ):
+        pnl_val = pnl_summary.get("close_profit_by_trade")
+        comm_val = pnl_summary.get("commission")
+        margin_text += (
+            f"   |   平盈: {pnl_val if pnl_val is not None else '--'}   "
+            f"手续费: {comm_val if comm_val is not None else '--'}"
+        )
     return FundsStripState(
         funds_text=(
             f"权益: {snapshot.equity if snapshot.equity is not None else '--'}   "
             f"可用: {snapshot.available if snapshot.available is not None else '--'}   "
             f"风险度: {snapshot.risk_ratio if snapshot.risk_ratio is not None else '--'}"
         ),
-        margin_text=(
-            f"保证金: {snapshot.margin if snapshot.margin is not None else '--'}   "
-            f"冻结: {snapshot.frozen_margin if snapshot.frozen_margin is not None else '--'}"
-        ),
+        margin_text=margin_text,
     )
 
 

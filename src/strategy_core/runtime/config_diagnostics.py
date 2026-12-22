@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
+from contracts.instruments import validate_symbol_metadata
 from strategy_core.runtime.context_helpers import default_trade_settings
 from strategy_core.scheduling.calendar import TradingCalendar
 
@@ -144,6 +145,28 @@ def diagnose_config_combinations(
                     "max_risk_ratio 与风险预算仅在自动算量 (order_volume=0) 时生效"
                 ),
                 "contracts": fixed_contracts,
+            }
+        )
+
+    # 6) Instrument tick_size / multiplier mismatch against standard exchange specs (non-mutating warning).
+    meta_mismatches: list[dict[str, Any]] = []
+    for sym in symbols:
+        if not sym.get("enabled", True):
+            continue
+        meta_mismatches.extend(validate_symbol_metadata(sym))
+    if meta_mismatches:
+        mismatch_contracts = sorted({str(m["contract_id"]) for m in meta_mismatches})
+        details_text = "；".join(
+            f"{m['contract_id']} {m['field']}(配置={m['configured']}, 标准={m['expected']})"
+            for m in meta_mismatches[:6]
+        )
+        diags.append(
+            {
+                "code": "INSTRUMENT_META_MISMATCH",
+                "level": "warning",
+                "message": f"检测到合约规格与交易所标准不一致（已保留原配置，请核对）：{details_text}",
+                "contracts": mismatch_contracts,
+                "mismatches": meta_mismatches,
             }
         )
 

@@ -102,4 +102,23 @@ def snapshot_to_dsv_tick(
     effective_tick = tick_size if tick_size is not None else snapshot.tick_size
     if effective_tick is not None:
         tick["tick_size"] = effective_tick
+    # Losslessly propagate quote quality, timing, source, and depth metadata when available
+    # on MarketQuoteSnapshot without breaking lightweight MarketQuote Protocol implementations.
+    for attr in (
+        "quality",
+        "reject_reason",
+        "trading_day",
+        "session_id",
+        "received_mono_ns",
+        "owner_consumed_mono_ns",
+        "source",
+        "source_epoch",
+        "recv_seq",
+        "volume",
+        "open_interest",
+        "bid_volume1",
+        "ask_volume1",
+    ):
+        if hasattr(snapshot, attr):
+            tick[attr] = getattr(snapshot, attr)
     return tick

@@ -15,9 +15,11 @@ from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 from strategy_core.runtime import default_symbol_spec, resolve_contract_id
 from workbench.instrument_identity import (
     ContractIdentityError,
+    default_expiry_date,
     default_tick_and_multiplier,
     product_display_name,
     validate_configured_contract,
+    validate_iso_expiry_date,
 )
 
 MAX_CSV_BYTES = 262_144
@@ -40,6 +42,7 @@ EXPORT_FIELDS = (
     "multiplier",
     "wh6_code",
     "enabled",
+    "expiry_date",
 )
 EXPORT_HEADERS = (
     "品种名",
@@ -55,6 +58,7 @@ EXPORT_HEADERS = (
     "合约乘数",
     "WH6代码",
     "启用开仓",
+    "到期日",
 )
 
 _HEADER_ALIASES: dict[str, str] = {
@@ -76,6 +80,8 @@ _HEADER_ALIASES: dict[str, str] = {
     "滞回点数": "hysteresis_points",
     "候选换月": "code_new",
     "开关": "enabled",
+    "到期日期": "expiry_date",
+    "最后交易日": "expiry_date",
 }
 _REQUIRED_FIELDS = frozenset({"contract_id", "open_offset", "stop_offset", "profit_offset"})
 _NUMBER_RE = re.compile(r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?\Z")
@@ -279,6 +285,22 @@ def parse_symbols_csv_text(
         wh6_code = values.get("wh6_code", "").strip() or str(prev.get("wh6_code") or "") or cid.split(".", 1)[-1]
         enabled = _parse_bool(values.get("enabled", ""), default=bool(prev.get("enabled", True)))
 
+        expiry_date = ""
+        if "expiry_date" in values:
+            raw_exp = values["expiry_date"].strip()
+            if raw_exp:
+                validated_exp = validate_iso_expiry_date(raw_exp)
+                if validated_exp is None:
+                    raise SymbolIoError(
+                        f"第 {line} 行「到期日」格式无效（{raw_exp}），请使用 YYYY-MM-DD",
+                        line=line,
+                        field="expiry_date",
+                    )
+                expiry_date = validated_exp
+        if not expiry_date:
+            prev_exp = validate_iso_expiry_date(prev.get("expiry_date"))
+            expiry_date = prev_exp or (default_expiry_date(cid, today=today) or "")
+
         row: dict[str, Any] = {
             "name": name,
             "contract_id": cid,
@@ -295,6 +317,8 @@ def parse_symbols_csv_text(
         }
         if code_new:
             row["code_new"] = code_new
+        if expiry_date:
+            row["expiry_date"] = expiry_date
         parsed_rows.append(row)
 
     if not parsed_rows:
@@ -339,6 +363,7 @@ def export_symbols_csv_bytes(symbols: Sequence[Mapping[str, Any]]) -> bytes:
                 str(sym.get("multiplier", "10")),
                 str(sym.get("wh6_code") or cid.split(".", 1)[-1]),
                 "启用" if bool(sym.get("enabled", True)) else "停用",
+                str(sym.get("expiry_date") or ""),
             ]
         )
     return stream.getvalue().encode("utf-8-sig")
@@ -466,10 +491,11 @@ def export_symbols_xlsx_bytes(symbols: Sequence[Mapping[str, Any]]) -> bytes:
                 str(sym.get("multiplier", "10")),
                 str(sym.get("wh6_code") or cid.split(".", 1)[-1]),
                 "启用" if bool(sym.get("enabled", True)) else "停用",
+                str(sym.get("expiry_date") or ""),
             ]
         )
 
-    widths = [16, 16, 11, 11, 11, 11, 11, 10, 14, 12, 10, 12, 10]
+    widths = [16, 16, 11, 11, 11, 11, 11, 10, 14, 12, 10, 12, 10, 13]
     sheet = ET.Element(_MAIN + "worksheet")
     cols_count = len(EXPORT_HEADERS)
     ET.SubElement(sheet, _MAIN + "dimension", {"ref": f"A1:{_col_letter(cols_count)}{max(1, len(rows))}"})

@@ -8,6 +8,14 @@ from contracts.instance_lock import (
     build_lock_identity,
     build_wh6_terminal_lock_identity,
 )
+from contracts.instruments import (
+    CHINA_FUTURES_HOLIDAYS_BY_YEAR,
+    PRODUCT_SPECS,
+    estimate_contract_expiry_date,
+    parse_contract_identity,
+    validate_iso_expiry_date,
+    validate_symbol_metadata,
+)
 from contracts.logging_setup import (
     close_runtime_logging,
     configure_runtime_logging,
@@ -53,10 +61,12 @@ from contracts.models import (
     Trade,
     WatchlistSyncResult,
     is_terminal_order_status,
+    summarize_broker_trade_pnl,
 )
 
 __all__ = [
     "APP_VERSION",
+    "CHINA_FUTURES_HOLIDAYS_BY_YEAR",
     "DEFAULT_MOCK_STATE_FILE",
     "DEFAULT_WH6_LOCAL_CONFIG_FILE",
     "DEFAULT_WH6_STATE_FILE",
@@ -79,6 +89,7 @@ __all__ = [
     "OrderStatus",
     "Position",
     "PositionDirection",
+    "PRODUCT_SPECS",
     "PriceType",
     "Side",
     "TERMINAL_ORDER_STATUSES",
@@ -93,12 +104,14 @@ __all__ = [
     "close_runtime_logging",
     "configure_runtime_logging",
     "default_config_path",
+    "estimate_contract_expiry_date",
     "infer_log_level_from_message",
     "is_frozen",
     "is_terminal_order_status",
     "load_app_config",
     "load_build_info",
     "load_wh6_local_exe_path",
+    "parse_contract_identity",
     "redact_sensitive_text",
     "resolve_app_path",
     "resolve_bridge_state_path",
@@ -106,4 +119,7 @@ __all__ = [
     "save_symbols_config",
     "save_trade_config",
     "save_wh6_local_exe_path",
+    "summarize_broker_trade_pnl",
+    "validate_iso_expiry_date",
+    "validate_symbol_metadata",
 ]

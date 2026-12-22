@@ -293,6 +293,21 @@ def _remember_seen_trade_key(symbol_state: dict[str, Any], trade_key: str) -> No
         del seen[:-_MAX_SEEN_TRADE_KEYS]
 
 
+def order_remaining_qty(order: Order) -> int:
+    """Return conservative remaining working quantity for a non-terminal broker order.
+
+    Accounts for ``canceled_quantity`` when reported and treats unknown filled quantity
+    (``filled_quantity_known=False``) conservatively as 0 filled for occupancy/reservation.
+    """
+    if is_terminal_order_status(order.status):
+        return 0
+    orig = max(0, int(order.quantity or 0))
+    filled = max(0, int(order.filled_quantity or 0)) if getattr(order, "filled_quantity_known", True) else 0
+    raw_canceled = getattr(order, "canceled_quantity", None)
+    canceled = max(0, int(raw_canceled)) if raw_canceled is not None else 0
+    return max(0, orig - filled - canceled)
+
+
 def active_open_orders_for_contract(account: AccountSnapshot, contract_id: str) -> list[Order]:
     """Return all non-terminal OPEN broker orders with remaining quantity for contract_id."""
     if account.orders is None:
@@ -306,8 +321,7 @@ def active_open_orders_for_contract(account: AccountSnapshot, contract_id: str) 
             continue
         if is_terminal_order_status(o.status):
             continue
-        remaining = max(0, int(o.quantity or 0) - int(o.filled_quantity or 0))
-        if remaining > 0:
+        if order_remaining_qty(o) > 0:
             result.append(o)
     return result
 
@@ -431,8 +445,7 @@ def active_close_reserved_qty(account: AccountSnapshot, contract_id: str, direct
         pos_dir = "LONG" if o.side == "SELL" else "SHORT"
         if pos_dir != exp_dir:
             continue
-        remaining = max(0, int(o.quantity or 0) - int(o.filled_quantity or 0))
-        total += remaining
+        total += order_remaining_qty(o)
     return total
 
 
@@ -1317,7 +1330,12 @@ def reconcile_symbol_state(
             pending_day = str(pending.get("trading_day") or trading_day or "").strip() or None
             trade_filled = _sum_order_trade_filled(account, order.order_id, target=target, trading_day=pending_day)
             prev_filled = int(pending.get("filled_qty") or 0)
-            observed_filled = max(prev_filled, int(order.filled_quantity or 0), trade_filled)
+            order_filled_known = bool(getattr(order, "filled_quantity_known", True))
+            if not order_filled_known:
+                warnings.append(f"ORDER_FILLED_QUANTITY_UNKNOWN:{order.order_id}")
+                observed_filled = max(prev_filled, trade_filled)
+            else:
+                observed_filled = max(prev_filled, int(order.filled_quantity or 0), trade_filled)
             pending["filled_qty"] = observed_filled
             pending["reported_fill_qty"] = observed_filled
             pending["broker_state"] = _map_order_status_to_broker_state(order.status)

@@ -31,6 +31,7 @@ from workbench.instrument_identity import (
     ContractIdentityError,
     PRODUCT_NAMES,
     default_active_catalog,
+    default_expiry_date,
     default_tick_and_multiplier,
     filter_active_contracts,
     match_product_candidates,
@@ -38,6 +39,7 @@ from workbench.instrument_identity import (
     resolve_contract,
     resolve_product,
     validate_configured_contract,
+    validate_iso_expiry_date,
 )
 from workbench.view_state import compute_symbol_metrics
 
@@ -114,6 +116,7 @@ class SymbolEditorDialog(QDialog):
             init_half_pct = "40"
         init_hyst = str(src.get("hysteresis_points", defaults["hysteresis_points"]))
         init_code_new = str(src.get("code_new", ""))
+        init_expiry = str(src.get("expiry_date", ""))
         init_vol = int(src.get("order_volume", defaults["order_volume"]) or 0)
         init_enabled = bool(src.get("enabled", True))
 
@@ -257,6 +260,13 @@ class SymbolEditorDialog(QDialog):
         _add_field("wh6_code", "WH6 合约代码", init_wh6, advanced_form, "留空自动提取，如 y2705")
         _add_field("tick_size", "最小变动价位", init_tick, advanced_form, "识别合约后自动补全，可修改")
         _add_field("multiplier", "合约乘数", init_mult, advanced_form, "识别合约后自动补全，可修改")
+        _add_field(
+            "expiry_date",
+            "到期日期",
+            init_expiry,
+            advanced_form,
+            "YYYY-MM-DD，识别合约后自动填充，可按交易所公告修改",
+        )
 
         self._scroll_area.setWidget(body)
         root.addWidget(self._scroll_area, 1)
@@ -292,6 +302,7 @@ class SymbolEditorDialog(QDialog):
         self._auto_wh6 = ""
         self._auto_tick = ""
         self._auto_mult = ""
+        self._auto_expiry = ""
         self._suggestion_codes: list[str] = []
         self._lookup_seq = 0
         self._pending_lookup_product = ""
@@ -499,6 +510,13 @@ class SymbolEditorDialog(QDialog):
                     self.fields["multiplier"].setText(mult_def)
             self._auto_tick, self._auto_mult = tick_def, mult_def
 
+        exp_def = default_expiry_date(code)
+        if exp_def is not None:
+            cur_exp = self.fields["expiry_date"].text().strip()
+            if (not initial_load or self.adding or not cur_exp) and cur_exp in ("", self._auto_expiry):
+                self.fields["expiry_date"].setText(exp_def)
+            self._auto_expiry = exp_def
+
         self._update_risk_preview()
         return code
 
@@ -627,6 +645,14 @@ class SymbolEditorDialog(QDialog):
             except ContractIdentityError as exc:
                 return self._fail("code_new", f"候选换月合约无效：{exc.message}")
 
+        raw_expiry = self.fields["expiry_date"].text().strip()
+        expiry_date = ""
+        if raw_expiry:
+            validated_expiry = validate_iso_expiry_date(raw_expiry)
+            if validated_expiry is None:
+                return self._fail("expiry_date", "到期日期请填写有效的 YYYY-MM-DD 格式（例如 2027-05-19）。")
+            expiry_date = validated_expiry
+
         wh6_code = self.fields["wh6_code"].text().strip() or cid.split(".", 1)[-1]
         spec: dict[str, Any] = {
             "name": name,
@@ -644,6 +670,8 @@ class SymbolEditorDialog(QDialog):
         }
         if code_new:
             spec["code_new"] = code_new
+        if expiry_date:
+            spec["expiry_date"] = expiry_date
         self.result_spec = spec
         self.accept()
         return True
