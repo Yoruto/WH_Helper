@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import inspect
+import json
 from pathlib import Path
 import threading
 import time
@@ -1358,6 +1360,117 @@ def run_once(
     return {"decision": decision, "warnings": reconcile_warnings}, None
 
 
+@dataclass(frozen=True)
+class ReconcilePendingResult:
+    """Result of a single stopped-mode Core reconciliation pass over pending orders."""
+
+    ok: bool
+    states: dict[str, dict[str, Any]]
+    resolved_contracts: tuple[str, ...] = ()
+    warnings_by_contract: dict[str, list[str]] = field(default_factory=dict)
+    dirty: bool = False
+    has_remaining_unknown: bool = False
+    error_stage: str | None = None
+    error_message: str | None = None
+
+
+def _is_pending_uncertain(pending: Any) -> bool:
+    if not isinstance(pending, dict):
+        return False
+    if order_risk(pending).send_uncertain:
+        return True
+    return str(pending.get("cancel_status") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+
+
+def _notify_bridge_core_reconciled(
+    bridge: TradingBridge | None,
+    state_by_symbol: dict[str, dict[str, Any]],
+    resolved_contracts: list[str],
+) -> bool:
+    """Notify Bridge of Core reconciliation results and return whether uncertain orders remain."""
+    has_remaining_unknown = any(
+        isinstance(st, dict) and _is_pending_uncertain(st.get("pending_order")) for st in state_by_symbol.values()
+    )
+    notify_fn = getattr(bridge, "notify_core_reconciled", None) if bridge is not None else None
+    if callable(notify_fn):
+        notify_fn(
+            resolved_contracts=resolved_contracts,
+            has_remaining_unknown=has_remaining_unknown,
+        )
+    return has_remaining_unknown
+
+
+def reconcile_pending_orders_once(
+    state_path: str | Path,
+    snapshot: AccountSnapshot | None,
+    *,
+    now_ts: float | None = None,
+    bridge: TradingBridge | None = None,
+) -> ReconcilePendingResult:
+    """Reconcile persisted pending orders against a complete snapshot without trading or day-roll side effects.
+
+    Intended for stopped/read-verified reconciliation callers (such as workbench UI actions) so
+    ``strategy_core`` remains the single writer of ``StateStore`` and shares completeness and
+    bridge-notification semantics with ``MultiSymbolRunner.reconcile_now()``.
+    """
+    if snapshot is None or not is_positions_complete(snapshot) or not is_orders_complete(snapshot):
+        return ReconcilePendingResult(
+            ok=False,
+            states={},
+            error_stage="snapshot",
+            error_message="当前账户快照不可读或不完整，无法完成核对；稍后将自动重试",
+        )
+    store = StateStore(state_path)
+    try:
+        states = store.load()
+    except Exception as exc:
+        return ReconcilePendingResult(
+            ok=False,
+            states={},
+            error_stage="load",
+            error_message=str(exc),
+        )
+    before_json = json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    resolved: list[str] = []
+    warnings_by_contract: dict[str, list[str]] = {}
+    eff_now_ts = time.time() if now_ts is None else float(now_ts)
+    for cid, st in states.items():
+        if not isinstance(st, dict) or st.get("pending_order") is None:
+            continue
+        warns = reconcile_symbol_state(st, cid, snapshot, trading_day=st.get("trading_day"), now_ts=eff_now_ts)
+        if st.get("pending_order") is None or any(w.startswith("PENDING_BOUND:") for w in warns):
+            resolved.append(cid)
+        if warns:
+            warnings_by_contract[cid] = list(warns)
+    after_json = json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    dirty = after_json != before_json
+    if dirty:
+        try:
+            store.save_if_dirty(states)
+        except Exception as exc:
+            has_remaining_unknown = any(
+                isinstance(st, dict) and _is_pending_uncertain(st.get("pending_order")) for st in states.values()
+            )
+            return ReconcilePendingResult(
+                ok=False,
+                states=states,
+                warnings_by_contract=warnings_by_contract,
+                dirty=True,
+                has_remaining_unknown=has_remaining_unknown,
+                error_stage="save",
+                error_message=str(exc),
+            )
+    has_remaining_unknown = _notify_bridge_core_reconciled(bridge, states, resolved)
+    return ReconcilePendingResult(
+        ok=True,
+        states=states,
+        resolved_contracts=tuple(resolved),
+        warnings_by_contract=warnings_by_contract,
+        dirty=dirty,
+        has_remaining_unknown=has_remaining_unknown,
+    )
+
+
 class MultiSymbolRunner:
     """Manage a MarketFeed, per-symbol BarAggregator/StateStore, and a TradingBridge."""
 
@@ -1669,24 +1782,11 @@ class MultiSymbolRunner:
 
     @staticmethod
     def _is_pending_uncertain(pending: Any) -> bool:
-        if not isinstance(pending, dict):
-            return False
-        if order_risk(pending).send_uncertain:
-            return True
-        return str(pending.get("cancel_status") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+        return _is_pending_uncertain(pending)
 
     def _sync_bridge_reconciliation_state(self, resolved_contracts: list[str]) -> None:
         """Notify Bridge when Core has resolved uncertain pending orders so channel flags auto-clear."""
-        notify_fn = getattr(self.bridge, "notify_core_reconciled", None)
-        if not callable(notify_fn):
-            return
-        has_remaining_unknown = any(
-            self._is_pending_uncertain(st.get("pending_order")) for st in self.state_by_symbol.values()
-        )
-        notify_fn(
-            resolved_contracts=resolved_contracts,
-            has_remaining_unknown=has_remaining_unknown,
-        )
+        _notify_bridge_core_reconciled(self.bridge, self.state_by_symbol, resolved_contracts)
 
     @staticmethod
     def _make_stale_account_snapshot(base: AccountSnapshot | None) -> AccountSnapshot:

@@ -1312,49 +1312,34 @@ class StrategyWorkbench(QMainWindow):
                 self._record_important_event("核对", "已触发策略内核立即自动核对")
             return ok
 
-        # Engine stopped: fetch fresh account snapshot and run Core reconcile_symbol_state() read-verified path
+        # Engine stopped: fetch fresh account snapshot and delegate to Core single-writer reconciliation
         self.refresh_account_snapshot(blocking=True)
-        snap = self._latest_snapshot
-        if snap is None or snap.positions is None or snap.orders is None:
-            self.append_log("[WARN] 当前账户快照不可读，无法完成核对；稍后将自动重试")
+        res = self._engine_ctrl.reconcile_stopped(
+            state_path=self._config_service.state_file_path(),
+            snapshot=self._latest_snapshot,
+            bridge=self._bridge,
+        )
+        if not res.ok:
+            if res.error_stage == "snapshot":
+                self.append_log(
+                    f"[WARN] {res.error_message or '当前账户快照不可读或不完整，无法完成核对；稍后将自动重试'}"
+                )
+            elif res.error_stage == "load":
+                self.append_log(f"[ERROR] 状态文件读取失败，已中止核对且未覆盖原文件: {res.error_message}")
+            elif res.error_stage == "save":
+                for cid, warns in res.warnings_by_contract.items():
+                    if warns:
+                        self._latest_warnings[cid] = list(warns)
+                self.append_log(f"[ERROR] 自动核对结果保存失败，责任未解除: {res.error_message}")
+            else:
+                self.append_log(f"[WARN] {res.error_message or '无法执行停止态自动核对'}")
             return False
-
-        from strategy_core.state import StateStore, reconcile_symbol_state
-        import json as _json
-        import time as _time
-
-        store = StateStore(self._config_service.state_file_path())
-        try:
-            states = store.load()
-        except Exception as exc:
-            self.append_log(f"[ERROR] 状态文件读取失败，已中止核对且未覆盖原文件: {exc}")
-            return False
-        before_json = _json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        resolved: list[str] = []
-        now_ts = _time.time()
-        for cid, st in states.items():
-            if not isinstance(st, dict) or st.get("pending_order") is None:
-                continue
-            had_pending = True
-            warns = reconcile_symbol_state(st, cid, snap, trading_day=st.get("trading_day"), now_ts=now_ts)
-            if had_pending and (st.get("pending_order") is None or any(w.startswith("PENDING_BOUND:") for w in warns)):
-                resolved.append(cid)
+        for cid, warns in res.warnings_by_contract.items():
             if warns:
                 self._latest_warnings[cid] = list(warns)
-        after_json = _json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        if after_json != before_json:
-            try:
-                store.save_if_dirty(states)
-                self._saved_states = states
-            except Exception as exc:
-                self.append_log(f"[ERROR] 自动核对结果保存失败，责任未解除: {exc}")
-                return False
-        notify_fn = getattr(self._bridge, "notify_core_reconciled", None)
-        if callable(notify_fn):
-            has_remaining = any(
-                isinstance(st, dict) and isinstance(st.get("pending_order"), dict) for st in states.values()
-            )
-            notify_fn(resolved_contracts=resolved, has_remaining_unknown=has_remaining)
+        if res.dirty:
+            self._saved_states = res.states
+        resolved = list(res.resolved_contracts)
         self._populate_symbols_table()
         self._refresh_strategy_state_table()
         self._refresh_alert_banner()

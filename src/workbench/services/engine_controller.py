@@ -11,8 +11,15 @@ from typing import Any, Mapping
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
-from contracts import BridgeError, MarketFeed, TradingBridge, resolve_app_path, resolve_bridge_state_path
-from strategy_core.runtime import MultiSymbolRunner
+from contracts import (
+    AccountSnapshot,
+    BridgeError,
+    MarketFeed,
+    TradingBridge,
+    resolve_app_path,
+    resolve_bridge_state_path,
+)
+from strategy_core.runtime import MultiSymbolRunner, ReconcilePendingResult, reconcile_pending_orders_once
 from strategy_core.scheduling import TradingCalendar, invalid_calendar_sentinel, load_trading_calendar
 from strategy_core.state import StateStoreError
 from workbench.error_catalog import translate_exception
@@ -383,6 +390,24 @@ class WorkbenchEngineController(QObject):
             return False
         self.engine_worker.request_reconcile()
         return True
+
+    def reconcile_stopped(
+        self,
+        *,
+        state_path: Path,
+        snapshot: AccountSnapshot | None,
+        bridge: TradingBridge | None = None,
+        now_ts: float | None = None,
+    ) -> ReconcilePendingResult:
+        """Run Core stopped-mode pending-order reconciliation without writing state.json from UI."""
+        if self.is_running():
+            return ReconcilePendingResult(
+                ok=False,
+                states={},
+                error_stage="running",
+                error_message="策略引擎运行中，请通过策略内核请求即时核对",
+            )
+        return reconcile_pending_orders_once(state_path, snapshot, now_ts=now_ts, bridge=bridge)
 
     def update_trade_settings(self, snapshot: dict[str, Any]) -> None:
         if self.engine_worker is not None and hasattr(self.engine_worker, "update_trade_settings"):

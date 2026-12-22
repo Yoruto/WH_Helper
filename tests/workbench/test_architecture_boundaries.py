@@ -53,6 +53,20 @@ class WorkbenchArchitectureBoundaryTests(unittest.TestCase):
             bad = [m for m in mods if any(m == p or m.startswith(p + ".") for p in forbidden_prefixes)]
             self.assertEqual(bad, [], f"views/{path.name} must stay pure-rendering, found: {bad}")
 
+    def test_app_never_imports_state_store_or_reconcile_directly(self) -> None:
+        app_path = _WORKBENCH_ROOT / "app.py"
+        tree = ast.parse(app_path.read_text(encoding="utf-8"))
+        mods = _imported_modules(app_path)
+        bad_mods = [m for m in mods if m == "strategy_core.state" or m.startswith("strategy_core.state.")]
+        self.assertEqual(bad_mods, [], f"app.py must not import strategy_core.state directly: {bad_mods}")
+        imported_names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    imported_names.add(alias.name)
+        for forbidden in ("StateStore", "reconcile_symbol_state"):
+            self.assertNotIn(forbidden, imported_names, f"app.py must not import {forbidden} directly")
+
 
 if __name__ == "__main__":
     unittest.main()

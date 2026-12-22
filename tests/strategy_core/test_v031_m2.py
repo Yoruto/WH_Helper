@@ -250,6 +250,132 @@ class V031M2StoppedReconcileTests(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_reconcile_pending_orders_once_guards_completeness_errors_and_isolation(self) -> None:
+        from unittest.mock import patch
+
+        from strategy_core.runtime import reconcile_pending_orders_once
+
+        class _RecordingBridge:
+            def __init__(self) -> None:
+                self.calls: list[tuple[list[str], bool]] = []
+
+            def notify_core_reconciled(
+                self,
+                *,
+                resolved_contracts: list[str] | tuple[str, ...] = (),
+                has_remaining_unknown: bool = False,
+            ) -> None:
+                self.calls.append((list(resolved_contracts), bool(has_remaining_unknown)))
+
+        cid_pending = "SHFE.ru2705"
+        cid_idle = "SHFE.ag2702"
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            bridge = _RecordingBridge()
+
+            # 1) None / incomplete / stale snapshots are rejected before touching disk or bridge
+            stale_snap = AccountSnapshot(
+                captured_at="2026-12-22T13:36:00+08:00",
+                positions=[],
+                orders=[],
+                trades=[],
+                extra={"positions_complete": True, "orders_complete": True, "stale": True},
+            )
+            for bad_snap in (
+                None,
+                _acct(orders=[], positions_complete=False),
+                _acct(orders=[], orders_complete=False),
+                stale_snap,
+            ):
+                res = reconcile_pending_orders_once(state_path, bad_snap, now_ts=1000.0, bridge=bridge)
+                self.assertFalse(res.ok)
+                self.assertEqual(res.error_stage, "snapshot")
+            self.assertEqual(bridge.calls, [])
+
+            # 2) Corrupted state file fails cleanly without overwriting original bytes
+            corrupt_text = "{invalid json"
+            state_path.write_text(corrupt_text, encoding="utf-8")
+            res_load = reconcile_pending_orders_once(state_path, _acct(orders=[]), now_ts=1000.0, bridge=bridge)
+            self.assertFalse(res_load.ok)
+            self.assertEqual(res_load.error_stage, "load")
+            self.assertEqual(state_path.read_text(encoding="utf-8"), corrupt_text)
+            self.assertEqual(bridge.calls, [])
+
+            # 3) Save failure returns error_stage="save" and NEVER notifies bridge
+            st_pending = default_symbol_state()
+            st_pending["trading_day"] = "2026-12-22"
+            st_pending["pending_order"] = _unconfirmed_open(submitted_at=1.0, baseline_empty=0)
+            st_idle = default_symbol_state()
+            st_idle["trading_day"] = "2026-12-21"
+            st_idle["position"] = {"direction": "LONG", "qty": 2, "actual_qty": 2, "today_qty": 2, "yesterday_qty": 0}
+            StateStore(state_path).save({cid_pending: st_pending, cid_idle: st_idle})
+
+            with patch.object(StateStore, "save_if_dirty", side_effect=OSError("disk full")):
+                res_save = reconcile_pending_orders_once(
+                    state_path,
+                    _acct(orders=[], captured_mono=200.0),
+                    now_ts=1000.0,
+                    bridge=bridge,
+                )
+            self.assertFalse(res_save.ok)
+            self.assertEqual(res_save.error_stage, "save")
+            self.assertTrue(res_save.dirty)
+            self.assertEqual(bridge.calls, [])
+
+            # 4) Contracts without pending_order stay untouched; confirmed working order clears unknown flag
+            st_confirmed = default_symbol_state()
+            st_confirmed["trading_day"] = "2026-12-22"
+            st_confirmed["pending_order"] = {
+                "child_order_id": "c-known",
+                "client_order_id": "c-known",
+                "order_id": "ORD-123",
+                "native_id": "ORD-123",
+                "local_order_id": "ORD-123",
+                "contract_id": cid_pending,
+                "effect": "OPEN",
+                "direction": "LONG",
+                "original_qty": 1,
+                "filled_qty": 0,
+                "reported_fill_qty": 0,
+                "send_state": SendState.CALL_RETURNED.value,
+                "broker_state": "ALIVE",
+                "terminal_confirmed": False,
+                "submitted_at": 10.0,
+                "status": "SUBMITTED",
+            }
+            StateStore(state_path).save({cid_pending: st_confirmed, cid_idle: st_idle})
+            working_order = Order(
+                order_id="ORD-123",
+                contract=cid_pending,
+                side="BUY",
+                offset="OPEN",
+                quantity=1,
+                filled_quantity=0,
+                status=OrderStatus.SUBMITTED,
+            )
+            res_known = reconcile_pending_orders_once(
+                state_path,
+                _acct(orders=[working_order], captured_mono=300.0),
+                now_ts=1000.0,
+                bridge=bridge,
+            )
+            self.assertTrue(res_known.ok)
+            self.assertFalse(res_known.has_remaining_unknown)
+            self.assertEqual(res_known.states[cid_idle]["trading_day"], "2026-12-21")
+            self.assertEqual(res_known.states[cid_idle]["position"]["actual_qty"], 2)
+            self.assertEqual(bridge.calls[-1], ([], False))
+
+            # 5) Second clean run with no state diff sets dirty=False and skips save_if_dirty
+            with patch.object(StateStore, "save_if_dirty", side_effect=AssertionError("should not write when clean")):
+                res_clean = reconcile_pending_orders_once(
+                    state_path,
+                    _acct(orders=[working_order], captured_mono=310.0),
+                    now_ts=1005.0,
+                    bridge=bridge,
+                )
+            self.assertTrue(res_clean.ok)
+            self.assertFalse(res_clean.dirty)
+
 
 class V031M2MixedConfigTests(unittest.TestCase):
     """R25: mixed trade_file + inline runtime.trade override preserves saved value across restart & runtime save."""
