@@ -702,7 +702,9 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
                 )
                 app.processEvents()
                 self.assertFalse(win.alert_bar.isHidden())
-                self.assertIn("UNTRACKED_POS", win._header_bar.alert_label.text())
+                alert_text = win._header_bar.alert_label.text()
+                self.assertIn("[W101]", alert_text)
+                self.assertIn("未托管持仓", alert_text)
             finally:
                 win.stop_engine()
                 win.close()
@@ -974,6 +976,7 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
             settings={
                 "block_trading_breaks": False,
                 "geometry_filter_enabled": False,
+                "no_open_after_open": False,
                 "first_minute_jump_block_enabled": False,
                 "first_minute_hysteresis_enabled": False,
                 "morning_open_gap_block_enabled": True,
@@ -997,6 +1000,7 @@ class V01Fix05AndFix06RiskRefreshAndInputsTests(unittest.TestCase):
             settings={
                 "block_trading_breaks": False,
                 "geometry_filter_enabled": False,
+                "no_open_after_open": False,
                 "morning_open_gap_block_enabled": False,
                 "min_days_to_expiry": 5,
             },

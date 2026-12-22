@@ -97,8 +97,8 @@ class ServicesZeroQtTests(unittest.TestCase):
             # Locked when engine is running
             res_locked = svc.add_symbol(
                 {
-                    "name": "白银",
-                    "contract_id": "SHFE.ag2702",
+                    "name": "塑料",
+                    "contract_id": "DCE.l2701",
                     "open_offset": "20",
                     "stop_offset": "10",
                     "profit_offset": "30",
@@ -107,11 +107,25 @@ class ServicesZeroQtTests(unittest.TestCase):
             )
             self.assertFalse(res_locked.ok)
 
+            # Duplicate contract already in default symbols is rejected explicitly
+            existing_cid = svc.symbols[0]["contract_id"]
+            res_dup = svc.add_symbol(
+                {
+                    "name": "重复",
+                    "contract_id": existing_cid,
+                    "open_offset": "20",
+                    "stop_offset": "10",
+                    "profit_offset": "30",
+                },
+                engine_running=False,
+            )
+            self.assertFalse(res_dup.ok)
+
             # Add succeeds when idle and fills defaults
             res_add = svc.add_symbol(
                 {
-                    "name": "白银",
-                    "contract_id": "SHFE.ag2702",
+                    "name": "塑料",
+                    "contract_id": "DCE.l2701",
                     "open_offset": "20",
                     "stop_offset": "10",
                     "profit_offset": "30",
@@ -134,9 +148,9 @@ class ServicesZeroQtTests(unittest.TestCase):
             self.assertFalse(svc.find_symbol(target_cid)["enabled"])
 
             # Physical delete when flat
-            res_del = svc.remove_symbol("SHFE.ag2702", engine_running=False, latest_snapshot=acct)
+            res_del = svc.remove_symbol("DCE.l2701", engine_running=False, latest_snapshot=acct)
             self.assertTrue(res_del.ok)
-            self.assertIsNone(svc.find_symbol("SHFE.ag2702"))
+            self.assertIsNone(svc.find_symbol("DCE.l2701"))
 
     def test_account_service_gate_transitions_and_manual_commands(self) -> None:
         bridge = MockBridge(auto_fill=True, account_id="ACC-100")

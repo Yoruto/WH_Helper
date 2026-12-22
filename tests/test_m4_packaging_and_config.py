@@ -41,10 +41,20 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
             cfg_dir.mkdir(parents=True)
             for fname in ("runtime.json", "trade.json", "symbols.json", "symbols_night.json"):
                 shutil.copy2(_REPO_ROOT / "config" / fname, cfg_dir / fname)
+            # Normalize local exe_path in temp copy so developer machine settings do not skew test.
+            rt_tmp = json.loads((cfg_dir / "runtime.json").read_text(encoding="utf-8"))
+            rt_tmp.setdefault("bridges", {}).setdefault("wh6", {})["exe_path"] = ""
+            (cfg_dir / "runtime.json").write_text(
+                json.dumps(rt_tmp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
 
             orig_runtime = (cfg_dir / "runtime.json").read_text(encoding="utf-8")
             orig_trade = (cfg_dir / "trade.json").read_text(encoding="utf-8")
             orig_symbols = (cfg_dir / "symbols.json").read_text(encoding="utf-8")
+            expected_day_count = len(json.loads(orig_symbols)["symbols"])
+            expected_night_count = len(
+                json.loads((cfg_dir / "symbols_night.json").read_text(encoding="utf-8"))["symbols"]
+            )
 
             # Change CWD to an unrelated directory to prove zero CWD dependence
             other_cwd = Path(tmp) / "unrelated_cwd"
@@ -58,7 +68,7 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
 
                     svc = WorkbenchConfigService()
                     self.assertTrue(svc.loaded.is_split)
-                    self.assertEqual(len(svc.symbols), 6)
+                    self.assertEqual(len(svc.symbols), expected_day_count)
                     self.assertEqual(svc.state_file_path(), (root / ".local" / "wh6-bridge" / "state.json").resolve())
 
                     # Saving trade settings mutates ONLY trade.json
@@ -67,14 +77,29 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
                     self.assertEqual((cfg_dir / "symbols.json").read_text(encoding="utf-8"), orig_symbols)
                     self.assertEqual(json.loads((cfg_dir / "trade.json").read_text(encoding="utf-8"))["max_volume"], 12)
 
-                    # Adding a symbol mutates ONLY symbols.json
+                    # Duplicate add is rejected without mutating files
                     trade_after_save = (cfg_dir / "trade.json").read_text(encoding="utf-8")
+                    dup_res = svc.add_symbol(
+                        {
+                            "name": "重复",
+                            "contract_id": svc.symbols[0]["contract_id"],
+                            "tick_size": "1",
+                            "multiplier": "10",
+                            "open_offset": "20",
+                            "stop_offset": "10",
+                            "profit_offset": "30",
+                        },
+                        engine_running=False,
+                    )
+                    self.assertFalse(dup_res.ok)
+
+                    # Adding a new symbol mutates ONLY symbols.json
                     res = svc.add_symbol(
                         {
-                            "name": "白银",
-                            "contract_id": "SHFE.ag2702",
+                            "name": "塑料",
+                            "contract_id": "DCE.l2701",
                             "tick_size": "1",
-                            "multiplier": "15",
+                            "multiplier": "5",
                             "open_offset": "20",
                             "stop_offset": "10",
                             "profit_offset": "30",
@@ -85,12 +110,12 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
                     self.assertEqual((cfg_dir / "runtime.json").read_text(encoding="utf-8"), orig_runtime)
                     self.assertEqual((cfg_dir / "trade.json").read_text(encoding="utf-8"), trade_after_save)
                     sym_doc = json.loads((cfg_dir / "symbols.json").read_text(encoding="utf-8"))
-                    self.assertEqual(len(sym_doc["symbols"]), 7)
+                    self.assertEqual(len(sym_doc["symbols"]), expected_day_count + 1)
                     self.assertNotEqual((cfg_dir / "symbols.json").read_text(encoding="utf-8"), orig_symbols)
 
-                    # Switching to night symbols via override loads all 8 night contracts cleanly
+                    # Switching to night symbols via override loads all night contracts cleanly
                     night_loaded = load_app_config(symbols_override="config/symbols_night.json")
-                    self.assertEqual(len(night_loaded.config["symbols"]), 8)
+                    self.assertEqual(len(night_loaded.config["symbols"]), expected_night_count)
                     self.assertEqual(night_loaded.config["trade"]["max_volume"], 12)
 
                     # Bridge factory anchors credentials_file to portable root (never CWD)
@@ -250,6 +275,12 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
             cfg_dir.mkdir(parents=True)
             for fname in ("runtime.json", "trade.json", "symbols.json", "symbols_night.json"):
                 shutil.copy2(_REPO_ROOT / "config" / fname, cfg_dir / fname)
+            # Clear exe_path in temp copy so local machine config does not bypass discovery.
+            rt_tmp = json.loads((cfg_dir / "runtime.json").read_text(encoding="utf-8"))
+            rt_tmp.setdefault("bridges", {}).setdefault("wh6", {})["exe_path"] = ""
+            (cfg_dir / "runtime.json").write_text(
+                json.dumps(rt_tmp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
             orig_trade = (cfg_dir / "trade.json").read_text(encoding="utf-8")
             orig_symbols = (cfg_dir / "symbols.json").read_text(encoding="utf-8")
 

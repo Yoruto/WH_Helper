@@ -22,12 +22,22 @@ class WorkbenchIntegrationTests(unittest.TestCase):
         cfg = load_app_config(cfg_path).config
 
         mapping = extract_wh6_contract_map(cfg)
-        self.assertEqual(mapping["DCE.y2705"], "y2705")
-        self.assertEqual(mapping["DCE.p2705"], "p2705")
-        self.assertEqual(mapping["CZCE.OI705"], "OI705")
-        self.assertEqual(mapping["SHFE.ru2705"], "ru2705")
-        self.assertEqual(mapping["CFFEX.IC2703"], "IC2703")
-        self.assertEqual(mapping["CFFEX.IM2703"], "IM2703")
+        self.assertEqual(len(mapping), len(cfg["symbols"]))
+        for sym in cfg["symbols"]:
+            cid = sym["contract_id"]
+            self.assertEqual(mapping[cid], sym.get("wh6_code") or cid.split(".")[-1])
+
+        # Fixed fixture verifies CFFEX mapping independently of default symbols.json contents.
+        fixture_map = extract_wh6_contract_map(
+            {
+                "symbols": [
+                    {"contract_id": "CFFEX.IC2703", "wh6_code": "IC2703"},
+                    {"contract_id": "CFFEX.IM2703", "wh6_code": "IM2703"},
+                ]
+            }
+        )
+        self.assertEqual(fixture_map["CFFEX.IC2703"], "IC2703")
+        self.assertEqual(fixture_map["CFFEX.IM2703"], "IM2703")
 
         mock_bridge = create_bridge("mock", cfg, dry_run=True)
         self.assertIsInstance(mock_bridge, MockBridge)
@@ -64,19 +74,23 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 self.assertIsNotNone(launch_res)
                 assert launch_res is not None
                 self.assertTrue(launch_res.connected)
-                self.assertEqual(win.sym_table.rowCount(), 6)
+                initial_count = len(base_cfg["symbols"])
+                existing_ids = {s["contract_id"] for s in base_cfg["symbols"]}
+                self.assertEqual(win.sym_table.rowCount(), initial_count)
                 self.assertEqual(win.pos_table.rowCount(), 1)
                 self.assertEqual(win.pos_table.item(0, 0).text(), "DCE.y2705")
                 self.assertEqual(win.pos_table.item(0, 2).text(), "2")
 
-                # Add 4 contracts (黄金, 棕榈油2701, 橡胶2705已存在, 塑料) and sync watchlist
-                for name, cid in [
+                # Add candidate contracts (existing symbols rejected as duplicates) and sync watchlist
+                candidates = [
                     ("黄金", "SHFE.au2702"),
                     ("棕榈油", "DCE.p2701"),
                     ("橡胶", "SHFE.ru2705"),
                     ("塑料", "DCE.l2701"),
-                ]:
-                    win.add_symbol(
+                ]
+                added = 0
+                for name, cid in candidates:
+                    ok = win.add_symbol(
                         {
                             "name": name,
                             "contract_id": cid,
@@ -88,13 +102,18 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                             "order_volume": 1,
                         }
                     )
-                # SHFE.ru2705 is already in default symbols.json, so 3 new added -> total 9
-                self.assertEqual(win.sym_table.rowCount(), 9)
+                    if cid in existing_ids:
+                        self.assertFalse(ok)
+                    else:
+                        self.assertTrue(ok)
+                        added += 1
+                expected_count = initial_count + added
+                self.assertEqual(win.sym_table.rowCount(), expected_count)
                 sync_res = win.sync_watchlist_to_bridge()
                 self.assertIsNotNone(sync_res)
                 assert sync_res is not None
                 self.assertTrue(sync_res.ok)
-                self.assertEqual(len(bridge.get_watchlist()), 9)
+                self.assertEqual(len(bridge.get_watchlist()), expected_count)
                 self.assertIn("SHFE.au2702", bridge.get_watchlist())
                 self.assertIn("DCE.p2701", bridge.get_watchlist())
                 self.assertIn("DCE.l2701", bridge.get_watchlist())
@@ -103,7 +122,7 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 reloaded = json.loads(tmp_cfg.read_text(encoding="utf-8"))
                 reloaded_ids = [s["contract_id"] for s in reloaded["symbols"]]
                 self.assertIn("SHFE.au2702", reloaded_ids)
-                self.assertEqual(len(reloaded_ids), 9)
+                self.assertEqual(len(reloaded_ids), expected_count)
 
                 # Removing a contract with open position soft-disables instead of deleting
                 self.assertFalse(win.remove_symbol("DCE.y2705"))
@@ -171,8 +190,9 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 app.processEvents()
                 # Navigation sections match OnlineTrader-style workbench
                 self.assertEqual(win.nav_tabs.count(), 4)
-                self.assertEqual(win.cfg_sym_table.rowCount(), 6)
-                self.assertEqual(win.session_table.rowCount(), 6)
+                expected_rows = len(base_cfg["symbols"])
+                self.assertEqual(win.cfg_sym_table.rowCount(), expected_rows)
+                self.assertEqual(win.session_table.rowCount(), expected_rows)
 
                 # Edit trade parameter via exposed StrategyParametersPanel and save
                 win._show_section(2, 1)

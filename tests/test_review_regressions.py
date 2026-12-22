@@ -639,12 +639,13 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
             bridge = _TrackedBridge()
             win = StrategyWorkbench(config_path=tmp_cfg, bridge=bridge, auto_refresh_ms=0)
 
-            # Verify add_symbol uses single-source defaults (half_close_ratio=0.5, order_volume=0)
-            self.assertTrue(
+            # Verify duplicate contract already in default symbols is rejected
+            existing_cid = resolve_contract_id(win.config["symbols"][0])
+            self.assertFalse(
                 win.add_symbol(
                     {
-                        "name": "白银",
-                        "contract_id": "SHFE.ag2702",
+                        "name": "重复",
+                        "contract_id": existing_cid,
                         "tick_size": "1",
                         "multiplier": "15",
                         "open_offset": "20",
@@ -653,9 +654,23 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
                     }
                 )
             )
-            ag = next(s for s in win.config["symbols"] if resolve_contract_id(s) == "SHFE.ag2702")
-            self.assertEqual(ag["half_close_ratio"], "0.5")
-            self.assertEqual(ag["order_volume"], 0)
+            # Verify add_symbol uses single-source defaults (half_close_ratio=0.5, order_volume=0)
+            self.assertTrue(
+                win.add_symbol(
+                    {
+                        "name": "塑料",
+                        "contract_id": "DCE.l2701",
+                        "tick_size": "1",
+                        "multiplier": "5",
+                        "open_offset": "20",
+                        "stop_offset": "10",
+                        "profit_offset": "30",
+                    }
+                )
+            )
+            added = next(s for s in win.config["symbols"] if resolve_contract_id(s) == "DCE.l2701")
+            self.assertEqual(added["half_close_ratio"], "0.5")
+            self.assertEqual(added["order_volume"], 0)
 
             # Verify _on_trade_params_saved replaces dict reference atomically (no in-place clear)
             old_trade_ref = win.config["trade"]
