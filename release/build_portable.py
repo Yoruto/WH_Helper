@@ -32,6 +32,7 @@ FORBIDDEN_PACKAGED_NAMES = (
     ".local",
     "wh6_credentials.json",
     "wh6_credentials_release.json",
+    "wh6_local.json",
     "dingtalk.json",
     "alerts.json",
     "state.json",

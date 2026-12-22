@@ -292,14 +292,24 @@ class InMemoryAuxMarketFeedClient:
         self._reason = "CLOSED"
 
 
+def _prefer_console_python(executable: str) -> str:
+    """Prefer sibling ``python.exe`` over ``pythonw.exe`` for reliable stdin/stdout/stderr pipes."""
+    exe_path = Path(executable)
+    if exe_path.name.lower() == "pythonw.exe":
+        sibling = exe_path.with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return executable
+
+
 def resolve_ctp_worker_command(python_executable: str | None = None) -> list[str]:
-    """Build the read-only CTP worker launch command for source and frozen EXE builds."""
+    """Build the read-only CTP worker launch command for source, green, and frozen EXE builds."""
     if python_executable is not None:
-        return [python_executable, "-X", "utf8", "-m", "strategy_core.market.ctp_worker"]
+        return [_prefer_console_python(python_executable), "-X", "utf8", "-m", "strategy_core.market.ctp_worker"]
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable).resolve()
         return [str(exe), "--ctp-worker"]
-    return [sys.executable, "-X", "utf8", "-m", "strategy_core.market.ctp_worker"]
+    return [_prefer_console_python(sys.executable), "-X", "utf8", "-m", "strategy_core.market.ctp_worker"]
 
 
 class SubprocessCtpMarketClient:

@@ -9,14 +9,18 @@ from typing import Any, Mapping, Sequence
 
 from contracts import (
     AccountSnapshot,
+    DEFAULT_WH6_LOCAL_CONFIG_FILE,
     LoadedConfig,
     TradingBridge,
     is_terminal_order_status,
     load_app_config,
+    load_wh6_local_exe_path,
+    resolve_app_path,
     resolve_bridge_state_path,
     save_runtime_config,
     save_symbols_config,
     save_trade_config,
+    save_wh6_local_exe_path,
 )
 from strategy_core.runtime import default_symbol_spec, resolve_contract_id
 from strategy_core.state import StateStore
@@ -114,20 +118,41 @@ class WorkbenchConfigService:
             save_runtime_config(self.loaded)
         self._notify_bridge_map(bridge)
 
-    def auto_configure_wh6_exe_path(self, *, bridge: TradingBridge | None = None) -> Path | None:
-        """Discover installed WH6 simulation path when missing/stale and persist it to runtime config."""
-        bridges_cfg = self.config.setdefault("bridges", {})
-        if not isinstance(bridges_cfg, dict):
-            bridges_cfg = {}
-            self.config["bridges"] = bridges_cfg
-        wh6_cfg = bridges_cfg.setdefault("wh6", {})
-        if not isinstance(wh6_cfg, dict):
-            wh6_cfg = {}
-            bridges_cfg["wh6"] = wh6_cfg
+    def local_wh6_config_path(self) -> Path:
+        return resolve_app_path(DEFAULT_WH6_LOCAL_CONFIG_FILE, base=self.base_dir)
 
-        current_raw = str(wh6_cfg.get("exe_path") or "").strip()
-        if current_raw and Path(current_raw).is_file():
-            return Path(current_raw)
+    def cached_wh6_exe_path(self) -> str:
+        return load_wh6_local_exe_path(base=self.base_dir)
+
+    @staticmethod
+    def _sync_bridge_exe_path(bridge: TradingBridge | None, exe_path: Path) -> None:
+        if bridge is None:
+            return
+        if hasattr(bridge, "exe_path"):
+            setattr(bridge, "exe_path", str(exe_path))
+        rec = getattr(bridge, "_recovery", None)
+        if rec is not None and hasattr(rec, "exe_path"):
+            setattr(rec, "exe_path", str(exe_path))
+
+    def auto_configure_wh6_exe_path(self, *, bridge: TradingBridge | None = None) -> Path | None:
+        """Discover installed WH6 simulation path when missing/stale and cache it in ``.local/wh6_local.json``.
+
+        Never mutates ``config/runtime.json`` so the tracked/packaged config template stays clean.
+        """
+        bridges_cfg = self.config.get("bridges")
+        wh6_cfg = bridges_cfg.get("wh6") if isinstance(bridges_cfg, dict) else None
+        if isinstance(wh6_cfg, dict):
+            current_raw = str(wh6_cfg.get("exe_path") or "").strip()
+            if current_raw and Path(current_raw).is_file():
+                resolved = Path(current_raw)
+                self._sync_bridge_exe_path(bridge, resolved)
+                return resolved
+
+        cached_raw = load_wh6_local_exe_path(base=self.base_dir)
+        if cached_raw and Path(cached_raw).is_file():
+            resolved = Path(cached_raw)
+            self._sync_bridge_exe_path(bridge, resolved)
+            return resolved
 
         try:
             from bridges.wh6.launcher import discover_wh6_exe_paths
@@ -139,14 +164,8 @@ class WorkbenchConfigService:
             return None
 
         chosen = discovered[0]
-        wh6_cfg["exe_path"] = str(chosen)
-        save_runtime_config(self.loaded)
-        if bridge is not None:
-            if hasattr(bridge, "exe_path"):
-                setattr(bridge, "exe_path", str(chosen))
-            rec = getattr(bridge, "_recovery", None)
-            if rec is not None and hasattr(rec, "exe_path"):
-                setattr(rec, "exe_path", str(chosen))
+        save_wh6_local_exe_path(chosen, base=self.base_dir)
+        self._sync_bridge_exe_path(bridge, chosen)
         return chosen
 
     def save_symbols(self, bridge: TradingBridge | None = None) -> None:

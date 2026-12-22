@@ -18,6 +18,7 @@ from contracts.market import MarketFeed, MarketQuote
 from contracts.paths import (
     APP_VERSION,
     DEFAULT_MOCK_STATE_FILE,
+    DEFAULT_WH6_LOCAL_CONFIG_FILE,
     DEFAULT_WH6_STATE_FILE,
     LoadedConfig,
     app_root,
@@ -26,11 +27,13 @@ from contracts.paths import (
     is_frozen,
     load_app_config,
     load_build_info,
+    load_wh6_local_exe_path,
     resolve_app_path,
     resolve_bridge_state_path,
     save_runtime_config,
     save_symbols_config,
     save_trade_config,
+    save_wh6_local_exe_path,
 )
 from contracts.models import (
     TERMINAL_ORDER_STATUSES,
@@ -55,6 +58,7 @@ from contracts.models import (
 __all__ = [
     "APP_VERSION",
     "DEFAULT_MOCK_STATE_FILE",
+    "DEFAULT_WH6_LOCAL_CONFIG_FILE",
     "DEFAULT_WH6_STATE_FILE",
     "AccountConnectionReport",
     "AccountConnectionState",
@@ -94,10 +98,12 @@ __all__ = [
     "is_terminal_order_status",
     "load_app_config",
     "load_build_info",
+    "load_wh6_local_exe_path",
     "redact_sensitive_text",
     "resolve_app_path",
     "resolve_bridge_state_path",
     "save_runtime_config",
     "save_symbols_config",
     "save_trade_config",
+    "save_wh6_local_exe_path",
 ]

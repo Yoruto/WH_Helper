@@ -250,7 +250,7 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
             self.assertTrue(fallback_file.is_file())
             self.assertEqual(json.loads(fallback_file.read_text(encoding="utf-8"))["mode"], "fallback")
 
-    def test_auto_discover_wh6_exe_path_prioritizes_simulation_and_writes_runtime_json(self) -> None:
+    def test_auto_discover_wh6_exe_path_prioritizes_simulation_and_writes_local_cache(self) -> None:
         from bridges.wh6.launcher import discover_wh6_exe_paths
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,17 +270,17 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
                 found = discover_wh6_exe_paths()
             self.assertEqual(found[0], sim_exe)
 
-            # Auto-init writes discovered exe_path into runtime.json without mutating trade.json/symbols.json
+            # Auto-init caches discovered exe_path in .local/wh6_local.json without mutating config/*.json
             cfg_dir = root / "app" / "config"
             cfg_dir.mkdir(parents=True)
             for fname in ("runtime.json", "trade.json", "symbols.json", "symbols_night.json"):
                 shutil.copy2(_REPO_ROOT / "config" / fname, cfg_dir / fname)
-            # Clear exe_path in temp copy so local machine config does not bypass discovery.
             rt_tmp = json.loads((cfg_dir / "runtime.json").read_text(encoding="utf-8"))
             rt_tmp.setdefault("bridges", {}).setdefault("wh6", {})["exe_path"] = ""
             (cfg_dir / "runtime.json").write_text(
                 json.dumps(rt_tmp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
+            orig_rt = (cfg_dir / "runtime.json").read_text(encoding="utf-8")
             orig_trade = (cfg_dir / "trade.json").read_text(encoding="utf-8")
             orig_symbols = (cfg_dir / "symbols.json").read_text(encoding="utf-8")
 
@@ -288,10 +288,22 @@ class SplitConfigAndPathAnchoringTests(unittest.TestCase):
             with patch("bridges.wh6.launcher.discover_wh6_exe_paths", return_value=[sim_exe]):
                 chosen = svc.auto_configure_wh6_exe_path()
             self.assertEqual(chosen, sim_exe)
-            saved_rt = json.loads((cfg_dir / "runtime.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved_rt["bridges"]["wh6"]["exe_path"], str(sim_exe))
+            local_cache = root / "app" / ".local" / "wh6_local.json"
+            self.assertTrue(local_cache.is_file())
+            self.assertEqual(json.loads(local_cache.read_text(encoding="utf-8"))["exe_path"], str(sim_exe))
+            self.assertEqual((cfg_dir / "runtime.json").read_text(encoding="utf-8"), orig_rt)
             self.assertEqual((cfg_dir / "trade.json").read_text(encoding="utf-8"), orig_trade)
             self.assertEqual((cfg_dir / "symbols.json").read_text(encoding="utf-8"), orig_symbols)
+
+            # Subsequent startup reads cached path from .local/wh6_local.json without rediscovery
+            with patch("bridges.wh6.launcher.discover_wh6_exe_paths", side_effect=AssertionError("should use cache")):
+                self.assertEqual(svc.auto_configure_wh6_exe_path(), sim_exe)
+
+            # create_bridge picks up cached exe_path when runtime.json leaves exe_path empty
+            bridge = create_bridge("wh6", svc.config, base_dir=svc.base_dir)
+            self.assertIsInstance(bridge, WH6Bridge)
+            assert isinstance(bridge, WH6Bridge)
+            self.assertEqual(bridge.exe_path, str(sim_exe))
 
 
 if __name__ == "__main__":

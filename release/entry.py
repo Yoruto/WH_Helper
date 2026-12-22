@@ -132,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         v_parsed = v_parser.parse_args(args[1:])
         return _run_verify_runtime(output_path=v_parsed.output)
 
-    # 2b) First-run / post-install client initialization: auto-discover WH6 path and write to runtime.json
+    # 2b) First-run / post-install client initialization: auto-discover WH6 path and cache in .local/wh6_local.json
     if args[:1] == ["--init-config"]:
         _ensure_src_on_path()
         i_parser = argparse.ArgumentParser(prog="WH_Helper --init-config")

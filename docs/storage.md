@@ -34,7 +34,8 @@
 | 路径 | 用途 | 分发规则 |
 | --- | --- | --- |
 | `.local/wh6_credentials.json` | 本机文华 6 模拟账号与密码（及可选 `exe_path`） | 严禁提交 Git、严禁随包分发 |
-| `.local/wh6_credentials_release.json` | 安装器构建可选引用的模拟凭证（见 [WH_Helper.iss](../release/WH_Helper.iss)） | 仅通过获准私有渠道使用 |
+| `.local/wh6_credentials_release.json` | 客户默认绿色包（[build_green.py](../release/build_green.py)）与可选安装器（[WH_Helper.iss](../release/WH_Helper.iss)）构建引用的 WH6 模拟版默认凭证 | 仅通过获准私有渠道使用，严禁提交 Git 或打印明文 |
+| `.local/wh6_local.json` | 本机自动探测缓存的 WH6 模拟版 `exe_path`（保持 `config/runtime.json` 干净） | 严禁提交 Git、严禁随包分发 |
 | `.local/wh6-bridge/state.json` | WH6 模式 `StateStore` 持久化状态 | 严禁提交 Git、严禁与 Mock 混用 |
 | `.local/mock-bridge/state.json` | Mock 模式隔离状态（`resolve_bridge_state_path()` 自动隔离） | 严禁提交 Git |
 | `.local/workbench_runtime.log` | 工作台滚动运行日志（默认 10 MB × 5 备份，自动脱敏） | 严禁随包分发 |

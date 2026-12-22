@@ -14,6 +14,7 @@ DEFAULT_RUNTIME_CONFIG_REL = Path("config") / "runtime.json"
 LEGACY_SINGLE_CONFIG_REL = Path("config") / "symbols_sim.json"
 DEFAULT_WH6_STATE_FILE = ".local/wh6-bridge/state.json"
 DEFAULT_MOCK_STATE_FILE = ".local/mock-bridge/state.json"
+DEFAULT_WH6_LOCAL_CONFIG_FILE = ".local/wh6_local.json"
 
 
 def is_frozen() -> bool:
@@ -80,6 +81,36 @@ def resolve_bridge_state_path(
             return resolve_app_path(DEFAULT_MOCK_STATE_FILE, base=base)
         return resolve_app_path(raw_state, base=base)
     return resolve_app_path(raw_state or DEFAULT_WH6_STATE_FILE, base=base)
+
+
+def load_wh6_local_exe_path(*, base: Path | None = None) -> str:
+    """Read the machine-local cached WH6 ``exe_path`` from ``.local/wh6_local.json``."""
+    path = resolve_app_path(DEFAULT_WH6_LOCAL_CONFIG_FILE, base=base)
+    if not path.is_file():
+        return ""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    return str(raw.get("exe_path") or "").strip()
+
+
+def save_wh6_local_exe_path(exe_path: str | Path, *, base: Path | None = None) -> Path:
+    """Atomically persist the machine-local discovered WH6 ``exe_path`` in ``.local/wh6_local.json``."""
+    path = resolve_app_path(DEFAULT_WH6_LOCAL_CONFIG_FILE, base=base)
+    doc: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                doc = dict(raw)
+        except Exception:
+            doc = {}
+    doc["exe_path"] = str(exe_path).strip()
+    _atomic_write_json(path, doc)
+    return path
 
 
 def default_config_path(*, base: Path | None = None) -> Path:

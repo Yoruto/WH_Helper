@@ -66,6 +66,6 @@ Bridges (src/bridges/)
 | **Mock 离线桥接** | [bridges/mock/bridge.py](../src/bridges/mock/bridge.py) | 离线撮合与测试仿真实现 | 读写 `wh6` 状态文件或接入实盘 |
 | **工作台壳层与服务** | [workbench/app.py](../src/workbench/app.py)、[factory.py](../src/workbench/factory.py)、[view_state.py](../src/workbench/view_state.py)、[instrument_identity.py](../src/workbench/instrument_identity.py)、`src/workbench/services/` | 窗口装配、引擎启停、配置校验与保存、合约 CSV/XLSX 导入导出、状态投影 | 直接覆写 `state.json`、绕过 Core/Bridge 发单；纯逻辑模块严禁导入 `PySide6` |
 | **工作台纯渲染视图** | `src/workbench/views/`（`header_bar.py`、`workspace_view.py`、`orders_view.py`、`strategy_view.py`、`diagnostics_view.py`、`symbol_dialog.py`、`common.py`） | 仅基于投影视图状态渲染 UI 与派发用户意图 | 导入 `bridges`、`contracts`、`strategy_core.state`、`workbench.services` |
-| **发行与工具** | `release/`（`entry.py`、`build_portable.py`、`WH_Helper.spec`、`WH_Helper.iss`）、`tools/wh6_inspector/` | 统一引导（含 `--ctp-worker` / `--verify-runtime` / `--smoke-test`）、便携打包审计、安装器与只读 UI 探测器 | 修改交易策略语义或夹带 `.local/` 隐私 |
+| **发行与工具** | `release/`（`build_green.py`、`requirements-green.lock`、`entry.py`、`build_portable.py`、`WH_Helper.spec`、`WH_Helper.iss`）、`tools/wh6_inspector/` | 绿色免安装客户包与审计、PyInstaller 统一引导（含 `--ctp-worker` / `--verify-runtime` / `--smoke-test`）与脱敏便携打包、可选安装器与只读 UI 探测器 | 修改交易策略语义、在脱敏包夹带 `.local/` 隐私或纳入实盘凭证 |
 
 上述工作台分层边界由 [tests/workbench/test_architecture_boundaries.py](../tests/workbench/test_architecture_boundaries.py) 自动校验。

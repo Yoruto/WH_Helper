@@ -203,7 +203,10 @@ class StrategyWorkbench(QMainWindow):
         auto_wh6_path: Path | None = None
         if not self._custom_bridge and self._config_service.active_bridge_name == "wh6":
             try:
-                prev_exe = str(((self.config.get("bridges") or {}).get("wh6") or {}).get("exe_path") or "").strip()
+                prev_exe = (
+                    str(((self.config.get("bridges") or {}).get("wh6") or {}).get("exe_path") or "").strip()
+                    or self._config_service.cached_wh6_exe_path()
+                )
                 found_exe = self._config_service.auto_configure_wh6_exe_path(bridge=self._bridge)
                 if found_exe is not None and str(found_exe) != prev_exe:
                     auto_wh6_path = found_exe
@@ -212,7 +215,7 @@ class StrategyWorkbench(QMainWindow):
         self._build_ui(default_bridge=resolved_bridge_name)
         self._apply_initial_geometry()
         if auto_wh6_path is not None:
-            self.append_log(f"[初始化] 已自动发现文华6模拟版路径并写入配置: {auto_wh6_path}")
+            self.append_log(f"[初始化] 已自动发现文华6模拟版路径并写入 .local/wh6_local.json: {auto_wh6_path}")
         self._load_saved_states()
         self._populate_symbols_table()
         self._refresh_session_table()

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from bridges.mock import MockBridge
-from contracts import BridgeError, TradingBridge, resolve_app_path
+from contracts import BridgeError, TradingBridge, load_wh6_local_exe_path, resolve_app_path
 
 
 def extract_wh6_contract_map(config: dict[str, Any]) -> dict[str, str]:
@@ -41,6 +41,10 @@ def create_bridge(
 
         wh6_cfg = (config.get("bridges") or {}).get("wh6") or {}
         raw_exe = str(wh6_cfg.get("exe_path") or "").strip() or None
+        if raw_exe is None and base_dir is not None:
+            cached_exe = load_wh6_local_exe_path(base=base_dir)
+            if cached_exe:
+                raw_exe = cached_exe
         raw_cred = str(wh6_cfg.get("credentials_file") or ".local/wh6_credentials.json").strip()
         resolved_cred = str(resolve_app_path(raw_cred, base=base_dir))
         raw_expected = str(wh6_cfg.get("expected_account") or "").strip() or None

@@ -13,11 +13,25 @@ from strategy_core.market.ctp_market import SubprocessCtpMarketClient
 from strategy_core.market.market_data import CtpFeedConfig, MarketQuoteSnapshot
 
 
+def _prefer_console_python(executable: str) -> str:
+    """When running under ``pythonw.exe``, prefer sibling ``python.exe`` for IPC pipes.
+
+    ``SubprocessCtpMarketClient`` already sets ``CREATE_NO_WINDOW``, so no console window appears.
+    """
+    exe_path = Path(executable)
+    if exe_path.name.lower() == "pythonw.exe":
+        sibling = exe_path.with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return executable
+
+
 def resolve_ctp_python(preferred: str | Path | None = None) -> str:
     """Resolve the runtime executable for spawning the read-only CTP MdApi worker.
 
     - Frozen portable mode: returns the frozen ``WH_Helper.exe`` itself (launched via ``--ctp-worker``).
-    - Source mode: honors explicit ``preferred``, ``WH_CTP_PYTHON`` env var, or current ``sys.executable``
+    - Source / green embeddable mode: honors explicit ``preferred``, ``WH_CTP_PYTHON`` env var,
+      or current ``sys.executable`` (preferring sibling ``python.exe`` over ``pythonw.exe``)
       when ``openctp_ctp`` is importable. Never hardcodes external project paths.
     """
     if preferred is not None:
@@ -28,7 +42,7 @@ def resolve_ctp_python(preferred: str | Path | None = None) -> str:
     if is_frozen():
         return str(Path(sys.executable).resolve())
     if importlib.util.find_spec("openctp_ctp") is not None:
-        return sys.executable
+        return _prefer_console_python(sys.executable)
     raise RuntimeError(
         "当前 Python 环境未安装 openctp-ctp；请在项目环境安装 openctp-ctp 或通过 WH_CTP_PYTHON 指定包含 openctp-ctp 的解释器"
     )

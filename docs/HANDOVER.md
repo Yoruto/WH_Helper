@@ -23,16 +23,16 @@
 | PySide6 工作台与合约编辑/导入导出 | [工作台](workbench.md) |
 | 拆分配置、凭证与状态持久化 | [存储与配置](storage.md) |
 | 回归测试与独立验收 | [测试与验收](testing.md) · [复审回归与发布清单](v0.1/review-release-checklist.md) |
-| 便携打包、安装器与交付审计 | [交付与打包](delivery.md) |
+| 绿色免安装包、便携打包与交付审计 | [交付与打包](delivery.md) |
 | 现场故障、弹窗采样与日志排查 | [诊断与排障](diagnostics.md) · [WH6 探测器](../tools/wh6_inspector/README.md) |
 
 ## 未决事项
 
 - **OnlineTrader 对齐改造实机复验与夜盘浸泡**：`2026-12-21` 全天已完成 WH6 模拟盘实测（上午 `10:18–11:30` 基于 `28c7c4d`；下午 `13:36–15:00:47` 基于 `c09d3a2`）。下午盘已验证 `CONFIRMED_NO_DIALOG` `128/128`（100%）、交易时段 `UNKNOWN_NO_ORDER_ID` `0`、`S04_PRICE:PRICE_DRIFT:actual='对手价'` `0`、`STATE_DRIFT` `0`（仅 `15:00:30` 闭市后 `al2702` 平仓有 1 次）；但暴露出 `au2702` 未确认 `UNKNOWN` 冻结全下午及 `sc2702` 孤立 `LONG×1`（`2L3H736029`）未自动收敛。当前工作树已按 OnlineTrader（`dde3f10`）落地 `local_ttl_expiry` + `CONVERGE_EXCESS_POS` + `SCHEDULED_CLOSE` 优先调度 + `native_offset="OPEN"` 修复，待完成**带新代码实机复验**（含可见确认弹窗点击路径）与完整夜盘浸泡（清单见 [review-release-checklist.md](v0.1/review-release-checklist.md) 与 [automatic-runtime-recovery.md §11](v0.1/automatic-runtime-recovery.md#11-测试矩阵与验收标准)）。
 - **可选同账户只读查询 API 评估**：当前 CTP Worker 仅创建 `MdApi`；若模拟柜台支持同账户只读查询且验证一致性无冲突，再考虑作为补充核对来源。
-- **安装器与凭证管理**：`release/WH_Helper.iss` 已就绪，需确认发布时是否默认内置模拟凭证及对应的私有分发渠道约束。
+- **默认客户交付物切换为完整绿色包**：已新增 `release/build_green.py` 与 `release/requirements-green.lock`，默认交付物统一为 `dist/WH_Helper_v<version>-green-with-sim-account.zip`（官方 Python Embeddable + 精简依赖 + 默认配置 + WH6 模拟版默认账号，无自编译 EXE / 无 `使用说明.txt` / 无 `排查故障.bat`）；`release/build_portable.py` 保留用于脱敏 PyInstaller 便携包，`release/WH_Helper.iss` 保留为备选。待在干净 Windows 环境完成解压实测并确认 `config/runtime.json` 本地开发路径已清理后再执行正式出包。
 - **v0.1 文档整合**：已删除/合并与顶层文档重复的 `docs/v0.1/{architecture,runtime,delivery-testing,review-remediation}.md`，现行规范统一以 `docs/*.md`、`docs/v0.1/automatic-runtime-recovery.md`、`docs/v0.1/bridge-recovery.md` 与 `docs/v0.1/review-release-checklist.md` 为准。
 
 ## 核实版本与交付状态
 
-源码以 `git rev-parse HEAD` 与 `git status --short` 确认提交和未提交差异。便携包构建元数据保存在 `_internal/build_info.json`（含 `version`、`commit`、`built_at`），参考 OnlineTrader 基线 SHA 记录在 [release/build_portable.py](../release/build_portable.py) 中。交付制品时核对 ZIP 内容、安装器、SHA-256 校验文件以及对应测试/验收记录。
+源码以 `git rev-parse HEAD` 与 `git status --short` 确认提交和未提交差异。构建元数据保存在绿色包根目录 `build_info.json`（或 PyInstaller 便携包 `_internal/build_info.json`），含 `version`、`commit`、`built_at`，参考 OnlineTrader 基线 SHA 记录在 [release/build_portable.py](../release/build_portable.py) 中。交付制品时核对 ZIP 内容、SHA-256 校验文件以及对应测试/验收记录。
