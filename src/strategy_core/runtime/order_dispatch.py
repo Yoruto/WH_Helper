@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
 import inspect
 import time
 from typing import Any, Callable
@@ -40,12 +41,32 @@ from strategy_core.state.reconcile import order_remaining_qty, record_open_rejec
 _BEIJING = timezone(timedelta(hours=8))
 
 
+class DispatchDisposition(str, Enum):
+    """Single authoritative classification of an order dispatch attempt."""
+
+    DRY_RUN = "DRY_RUN"
+    PRE_SEND_RECOVERABLE = "PRE_SEND_RECOVERABLE"
+    PRE_SEND_FATAL_SAFETY = "PRE_SEND_FATAL_SAFETY"
+    IN_FLIGHT_OR_UNKNOWN = "IN_FLIGHT_OR_UNKNOWN"
+    FILLED = "FILLED"
+    BROKER_TERMINAL_FAIL = "BROKER_TERMINAL_FAIL"
+
+
 _DEFINITELY_NOT_SENT_ERROR_CODES = frozenset(
     {
         "E_WH6_PRE_SEND",
         "E_WH6_SAFETY",
         "E_WH6_PAUSED",
         "E_WH6_LOCK_TIMEOUT",
+        "E_WH6_ACCOUNT_MISMATCH",
+        "E_STATE_PERSIST_FAILED",
+        "E_UNSUPPORTED_INTENT",
+        "E_NOT_CONNECTED",
+    }
+)
+
+_FATAL_PRE_SEND_ERROR_CODES = frozenset(
+    {
         "E_WH6_ACCOUNT_MISMATCH",
         "E_STATE_PERSIST_FAILED",
         "E_UNSUPPORTED_INTENT",
@@ -62,37 +83,75 @@ _SKIP_OPEN_REJECT_ERROR_CODES = frozenset(
     }
 )
 
-_LOCAL_PRE_SEND_BLOCK_TOKENS = (
-    "INTENT_EXPIRED",
-    "SESSION_CLOSED",
-    "TRADING_BREAK",
-    "SESSION_SEGMENT_CHANGED",
-    "SESSION_CHANGED",
-    "STRATEGY_STOPPED",
-    "CALENDAR_COVERAGE_UNKNOWN",
-    "PRICE_CONTEXT_EXPIRED",
-    "OPENING_WAIT",
-    "STATE_PERSIST_DIRTY",
-    "执行许可已失效",
-)
+
+def _classify_dispatch_outcome(
+    res: ExecutionResult,
+    *,
+    boundary_crossed: bool,
+) -> DispatchDisposition:
+    """Classify a dispatch outcome from authoritative boundary and send flags only.
+
+    Never relies on fragile reason-text token whitelists. Once ``boundary_crossed``
+    is True (or ``send_possible`` / ``order_id`` indicates possible submission), an
+    attempt can NEVER be classified as pre-send not-sent.
+    """
+    raw = res.raw_details or {}
+    if _is_dry_run_diagnostic(res):
+        return DispatchDisposition.DRY_RUN
+
+    err_code = str(raw.get("error_code") or "")
+    has_order_id = bool(str(res.order_id or "").strip())
+    send_possible = bool(raw.get("send_possible"))
+    definitely_not_sent = bool(raw.get("definitely_not_sent"))
+
+    if (
+        not res.ok
+        and res.status != OrderStatus.UNKNOWN
+        and not boundary_crossed
+        and not send_possible
+        and not has_order_id
+        and definitely_not_sent
+    ):
+        if err_code in _FATAL_PRE_SEND_ERROR_CODES:
+            return DispatchDisposition.PRE_SEND_FATAL_SAFETY
+        return DispatchDisposition.PRE_SEND_RECOVERABLE
+
+    if res.ok and res.status == OrderStatus.FILLED:
+        return DispatchDisposition.FILLED
+
+    if res.status == OrderStatus.UNKNOWN or (res.ok and not is_terminal_order_status(res.status)):
+        return DispatchDisposition.IN_FLIGHT_OR_UNKNOWN
+
+    if res.status in {OrderStatus.REJECTED, OrderStatus.CANCELED} or not res.ok:
+        return DispatchDisposition.BROKER_TERMINAL_FAIL
+
+    return DispatchDisposition.IN_FLIGHT_OR_UNKNOWN
+
+
+def _is_pre_send_disposition(disposition: DispatchDisposition | str | None) -> bool:
+    return disposition in {
+        DispatchDisposition.DRY_RUN,
+        DispatchDisposition.DRY_RUN.value,
+        DispatchDisposition.PRE_SEND_RECOVERABLE,
+        DispatchDisposition.PRE_SEND_RECOVERABLE.value,
+        DispatchDisposition.PRE_SEND_FATAL_SAFETY,
+        DispatchDisposition.PRE_SEND_FATAL_SAFETY.value,
+    }
 
 
 def _is_pre_send_local_block(res: ExecutionResult) -> bool:
     """Return True when an order was provably blocked locally before any broker submission."""
-    if res.ok or res.status == OrderStatus.UNKNOWN:
-        return False
     raw = res.raw_details or {}
-    if not bool(raw.get("definitely_not_sent")) or bool(raw.get("send_possible")):
-        return False
-    err_code = str(raw.get("error_code") or "")
-    reason = str(res.reason or "")
-    if err_code in _SKIP_OPEN_REJECT_ERROR_CODES:
-        return True
-    if reason.startswith(("INTENT_EXPIRED:", "执行许可已失效:")):
-        return True
-    if err_code == "E_WH6_PRE_SEND" and any(tok in reason for tok in _LOCAL_PRE_SEND_BLOCK_TOKENS):
-        return True
-    return False
+    disp = raw.get("dispatch_disposition")
+    if disp is not None:
+        return disp in {
+            DispatchDisposition.PRE_SEND_RECOVERABLE.value,
+            DispatchDisposition.PRE_SEND_FATAL_SAFETY.value,
+        }
+    return _classify_dispatch_outcome(res, boundary_crossed=bool(raw.get("boundary_crossed"))) in {
+        DispatchDisposition.PRE_SEND_RECOVERABLE,
+        DispatchDisposition.PRE_SEND_FATAL_SAFETY,
+    }
 
 
 def _is_definitely_not_sent_error(exc: BridgeError) -> bool:
@@ -176,14 +235,16 @@ def _record_order_outcome(
     target_meta: dict[str, Any] | None = None,
     entry_kind: str | None = None,
     is_night: bool = False,
+    disposition: DispatchDisposition | None = None,
 ) -> None:
     raw = res.raw_details or {}
     err_code = str(raw.get("error_code") or "")
+    eff_disp = disposition or _classify_dispatch_outcome(res, boundary_crossed=bool(raw.get("boundary_crossed")))
     existing_pending = state.get("pending_order")
     same_staged_pending = (
         isinstance(existing_pending, dict) and existing_pending.get("client_order_id") == intent.client_order_id
     )
-    if _is_dry_run_diagnostic(res):
+    if eff_disp == DispatchDisposition.DRY_RUN:
         if same_staged_pending:
             state["pending_order"] = None
         return
@@ -216,10 +277,17 @@ def _record_order_outcome(
         else None
     )
 
-    if err_code != "E_STATE_PERSIST_FAILED" and not bool(raw.get("definitely_not_sent")):
+    if (
+        eff_disp
+        not in {
+            DispatchDisposition.PRE_SEND_RECOVERABLE,
+            DispatchDisposition.PRE_SEND_FATAL_SAFETY,
+        }
+        and err_code != "E_STATE_PERSIST_FAILED"
+    ):
         _increment_daily_order_count(state, trading_day)
 
-    if res.ok and res.status == OrderStatus.FILLED:
+    if eff_disp == DispatchDisposition.FILLED:
         if same_staged_pending:
             state["pending_order"] = None
         if intent.offset == "OPEN" and target_meta is not None:
@@ -244,7 +312,7 @@ def _record_order_outcome(
 
     # Always preserve pending_order for UNKNOWN (even when res.ok is False) and non-terminal active orders.
     # Defensive FIX-R01 guard: a non-terminal active order without an assigned order_id MUST stay UNKNOWN.
-    if res.status == OrderStatus.UNKNOWN or (res.ok and not is_terminal_order_status(res.status)):
+    if eff_disp == DispatchDisposition.IN_FLIGHT_OR_UNKNOWN:
         resolved_oid = str(res.order_id or "").strip() or None
         is_unknown_outcome = res.status == OrderStatus.UNKNOWN or resolved_oid is None
         send_state = SendState.UNKNOWN.value if is_unknown_outcome else SendState.CALL_RETURNED.value
@@ -275,10 +343,9 @@ def _record_order_outcome(
     if same_staged_pending:
         state["pending_order"] = None
     if (
-        intent.offset == "OPEN"
-        and (not res.ok or res.status in {OrderStatus.REJECTED, OrderStatus.CANCELED})
+        eff_disp == DispatchDisposition.BROKER_TERMINAL_FAIL
+        and intent.offset == "OPEN"
         and err_code not in _SKIP_OPEN_REJECT_ERROR_CODES
-        and not _is_pre_send_local_block(res)
     ):
         record_open_reject(state)
 
@@ -323,6 +390,7 @@ def _submit_order_with_boundary(
     store: StateStore | None = None,
     all_states: dict[str, dict[str, Any]] | None = None,
     check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    on_pre_send_abort: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Persist SEND_POSSIBLE before crossing S07 boundary, dispatch order, and classify failures safely."""
     account_baseline_ids = sorted({o.order_id.strip() for o in (account.orders or []) if (o.order_id or "").strip()})
@@ -394,6 +462,7 @@ def _submit_order_with_boundary(
         supports_boundary_cb = False
         supports_allow_cb = False
 
+    proven_not_sent_exc = False
     try:
         submit_kwargs: dict[str, Any] = {}
         if supports_allow_cb and check_execution_allowed is not None:
@@ -415,6 +484,7 @@ def _submit_order_with_boundary(
             res = bridge.submit_order(intent, **submit_kwargs)
     except BridgeError as exc:
         if _is_definitely_not_sent_error(exc):
+            proven_not_sent_exc = True
             res = ExecutionResult(
                 ok=False,
                 status=OrderStatus.REJECTED,
@@ -438,6 +508,21 @@ def _submit_order_with_boundary(
                 },
             )
 
+    eff_boundary_crossed = False if proven_not_sent_exc else boundary_crossed
+    disposition = _classify_dispatch_outcome(res, boundary_crossed=eff_boundary_crossed)
+    raw_meta = dict(res.raw_details or {})
+    raw_meta["dispatch_disposition"] = disposition.value
+    raw_meta["boundary_crossed"] = eff_boundary_crossed
+    res = ExecutionResult(
+        ok=res.ok,
+        status=res.status,
+        reason=res.reason,
+        order_id=res.order_id,
+        client_order_id=res.client_order_id,
+        contract=res.contract,
+        raw_details=raw_meta,
+    )
+
     _record_order_outcome(
         state,
         intent,
@@ -446,8 +531,20 @@ def _submit_order_with_boundary(
         target_meta=target_meta,
         entry_kind=entry_kind,
         is_night=is_night,
+        disposition=disposition,
     )
-    if store is not None and all_states is not None and not _is_dry_run_diagnostic(res):
+    if on_pre_send_abort is not None and disposition in {
+        DispatchDisposition.DRY_RUN,
+        DispatchDisposition.PRE_SEND_RECOVERABLE,
+        DispatchDisposition.PRE_SEND_FATAL_SAFETY,
+    }:
+        on_pre_send_abort()
+    if (
+        store is not None
+        and all_states is not None
+        and disposition != DispatchDisposition.DRY_RUN
+        and (res.raw_details or {}).get("error_code") != "E_STATE_PERSIST_FAILED"
+    ):
         try:
             _save_state_with_short_retry(store, all_states)
             state.pop("persist_error", None)
@@ -570,22 +667,6 @@ def _plan_close_offsets(
     if effective_close_lots <= 0:
         return []
 
-    def _cap_routes(routes: list[tuple[Offset, int]]) -> list[tuple[Offset, int]]:
-        remaining_cap = effective_close_lots
-        today_cap = broker_today_available
-        capped: list[tuple[Offset, int]] = []
-        for off, qty in routes:
-            if remaining_cap <= 0 or qty <= 0:
-                continue
-            take = min(qty, remaining_cap)
-            if off == "CLOSE_TODAY" and today_cap is not None:
-                take = min(take, today_cap)
-                today_cap -= take
-            if take > 0:
-                capped.append((off, take))
-                remaining_cap -= take
-        return capped
-
     def _fallback_routes() -> list[tuple[Offset, int]]:
         if contract_id.split(".")[0].upper() in {"SHFE", "INE"} and pos_rec.today_qty > 0:
             today_avail = max(0, int(pos_rec.today_qty) - reserved_today)
@@ -622,16 +703,22 @@ def _plan_close_offsets(
             target_quantity=close_lots,
             position_cycle_id=cycle_id,
             allow_external=True,
+            broker_available={
+                "total": broker_available,
+                "today": broker_today_available,
+                "historical": None,
+            },
         )
         mapped: list[tuple[Offset, int]] = []
         for r in plan.get("routes", []):
             off: Offset = "CLOSE_TODAY" if r["native_offset"] == "CLOSETODAY" else "CLOSE"
             mapped.append((off, int(r["quantity"])))
         if mapped:
-            return _cap_routes(mapped)
+            return mapped
         reasons = set(plan.get("routing_reasons") or [])
         if reasons & {
             "TARGET_COVERED_BY_PENDING",
+            "CLOSE_UNAVAILABLE_BROKER_LIMIT",
             "NATIVE_POSITION_CONFLICT",
             "CLOSE_RESERVATION_CONFLICT",
             "CLOSE_RESERVATION_UNKNOWN",

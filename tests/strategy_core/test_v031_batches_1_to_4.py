@@ -137,7 +137,8 @@ class Batch1ExecutionBoundaryTests(unittest.TestCase):
                     reason="PRE_SEND_REJECTED:资金不足",
                     contract=intent.contract,
                     client_order_id=intent.client_order_id,
-                    raw_details={"definitely_not_sent": True, "send_possible": False},
+                    # Matches real WH6Executor (executor.py:1496): S07 clicked and popup rejected -> send_possible=True.
+                    raw_details={"definitely_not_sent": True, "send_possible": True},
                 )
 
         bridge = _BrokerRejectBridge(auto_fill=False)

@@ -278,7 +278,7 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
             "trailing_activate_ratio": "0",
         }
         # Price drops below theory - stop AND triggers half_pullback_close -> both PARTIAL_STAGE_2 and STOP_LOSS
-        snap = self._make_snap("CFFEX.IF2701", 3985.0, 3984.8, 3985.2, tick_size="0.2")
+        snap = self._make_snap("CFFEX.IF2701", 3985.0, 3984.8, 3985.2, tick_size="0.2", update_time="10:00:00")
         out, res = run_once(
             state=st,
             snapshot=snap,
@@ -314,7 +314,7 @@ class StrategyCoreRuntimeParityTests(unittest.TestCase):
 
         # 1) Reject close on first tick -> next tick retries via EXIT_RETRY
         bridge.set_next_rejection("BUSY")
-        snap = self._make_snap("DCE.y2701", 7985.0, 7984.0, 7986.0, tick_size="2")
+        snap = self._make_snap("DCE.y2701", 7985.0, 7984.0, 7986.0, tick_size="2", update_time="10:00:00")
         out1, res1 = run_once(
             state=st,
             snapshot=snap,
@@ -852,6 +852,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         steps: list[dict],
         trade_overrides: dict | None = None,
         expect_wh_unconsumed_on_no_entry: bool = False,
+        expect_wh_consumed_on_continuation: bool = False,
     ) -> dict:
         """Run deterministic scripted ticks identically on OnlineTrader DsvSession and WH_Helper run_once."""
         self._verify_online_trader_baseline_sha()
@@ -1160,6 +1161,11 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             # consumes last_signal_bar; legacy OnlineTrader baseline consumed it on non-entry blocks too.
             self.assertIsNone(wh_state.get("last_signal_bar"))
             self.assertIsNotNone(ot_sym.get("last_signal_bar"))
+        elif expect_wh_consumed_on_continuation:
+            # Confirmed WH_Helper v0.4.x contract (Option A): CONTINUATION_ENTRY also consumes
+            # the contract's current minute bar so the same minute cannot fire a second open order.
+            self.assertIsNotNone(wh_state.get("last_signal_bar"))
+            self.assertIsNone(ot_sym.get("last_signal_bar"))
         else:
             self.assertEqual(wh_state.get("last_signal_bar"), ot_sym.get("last_signal_bar"))
         self.assertEqual(bool(wh_state.get("day_stop")), bool(ot_sym.get("day_stop")))
@@ -1631,6 +1637,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             symbol="SHFE.rb2701",
             spec=spec,
             trading_day="2026-12-18",
+            expect_wh_consumed_on_continuation=True,
             trade_overrides={
                 "continuation_entry": True,
                 "chase_window_minutes": 1,

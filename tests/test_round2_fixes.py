@@ -260,14 +260,21 @@ class Fix04UnifiedOrderStatusParsingTests(unittest.TestCase):
         self.assertEqual(reconciled_rej, "REJECTED:废单:资金不足")
 
 
-def _make_quote(contract_id: str, last: float, *, time_str: str = "10:00:00", day: str = "20261218"):
+def _make_quote(
+    contract_id: str,
+    last: float,
+    *,
+    time_str: str = "10:00:00",
+    day: str = "20261218",
+    trading_day: str | None = None,
+):
     exch, sym = contract_id.split(".", 1)
     return normalize_ctp_depth(
         {
             "InstrumentID": sym,
             "ExchangeID": exch,
             "ActionDay": day,
-            "TradingDay": day,
+            "TradingDay": trading_day or day,
             "UpdateTime": time_str,
             "UpdateMillisec": 0,
             "LastPrice": last,
@@ -1344,7 +1351,7 @@ class Fix05TradingDayAndCalendarTests(unittest.TestCase):
         fri_dt = datetime(2026, 12, 18, 21, 5, tzinfo=_BJ)
         run_once(
             state=st,
-            snapshot=_make_quote("SHFE.au2702", 600.0, time_str="21:05:00", day="20261218"),
+            snapshot=_make_quote("SHFE.au2702", 600.0, time_str="21:05:00", day="20261218", trading_day="20261221"),
             account=bridge.get_account(),
             frame={"wall_time": fri_dt.isoformat()},
             spec=spec,
@@ -1362,7 +1369,7 @@ class Fix05TradingDayAndCalendarTests(unittest.TestCase):
         sat_early = datetime(2026, 12, 19, 1, 5, tzinfo=_BJ)
         run_once(
             state=st,
-            snapshot=_make_quote("SHFE.au2702", 602.0, time_str="01:05:00", day="20261219"),
+            snapshot=_make_quote("SHFE.au2702", 602.0, time_str="01:05:00", day="20261219", trading_day="20261221"),
             account=bridge.get_account(),
             frame={"wall_time": sat_early.isoformat()},
             spec=spec,

@@ -1422,6 +1422,13 @@ class WH6Bridge:
             }
             if (res.reason or "").startswith("INTENT_EXPIRED:") and raw_details["definitely_not_sent"]:
                 raw_details["error_code"] = "E_INTENT_EXPIRED"
+            elif (
+                not res.ok
+                and status != OrderStatus.UNKNOWN
+                and raw_details["definitely_not_sent"]
+                and not send_possible
+            ):
+                raw_details["error_code"] = "E_WH6_PRE_SEND"
             if intent.offset != "OPEN":
                 raw_details["close_routing_mode"] = "WH6_TERMINAL_DEFAULT"
             if was_timed_out:

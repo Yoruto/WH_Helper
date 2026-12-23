@@ -21,7 +21,15 @@ from strategy_core.state import default_symbol_state, record_fill_from_order
 _BJ = timezone(timedelta(hours=8))
 
 
-def _make_snap(contract_id: str, last: float, bid1: float, ask1: float, tick_size: str = "5"):
+def _make_snap(
+    contract_id: str,
+    last: float,
+    bid1: float,
+    ask1: float,
+    tick_size: str = "5",
+    *,
+    update_time: str = "14:59:50",
+):
     symbol = contract_id.split(".")[-1]
     exchange = contract_id.split(".")[0]
     return normalize_ctp_depth(
@@ -30,7 +38,7 @@ def _make_snap(contract_id: str, last: float, bid1: float, ask1: float, tick_siz
             "ExchangeID": exchange,
             "ActionDay": "20261215",
             "TradingDay": "20261215",
-            "UpdateTime": "14:59:50",
+            "UpdateTime": update_time,
             "UpdateMillisec": 0,
             "LastPrice": last,
             "BidPrice1": bid1,
@@ -97,7 +105,7 @@ class OnlineTraderParityTests(unittest.TestCase):
         }
 
         # Price triggers stop loss (< 17000 - 40)
-        snap = _make_snap("SHFE.ru2701", 16950.0, 16945.0, 16950.0, tick_size="5")
+        snap = _make_snap("SHFE.ru2701", 16950.0, 16945.0, 16950.0, tick_size="5", update_time="10:15:00")
         spec = {"contract_id": "SHFE.ru2701", "tick_size": "5", "multiplier": "10", "half_close_ratio": "0.4"}
         out, res = run_once(
             state=st,

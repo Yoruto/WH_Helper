@@ -8,7 +8,7 @@ directly into ``runtime.json`` without changing the section parser or schema.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
 import math
@@ -30,14 +30,31 @@ _CTP_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 _CTP_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})$")
 
 
-def _derive_ctp_source_time_utc(
+def _prev_china_trading_day(from_date: date, holidays: set[date] | None = None) -> date:
+    """Return the previous China futures trading day strictly before ``from_date``."""
+    candidate = from_date - timedelta(days=1)
+    while candidate.weekday() >= 5 or (holidays and candidate in holidays):
+        candidate -= timedelta(days=1)
+    return candidate
+
+
+def derive_ctp_source_time_utc(
     action_day: str,
     trading_day: str,
     update_time: str,
     update_ms: int | None,
+    *,
+    holidays: set[date] | None = None,
 ) -> str | None:
-    """Derive canonical UTC 'Z' strictly from explicit CTP date/time fields (never using local wall clock)."""
-    tm = _CTP_TIME_RE.match(update_time)
+    """Derive canonical UTC 'Z' strictly from CTP date/time fields (never using host wall clock).
+
+    When ``ActionDay`` is omitted:
+    - Day session (08:00-15:59) uses ``TradingDay`` directly.
+    - Night session (18:00-23:59) uses the previous trading day relative to ``TradingDay``.
+    - Post-midnight night close (00:00-07:59) uses ``prev_trading_day + 1 calendar day``
+      (so Saturday 01:00 maps to Saturday for Monday's ``TradingDay``).
+    """
+    tm = _CTP_TIME_RE.match((update_time or "").strip())
     if not tm:
         return None
     hour, minute, second = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
@@ -46,9 +63,21 @@ def _derive_ctp_source_time_utc(
     ms = 0 if update_ms is None else int(update_ms)
     if not (0 <= ms <= 999):
         ms = 0
-    date_str = action_day if _CTP_DATE_RE.match(action_day) else ""
-    if not date_str and 8 <= hour < 16 and _CTP_DATE_RE.match(trading_day):
-        date_str = trading_day
+
+    clean_action = (action_day or "").strip()
+    clean_trading = (trading_day or "").strip()
+    date_str = clean_action if _CTP_DATE_RE.match(clean_action) else ""
+    if not date_str and _CTP_DATE_RE.match(clean_trading):
+        if 8 <= hour < 16:
+            date_str = clean_trading
+        elif hour >= 18 or hour < 8:
+            try:
+                td = date(int(clean_trading[:4]), int(clean_trading[4:6]), int(clean_trading[6:8]))
+                prev_td = _prev_china_trading_day(td, holidays=holidays)
+                inferred = prev_td if hour >= 18 else (prev_td + timedelta(days=1))
+                date_str = inferred.strftime("%Y%m%d")
+            except ValueError:
+                return None
     dm = _CTP_DATE_RE.match(date_str)
     if not dm:
         return None
@@ -66,6 +95,9 @@ def _derive_ctp_source_time_utc(
     except ValueError:
         return None
     return dt_bj.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+_derive_ctp_source_time_utc = derive_ctp_source_time_utc
 
 
 def clean_decimal_price(value: Any, *, allow_zero: bool = False) -> str | None:

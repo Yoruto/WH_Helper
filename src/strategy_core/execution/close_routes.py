@@ -101,6 +101,7 @@ def close_routes(
     position_cycle_id=None,
     allow_external=False,
     historical_first_on_combined=False,
+    broker_available=None,
 ):
     """Allocate the remaining exit across proved lots and existing reservations."""
     quantity(target_quantity)
@@ -206,9 +207,23 @@ def close_routes(
         raise TraderError("E_FACT_BARRIER", "Close reservations exceed their own cycle bucket")
     uncovered = max(0, target_quantity - sum(selected_reserved.values()))
     desired = min(uncovered, max(0, today + historical - sum(reserved.values())))
+    broker_total_cap = None
+    broker_today_cap = None
+    broker_hist_cap = None
+    if isinstance(broker_available, dict):
+        if broker_available.get("total") is not None:
+            broker_total_cap = max(0, int(broker_available["total"]))
+        if broker_available.get("today") is not None:
+            broker_today_cap = max(0, int(broker_available["today"]))
+        if broker_available.get("historical") is not None:
+            broker_hist_cap = max(0, int(broker_available["historical"]))
+
     reasons = []
     if target_quantity and not uncovered:
         reasons.append("TARGET_COVERED_BY_PENDING")
+    if broker_total_cap is not None and desired > broker_total_cap:
+        desired = broker_total_cap
+        reasons.append("CLOSE_UNAVAILABLE_BROKER_LIMIT")
     if not separated:
         if effective_historical_first:
             if selected_lots["historical"] < historical:
@@ -230,11 +245,22 @@ def close_routes(
     if separated:
         # DSV does not override the pinned SDK's "今昨,开" offset priority.
         # Native execution order is separate from FIFO monetary cost.
+        # Broker per-bucket availability is enforced directly during allocation
+        # so unfillable today lots can spill cleanly to free historical lots
+        # without violating cycle/reservation ownership invariants.
         for bucket, offset in (("today", "CLOSETODAY"), ("historical", "CLOSE")):
-            qty = min(desired, available[bucket], selected_available[bucket])
+            bucket_cap = available[bucket]
+            if bucket == "today" and broker_today_cap is not None:
+                bucket_cap = min(bucket_cap, broker_today_cap)
+            elif bucket == "historical" and broker_hist_cap is not None:
+                bucket_cap = min(bucket_cap, broker_hist_cap)
+            qty = min(desired, bucket_cap, selected_available[bucket])
             desired -= qty
             if qty:
                 routes.append({"native_offset": offset, "quantity": qty})
+        if desired > 0 and (broker_today_cap is not None or broker_hist_cap is not None):
+            if "CLOSE_UNAVAILABLE_BROKER_LIMIT" not in reasons:
+                reasons.append("CLOSE_UNAVAILABLE_BROKER_LIMIT")
     elif desired:
         routes = [{"native_offset": "CLOSE", "quantity": desired}]
     result = {

@@ -60,14 +60,21 @@ class _FakeFeed:
         return None
 
 
-def _make_quote(contract_id: str, last: float, *, time_str: str = "14:59:50", day: str = "20261215"):
+def _make_quote(
+    contract_id: str,
+    last: float,
+    *,
+    time_str: str = "14:59:50",
+    day: str = "20261215",
+    trading_day: str | None = None,
+):
     exch, sym = contract_id.split(".", 1)
     return normalize_ctp_depth(
         {
             "InstrumentID": sym,
             "ExchangeID": exch,
             "ActionDay": day,
-            "TradingDay": day,
+            "TradingDay": trading_day or day,
             "UpdateTime": time_str,
             "UpdateMillisec": 0,
             "LastPrice": last,
@@ -389,6 +396,7 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
                 price,
                 time_str=dt.strftime("%H:%M:%S"),
                 day=dt.strftime("%Y%m%d"),
+                trading_day=session.trading_day.replace("-", ""),
             )
             run_once(
                 state=st,

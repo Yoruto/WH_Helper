@@ -56,6 +56,7 @@ from strategy_core.runtime.context_helpers import (
     build_market_context,
     default_symbol_spec,
     default_trade_settings,
+    evaluate_quote_admissibility,
     resolve_contract_id,
 )
 from strategy_core.runtime.order_dispatch import (
@@ -109,6 +110,15 @@ from strategy_core.state.startup_inference import select_startup_trades
 _BEIJING = timezone(timedelta(hours=8))
 
 
+def _is_order_cancelable(order: Any | None) -> bool:
+    """Return False when a non-terminal broker order explicitly reports cancelable_quantity == 0."""
+    if order is None:
+        return False
+    if is_terminal_order_status(order.status):
+        return False
+    return getattr(order, "cancelable_quantity", None) != 0
+
+
 def _auto_cancel_unmatched_open_orders(
     *,
     state: dict[str, Any],
@@ -134,7 +144,16 @@ def _auto_cancel_unmatched_open_orders(
         cancel_map.pop(stale_oid, None)
     if not unmatched:
         return None
-    target_order = next((o for o in unmatched if (o.order_id or "").strip()), None)
+    target_order = None
+    for cand in unmatched:
+        cand_oid = (cand.order_id or "").strip()
+        if not cand_oid:
+            continue
+        if not _is_order_cancelable(cand):
+            reconcile_warnings.append(f"CANCEL_SKIPPED_ZERO_CANCELABLE:{cand_oid}")
+            continue
+        target_order = cand
+        break
     if target_order is None:
         return None
     order_id = (target_order.order_id or "").strip()
@@ -386,7 +405,18 @@ def run_once(
         }
     if not tick.get("candle_id"):
         tick["candle_id"] = candle_id or wall_dt.astimezone(_BEIJING).strftime("%Y-%m-%d %H:%M")
-    is_invalid_quote = bool(tick.get("quality") == "INVALID" or tick.get("reject_reason"))
+    if snapshot is not None:
+        quote_ok, quote_block_reason = evaluate_quote_admissibility(
+            snapshot,
+            session_trading_day=session.trading_day,
+            now_dt=wall_dt,
+            max_quote_age_seconds=0.0,
+        )
+        is_invalid_quote = not quote_ok
+        if is_invalid_quote and not tick.get("reject_reason"):
+            tick["reject_reason"] = quote_block_reason or "QUOTE_INVALID"
+    else:
+        is_invalid_quote = bool(tick.get("quality") == "INVALID" or tick.get("reject_reason"))
 
     if snapshot is not None and not is_invalid_quote and allow_entry and not in_break and not calendar_unknown:
         _update_night_reference(state, tick, eff_open, eff_close, trading_day=session.trading_day)
@@ -431,6 +461,7 @@ def run_once(
         account,
         trading_day=reconcile_day,
         now_ts=wall_dt.timestamp(),
+        calendar=calendar,
     )
     infer_warning = apply_startup_trade_inference(
         state,
@@ -616,7 +647,7 @@ def run_once(
             broker_zero_cancelable = (
                 acct_pending_order is not None
                 and not is_terminal_order_status(acct_pending_order.status)
-                and acct_pending_order.cancelable_quantity == 0
+                and not _is_order_cancelable(acct_pending_order)
             )
             if (
                 order_id
@@ -1048,8 +1079,6 @@ def run_once(
                             "warnings": reconcile_warnings,
                         }
                     }, None
-            if not getattr(bridge, "dry_run", False):
-                state["last_exit_retry_at"] = now_ts
             close_lots = position_actual_qty(updated_pos) - int(updated_pos["exit_target"])
             intents, close_res = _dispatch_close(
                 state=state,
@@ -1066,10 +1095,15 @@ def run_once(
                 check_execution_allowed=close_exec_check,
                 now_ts=exit_now_ts,
             )
+            if (intents or close_res is not None) and not getattr(bridge, "dry_run", False):
+                state["last_exit_retry_at"] = now_ts
             if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
                 reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
             return {
-                "decision": {"reason": "EXIT_RETRY", "remaining": int(updated_pos["exit_target"])},
+                "decision": {
+                    "reason": "EXIT_RETRY" if (intents or close_res is not None) else "EXIT_RETRY_WAITING_AVAILABLE",
+                    "remaining": int(updated_pos["exit_target"]),
+                },
                 "intent": intents[-1] if intents else None,
                 "intents": intents,
                 "warnings": reconcile_warnings,
@@ -1467,6 +1501,17 @@ def run_once(
             price=price,
             client_order_id=uuid4().hex[:16],
         )
+
+        def _rollback_entry_reservation() -> None:
+            state["last_signal_bar"] = prev_last_signal_bar
+            state["last_order_ms"] = prev_last_order_ms
+            state["last_order_direction"] = prev_last_order_dir
+            if prev_target_count is None:
+                state.pop("target_count", None)
+            else:
+                state["target_count"] = prev_target_count
+            _rollback_continuation_attempted()
+
         res = _submit_order_with_boundary(
             state=state,
             intent=intent,
@@ -1479,28 +1524,10 @@ def run_once(
             store=store,
             all_states=all_states,
             check_execution_allowed=entry_exec_check,
+            on_pre_send_abort=_rollback_entry_reservation,
         )
         if res.raw_details and res.raw_details.get("persist_save_error"):
             reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
-        if _is_dry_run_diagnostic(res) or _is_pre_send_local_block(res):
-            state["last_signal_bar"] = prev_last_signal_bar
-            state["last_order_ms"] = prev_last_order_ms
-            state["last_order_direction"] = prev_last_order_dir
-            if prev_target_count is None:
-                state.pop("target_count", None)
-            else:
-                state["target_count"] = prev_target_count
-            _rollback_continuation_attempted()
-            if (
-                store is not None
-                and all_states is not None
-                and not _is_dry_run_diagnostic(res)
-                and (res.raw_details or {}).get("error_code") != "E_STATE_PERSIST_FAILED"
-            ):
-                try:
-                    _save_state_with_short_retry(store, all_states, force=False)
-                except Exception:
-                    pass
         return {
             "decision": decision,
             "price_proposal": price_proposal,
@@ -2440,7 +2467,18 @@ class MultiSymbolRunner:
             spec = self.symbols_by_contract.get(snap.contract_id)
             if spec is None:
                 return
-            snap_valid = getattr(snap, "quality", "VALID") != "INVALID" and not getattr(snap, "reject_reason", None)
+            session = resolve_session_window(
+                snap.contract_id,
+                wall_dt,
+                calendar=self.calendar,
+            )
+            max_age_cfg = float(self.settings.get("max_quote_age_seconds") or 0.0)
+            snap_valid, _snap_block_reason = evaluate_quote_admissibility(
+                snap,
+                session_trading_day=session.trading_day,
+                now_dt=wall_dt,
+                max_quote_age_seconds=max_age_cfg,
+            )
             agg = self.aggregators[snap.contract_id]
             if snap_valid:
                 self._last_snapshots[snap.contract_id] = snap
@@ -2470,11 +2508,6 @@ class MultiSymbolRunner:
                     allow_this_entry = False
                     block_reason = "PENDING_OCCUPANCY_UNCONFIRMED"
 
-            session = resolve_session_window(
-                snap.contract_id,
-                wall_dt,
-                calendar=self.calendar,
-            )
             calendar_unknown = session.from_calendar and session.calendar_status != "COMPLETE"
             in_break = session.is_break or (
                 not session.from_calendar and is_in_trading_break(snap.contract_id, wall_dt)

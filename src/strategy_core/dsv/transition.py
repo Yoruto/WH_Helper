@@ -170,9 +170,45 @@ def _morning_gap_check(state, frame, market, local_start, direction, theory, ope
     return None
 
 
+def _quote_age_block_reason(tick, frame, market, settings) -> str | None:
+    """Return QUOTE_FUTURE_TIME or QUOTE_AGE when a quote timestamp is unacceptable."""
+    raw_time = tick.get("native_time")
+    if not raw_time:
+        return "QUOTE_SOURCE_TIME_MISSING"
+    native_time = datetime.fromisoformat(raw_time).replace(microsecond=0)
+    delta_sec = (_clock(frame, market, "quote_age") - native_time).total_seconds()
+    future_skew = float(settings.get("max_quote_future_seconds", 5.0))
+    if future_skew >= 0 and delta_sec < -future_skew:
+        return "QUOTE_FUTURE_TIME"
+    age_limit = float(settings["max_quote_age_seconds"])
+    if age_limit > 0 and delta_sec > age_limit:
+        return "QUOTE_AGE"
+    return None
+
+
+def _resolve_expiry_gate(state, market, settings) -> tuple[dict[str, int], int | None, bool]:
+    """Resolve contract days_to_expiry and whether min_days_to_expiry blocks new entries."""
+    expiry_observation: dict[str, int] = {}
+    if market.get("days_to_expiry") is not None:
+        expiry = int(market["days_to_expiry"])
+        expiry_observation["expiry_days_checked"] = expiry
+    else:
+        expiry = state.get("expiry_days_checked")
+    blocked = expiry is not None and expiry <= settings["min_days_to_expiry"]
+    return expiry_observation, expiry, blocked
+
+
 def continuation_entry(state, frame, market, spec, settings, *, active_symbols, open_symbols):
     tick, night = market["tick"], state.get("night_reference")
     if tick.get("quality") == "INVALID" or tick.get("reject_reason") or not tick.get("native_time"):
+        return None
+    if _quote_age_block_reason(tick, frame, market, settings) is not None:
+        return None
+    _, _, expiry_blocked = _resolve_expiry_gate(state, market, settings)
+    if expiry_blocked:
+        return None
+    bar = tick.get("candle_id")
+    if bar is not None and state.get("last_signal_bar") == bar:
         return None
     if (
         not settings["continuation_entry"]
@@ -235,7 +271,7 @@ def continuation_entry(state, frame, market, spec, settings, *, active_symbols, 
     lots = _lots(market, settings, spec, active_symbols)
     if not lots or _open_quantity_issue(market, lots) is not None:
         return None
-    return {
+    result = {
         "reason": "CONTINUATION_ENTRY",
         "target": {
             "direction": direction,
@@ -250,12 +286,17 @@ def continuation_entry(state, frame, market, spec, settings, *, active_symbols, 
             "context_at": str(_clock(frame, market, "price_context").timestamp()),
         },
     }
+    if bar is not None:
+        result["consume"] = bar
+    return result
 
 
 def ordinary_entry(state, frame, market, spec, settings, *, active_symbols, open_symbols, allow_algo_split=False):
     """Evaluate ordinary entry and report the outcome and any consumed bar."""
     tick = market["tick"]
     if tick.get("quality") == "INVALID" or tick.get("reject_reason"):
+        if tick.get("reject_reason") == "QUOTE_SOURCE_TIME_MISSING":
+            return {"reason": "QUOTE_SOURCE_TIME_MISSING"}
         return {"reason": "QUOTE_INVALID"}
     if not tick.get("native_time"):
         return {"reason": "QUOTE_SOURCE_TIME_MISSING"}
@@ -293,19 +334,13 @@ def ordinary_entry(state, frame, market, spec, settings, *, active_symbols, open
         remaining = (datetime.fromisoformat(entry_close) - _clock(frame, market, "entry_close")).total_seconds()
         if 0 <= remaining <= float(settings["no_open_before_close_minutes"]) * 60:
             return {"reason": "CLOSE_ENTRY_WINDOW"}
-    age_limit = float(settings["max_quote_age_seconds"])
-    native_time = datetime.fromisoformat(tick["native_time"]).replace(microsecond=0)
-    if age_limit > 0 and (_clock(frame, market, "quote_age") - native_time).total_seconds() > age_limit:
-        return {"reason": "QUOTE_AGE"}
+    age_block = _quote_age_block_reason(tick, frame, market, settings)
+    if age_block is not None:
+        return {"reason": age_block}
     # Always prefer the current frame's resolved days_to_expiry so multi-day runs and
     # contract expiry updates take effect immediately; fall back to cached state only when absent.
-    expiry_observation = {}
-    if market.get("days_to_expiry") is not None:
-        expiry = int(market["days_to_expiry"])
-        expiry_observation["expiry_days_checked"] = expiry
-    else:
-        expiry = state.get("expiry_days_checked")
-    if expiry is not None and expiry <= settings["min_days_to_expiry"]:
+    expiry_observation, expiry, expiry_blocked = _resolve_expiry_gate(state, market, settings)
+    if expiry_blocked:
         return expiry_observation | {"reason": "EXPIRY_ENTRY_BLOCK", "days_to_expiry": expiry}
     return expiry_observation | _ordinary_signal(
         state,

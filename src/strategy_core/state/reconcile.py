@@ -6,39 +6,69 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import re
 import time
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 from uuid import uuid4
 
 from contracts import AccountSnapshot, Order, OrderStatus, is_terminal_order_status
 from strategy_core.execution.types import BrokerOrderState, CancelStatus, SendState
+from strategy_core.scheduling.sessions import resolve_session_window
 
 _BEIJING = timezone(timedelta(hours=8))
 _BARE_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?$")
 _PROCESS_BOOT_ID = uuid4().hex[:12]
 
 
-def is_other_trading_day(traded_at: str | None, trading_day: str | None) -> bool:
-    """Return True when an explicit timestamp date clearly belongs to a different trading day."""
+def resolve_trade_trading_day(
+    traded_at: str | None,
+    *,
+    contract_id: str | None = None,
+    calendar: Any | None = None,
+    holidays: Collection[str | date] | None = None,
+) -> str | None:
+    """Resolve an explicit trade timestamp to its single canonical trading day (YYYY-MM-DD)."""
     text = (traded_at or "").strip()
-    if not text or not trading_day or _BARE_TIME_RE.match(text):
-        return False
+    if not text or _BARE_TIME_RE.match(text):
+        return None
     try:
-        target_day = date.fromisoformat(trading_day[:10])
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if dt.utcoffset() is None:
             dt = dt.replace(tzinfo=_BEIJING)
         bj = dt.astimezone(_BEIJING)
     except ValueError:
+        return None
+    eff_cid = contract_id or "SHFE.rb2705"
+    if calendar is not None and contract_id and hasattr(calendar, "query"):
+        utc_dt = bj.astimezone(timezone.utc)
+        utc_z = (
+            utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if utc_dt.microsecond else utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        q = calendar.query(contract_id, utc_z)
+        if q.get("complete") and q.get("session") is not None:
+            return str(q["session"]["trading_day"])
+    sess = resolve_session_window(eff_cid, bj, holidays=holidays)
+    return sess.trading_day
+
+
+def is_other_trading_day(
+    traded_at: str | None,
+    trading_day: str | None,
+    *,
+    contract_id: str | None = None,
+    calendar: Any | None = None,
+    holidays: Collection[str | date] | None = None,
+) -> bool:
+    """Return True when an explicit timestamp date belongs to a different trading day."""
+    if not trading_day:
         return False
-    if bj.hour < 18:
-        # Saturday post-midnight night closes (00:00-02:59) belong to the next trading day.
-        if bj.hour < 3 and bj.weekday() == 5:
-            gap = (target_day - bj.date()).days
-            return gap <= 0 or gap > 14
-        return bj.date() != target_day
-    # Night session opens (18:00-23:59) belong to the next trading day (which may jump a weekend/holiday).
-    gap = (target_day - bj.date()).days
-    return gap <= 0 or gap > 14
+    resolved = resolve_trade_trading_day(
+        traded_at,
+        contract_id=contract_id,
+        calendar=calendar,
+        holidays=holidays,
+    )
+    if resolved is None:
+        return False
+    return resolved != trading_day[:10]
 
 
 def position_actual_qty(pos: Mapping[str, Any] | None) -> int:
@@ -353,6 +383,8 @@ def sync_account_trades(
     account: AccountSnapshot,
     *,
     trading_day: str | None,
+    calendar: Any | None = None,
+    holidays: Collection[str | date] | None = None,
 ) -> list[str]:
     """Independently import broker trades with stable trade IDs, deduplicating against ord-* fills."""
     if not trading_day or not is_trades_complete(account):
@@ -374,14 +406,21 @@ def sync_account_trades(
     for trd in account.trades:
         if _normalize_contract(trd.contract) != target:
             continue
-        if is_other_trading_day(trd.traded_at, trading_day):
+        resolved_day = resolve_trade_trading_day(
+            trd.traded_at,
+            contract_id=contract_id,
+            calendar=calendar,
+            holidays=holidays,
+        )
+        if resolved_day is not None and resolved_day != trading_day[:10]:
             continue
+        effective_trade_day = resolved_day or trading_day[:10]
         if not is_stable_trade_id(trd.trade_id):
             continue
         qty = int(trd.quantity or 0)
         if qty <= 0:
             continue
-        trade_key = build_trade_key(acct_id, trading_day, trd.trade_id)
+        trade_key = build_trade_key(acct_id, effective_trade_day, trd.trade_id)
         if trade_key in seen_set:
             continue
         effect = "OPEN" if trd.offset == "OPEN" else "REDUCE"
@@ -416,7 +455,7 @@ def sync_account_trades(
             effect=effect,
             offset_kind=offset_kind,
             quantity=qty,
-            trading_day=trading_day,
+            trading_day=effective_trade_day,
             trade_key=trade_key,
             position_cycle_id=symbol_state.get("position_cycle_id"),
             order_id=oid or None,
@@ -711,6 +750,25 @@ def _has_matching_trade_for_pending(
     return False
 
 
+def _order_matches_pending_identity(order: Any, pending: Mapping[str, Any], *, target: str) -> bool:
+    """Verify immutable identity fields (contract, side, open/reduce offset) against pending."""
+    if _normalize_contract(getattr(order, "contract", "")) != target:
+        return False
+    p_eff = str(pending.get("effect") or "").upper()
+    p_dir = str(pending.get("direction") or "").upper()
+    if p_eff in {"OPEN", "REDUCE"}:
+        o_is_open = getattr(order, "offset", None) == "OPEN"
+        if (p_eff == "OPEN") != o_is_open:
+            return False
+        if p_dir in {"LONG", "SHORT"}:
+            exp_side = (
+                ("BUY" if p_dir == "LONG" else "SELL") if p_eff == "OPEN" else ("SELL" if p_dir == "LONG" else "BUY")
+            )
+            if str(getattr(order, "side", "") or "").upper() != exp_side:
+                return False
+    return True
+
+
 def _match_order_to_pending(
     account_orders: list[Any],
     pending: dict[str, Any],
@@ -718,6 +776,7 @@ def _match_order_to_pending(
     target: str,
     trading_day: str | None,
     excluded_order_ids: set[str] | None = None,
+    conflicts: list[str] | None = None,
 ) -> tuple[Any | None, int]:
     """Match a pending/expired order record against broker orders by id, client id, or strict S06 baseline."""
     oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
@@ -725,11 +784,23 @@ def _match_order_to_pending(
     if oid:
         # Once bound to a real broker order_id, never switch to a different order via cid or baseline diff.
         found = next((o for o in account_orders if o.order_id == oid), None)
+        if found is not None and not _order_matches_pending_identity(found, pending, target=target):
+            if conflicts is not None:
+                conflicts.append(
+                    f"ORDER_ID_IDENTITY_CONFLICT:{oid}:{getattr(found, 'contract', '')}:{getattr(found, 'side', '')}:{getattr(found, 'offset', '')}"
+                )
+            return None, 0
         return found, 0
     if cid:
         found = next((o for o in account_orders if o.client_order_id == cid), None)
         if found is not None:
             if excluded_order_ids and (found.order_id or "").strip() in excluded_order_ids:
+                return None, 0
+            if not _order_matches_pending_identity(found, pending, target=target):
+                if conflicts is not None:
+                    conflicts.append(
+                        f"ORDER_ID_IDENTITY_CONFLICT:{getattr(found, 'order_id', '')}:{getattr(found, 'contract', '')}:{getattr(found, 'side', '')}:{getattr(found, 'offset', '')}"
+                    )
                 return None, 0
             return found, 0
     if not oid:
@@ -950,11 +1021,22 @@ def reconcile_symbol_state(
     *,
     trading_day: str | None = None,
     now_ts: float | None = None,
+    calendar: Any | None = None,
+    holidays: Collection[str | date] | None = None,
 ) -> list[str]:
     """Reconcile persisted DSV position & pending order against normalized account data."""
     warnings: list[str] = []
     # Independent broker trade sync runs even if positions table is temporarily unavailable.
-    warnings.extend(sync_account_trades(symbol_state, contract_id, account, trading_day=trading_day))
+    warnings.extend(
+        sync_account_trades(
+            symbol_state,
+            contract_id,
+            account,
+            trading_day=trading_day,
+            calendar=calendar,
+            holidays=holidays,
+        )
+    )
     if not is_positions_complete(account):
         pending_tmp = symbol_state.get("pending_order")
         if isinstance(pending_tmp, dict):
@@ -1105,7 +1187,16 @@ def reconcile_symbol_state(
         ).upper() in {SendState.SEND_POSSIBLE.value, SendState.UNKNOWN.value}
         oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
         cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
-        order, ambig_count = _match_order_to_pending(account.orders, pending, target=target, trading_day=trading_day)
+        match_conflicts: list[str] = []
+        order, ambig_count = _match_order_to_pending(
+            account.orders,
+            pending,
+            target=target,
+            trading_day=trading_day,
+            conflicts=match_conflicts,
+        )
+        if match_conflicts:
+            warnings.extend(match_conflicts)
         if order is None and ambig_count > 1:
             pending["send_state"] = SendState.UNKNOWN.value
             pending["ttl_absent_confirm_count"] = 0
@@ -1397,7 +1488,15 @@ def reconcile_symbol_state(
                     ):
                         warnings.remove(drift_no_pos_warning)
                 elif (
-                    effective_filled == 0
+                    not order_filled_known
+                    and effective_filled == 0
+                    and str(pending.get("effect") or "").upper() == "OPEN"
+                    and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
+                ):
+                    warnings.append(f"PENDING_TERMINAL_FILL_UNKNOWN:{order.order_id}")
+                elif (
+                    order_filled_known
+                    and effective_filled == 0
                     and str(pending.get("effect") or "").upper() == "OPEN"
                     and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
                 ):

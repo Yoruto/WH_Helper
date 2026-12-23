@@ -434,3 +434,90 @@ def _apply_reduce_stops(
     state["stop_days"] = st["stop_days"]
     state["month_stop"] = st["month_stop"]
     return res
+
+
+def _normalize_quote_day(raw_day: Any) -> str | None:
+    text = str(raw_day or "").strip()
+    if not text:
+        return None
+    if len(text) == 8 and text.isdigit():
+        text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def _parse_quote_bj_time(raw_time: Any) -> datetime | None:
+    text = str(raw_time or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.utcoffset() is None:
+        dt = dt.replace(tzinfo=_BEIJING)
+    return dt.astimezone(_BEIJING)
+
+
+def evaluate_quote_admissibility(
+    quote: Any,
+    *,
+    session_trading_day: str | None = None,
+    now_dt: datetime | None = None,
+    max_quote_age_seconds: float = 0.0,
+    future_skew_seconds: float = 5.0,
+) -> tuple[bool, str | None]:
+    """Single authoritative gate determining whether a quote may drive price decisions or caches.
+
+    Checks quality, reject_reason, presence/parseability of source time, trading-day alignment
+    (allowing night-session calendar dates strictly prior to ``session_trading_day``),
+    future timestamp skew, and optional max age.
+    """
+    if isinstance(quote, dict):
+        quality = quote.get("quality", "VALID")
+        reject_reason = quote.get("reject_reason")
+        raw_time = quote.get("source_time_utc") or quote.get("native_time")
+        raw_trading_day = quote.get("trading_day")
+    else:
+        quality = getattr(quote, "quality", "VALID")
+        reject_reason = getattr(quote, "reject_reason", None)
+        raw_time = getattr(quote, "source_time_utc", None) or getattr(quote, "native_time", None)
+        raw_trading_day = getattr(quote, "trading_day", None)
+
+    if quality == "INVALID":
+        return False, str(reject_reason or "QUOTE_INVALID")
+    if reject_reason:
+        return False, str(reject_reason)
+
+    quote_dt = _parse_quote_bj_time(raw_time)
+    if quote_dt is None:
+        return False, "QUOTE_SOURCE_TIME_MISSING"
+
+    eff_sess_day = _normalize_quote_day(session_trading_day)
+    quote_day = _normalize_quote_day(raw_trading_day)
+    if eff_sess_day is not None:
+        if quote_day is not None and quote_day != eff_sess_day:
+            return False, "QUOTE_TRADING_DAY_MISMATCH"
+        sess_date = date.fromisoformat(eff_sess_day)
+        q_date = quote_dt.date()
+        if quote_dt.hour >= 18:
+            if q_date >= sess_date:
+                return False, "QUOTE_TRADING_DAY_MISMATCH"
+        elif quote_dt.hour < 8:
+            if q_date > sess_date:
+                return False, "QUOTE_TRADING_DAY_MISMATCH"
+        else:
+            if q_date != sess_date:
+                return False, "QUOTE_TRADING_DAY_MISMATCH"
+
+    if now_dt is not None:
+        now_bj = now_dt.astimezone(_BEIJING) if now_dt.utcoffset() is not None else now_dt.replace(tzinfo=_BEIJING)
+        delta_sec = (now_bj - quote_dt.replace(microsecond=0)).total_seconds()
+        if future_skew_seconds >= 0 and delta_sec < -float(future_skew_seconds):
+            return False, "QUOTE_FUTURE_TIME"
+        if max_quote_age_seconds > 0 and delta_sec > float(max_quote_age_seconds):
+            return False, "QUOTE_AGE"
+
+    return True, None

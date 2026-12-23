@@ -25,6 +25,7 @@ import time
 from typing import Any, Callable, Iterable
 
 from strategy_core.market.ctp_market import _IPC_PROTOCOL_VERSION, probe_ctp_md_binding
+from strategy_core.market.market_data import derive_ctp_source_time_utc
 
 
 def _windows_short_path(path: Path) -> str | None:
@@ -154,41 +155,8 @@ def ctp_time_to_utc_z(
     update_time: str,
     update_millisec: int | None,
 ) -> str | None:
-    """Convert explicit CTP Beijing date/time fields to canonical UTC 'Z' without fabricating dates."""
-    time_match = _TIME_RE.match(update_time.strip())
-    if not time_match:
-        return None
-    hour, minute, second = int(time_match.group(1)), int(time_match.group(2)), int(time_match.group(3))
-    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
-        return None
-    ms = 0 if update_millisec is None else int(update_millisec)
-    if not (0 <= ms <= 999):
-        ms = 0
-
-    date_str = action_day.strip()
-    if not _DATE_RE.match(date_str):
-        if 8 <= hour < 16 and _DATE_RE.match(trading_day.strip()):
-            date_str = trading_day.strip()
-        elif hour >= 18 or hour < 8:
-            # Night-session ticks may omit ActionDay; infer Beijing calendar date safely around midnight.
-            now_bj = datetime.now(_BEIJING)
-            inferred_date = now_bj.date()
-            if hour >= 18 and now_bj.hour < 6:
-                inferred_date = inferred_date - timedelta(days=1)
-            elif hour < 6 and now_bj.hour >= 18:
-                inferred_date = inferred_date + timedelta(days=1)
-            date_str = inferred_date.strftime("%Y%m%d")
-        else:
-            return None
-    date_match = _DATE_RE.match(date_str)
-    if not date_match:
-        return None
-    year, month, day = int(date_match.group(1)), int(date_match.group(2)), int(date_match.group(3))
-    try:
-        dt_bj = datetime(year, month, day, hour, minute, second, ms * 1000, tzinfo=_BEIJING)
-    except ValueError:
-        return None
-    return dt_bj.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    """Delegate CTP timestamp derivation to the single clock-free parser in market_data."""
+    return derive_ctp_source_time_utc(action_day, trading_day, update_time, update_millisec)
 
 
 def _copy_depth_payload(depth: Any) -> dict[str, Any]:
