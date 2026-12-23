@@ -108,6 +108,7 @@ from strategy_core.state.reconcile import (
     is_orders_scope_all,
     is_positions_complete,
     is_trades_complete,
+    mark_position_open_unaligned,
     normalize_position_quantities,
     order_remaining_qty,
     position_actual_qty,
@@ -900,6 +901,7 @@ def run_once(
                             update_position=open_needs_pos,
                             order_id=order_id or None,
                             cumulative_filled_qty=partial_qty,
+                            now_ts=wall_dt.timestamp(),
                         )
                         if p_eff == "OPEN":
                             record_verified_new_open_evidence(state, direction=p_dir, qty=partial_qty)
@@ -909,8 +911,16 @@ def run_once(
                                     normalize_position_quantities(cur_pos)
                                 if cur_pos is not None and cur_pos.get("direction") == p_dir:
                                     new_actual = max(position_actual_qty(cur_pos), partial_qty)
+                                    prev_target = position_target_max_qty(cur_pos)
                                     cur_pos["actual_qty"] = new_actual
-                                    cur_pos["target_max_qty"] = max(position_target_max_qty(cur_pos), partial_qty)
+                                    cur_pos["target_max_qty"] = max(prev_target, partial_qty)
+                                    if cur_pos["target_max_qty"] > prev_target:
+                                        mark_position_open_unaligned(
+                                            cur_pos,
+                                            expected_qty=cur_pos["target_max_qty"],
+                                            now_ts=wall_dt.timestamp(),
+                                            symbol_state=state,
+                                        )
                     if p_eff == "REDUCE":
                         plan_now = get_active_close_plan(state)
                         if (
@@ -2300,7 +2310,11 @@ class MultiSymbolRunner:
                 return True
         if snapshot is not None and not is_trades_complete(snapshot):
             for st in self.state_by_symbol.values():
-                if isinstance(st, dict) and st.get("startup_inferred_source") not in {"trades", "live_roll"}:
+                if isinstance(st, dict) and st.get("startup_inferred_source") not in {
+                    "trades",
+                    "live_roll",
+                    "live_ledger",
+                }:
                     return True
         return False
 
@@ -2411,7 +2425,7 @@ class MultiSymbolRunner:
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
         needs_all_orders = self._needs_full_orders_scope()
         needs_trades = any(
-            isinstance(st, dict) and st.get("startup_inferred_source") not in {"trades", "live_roll"}
+            isinstance(st, dict) and st.get("startup_inferred_source") not in {"trades", "live_roll", "live_ledger"}
             for st in self.state_by_symbol.values()
         )
         account, acct_err = self._fetch_account_safe(
@@ -2509,7 +2523,7 @@ class MultiSymbolRunner:
                 if (
                     reconcile_day
                     and st.get("startup_inferred_day") == reconcile_day
-                    and st.get("startup_inferred_source") in {"trades", "live_roll"}
+                    and st.get("startup_inferred_source") in {"trades", "live_roll", "live_ledger"}
                 ):
                     self._startup_verified_by_symbol.add((cid, reconcile_day))
                 if infer_warning is not None:
@@ -2675,6 +2689,7 @@ class MultiSymbolRunner:
                     continue
                 has_excess_progress = int(st.get("same_dir_excess_confirm_count") or 0) > 0
                 has_pos_absent_progress = int(st.get("pos_absent_confirm_count") or 0) > 0
+                has_open_shrink_progress = int(st.get("open_shrink_confirm_count") or 0) > 0
                 pending_cur = st.get("pending_order")
                 has_absent_progress = isinstance(pending_cur, dict) and (
                     int(pending_cur.get("ttl_absent_confirm_count") or 0) > 0
@@ -2686,7 +2701,13 @@ class MultiSymbolRunner:
                     or cp_cur.get("residual_conflict") is not None
                     or (cp_cur.get("status") == "SATISFIED" and not cp_cur.get("aligned_after_satisfied"))
                 )
-                if has_excess_progress or has_pos_absent_progress or has_absent_progress or has_plan_reconciling:
+                if (
+                    has_excess_progress
+                    or has_pos_absent_progress
+                    or has_open_shrink_progress
+                    or has_absent_progress
+                    or has_plan_reconciling
+                ):
                     due_contracts.append(cid)
         if not snapped_contracts and not urgent_close_contracts and not due_contracts:
             return []
@@ -2796,7 +2817,7 @@ class MultiSymbolRunner:
             if (
                 eff_verified_day
                 and st.get("startup_inferred_day") == eff_verified_day
-                and st.get("startup_inferred_source") in {"trades", "live_roll"}
+                and st.get("startup_inferred_source") in {"trades", "live_roll", "live_ledger"}
             ):
                 self._startup_verified_by_symbol.add((cid, eff_verified_day))
             _attach_sync_err(outcome)
@@ -2925,7 +2946,7 @@ class MultiSymbolRunner:
             if (
                 eff_verified_day
                 and st.get("startup_inferred_day") == eff_verified_day
-                and st.get("startup_inferred_source") in {"trades", "live_roll"}
+                and st.get("startup_inferred_source") in {"trades", "live_roll", "live_ledger"}
             ):
                 self._startup_verified_by_symbol.add((snap.contract_id, eff_verified_day))
             _attach_sync_err(outcome)

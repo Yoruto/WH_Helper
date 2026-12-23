@@ -21,7 +21,9 @@ from strategy_core.state.close_plan import (
     rollback_unsubmitted_close_child,
 )
 from strategy_core.state.reconcile import (
+    OPEN_2410_ALIGNMENT_GRACE_SECONDS,
     apply_order_fill_to_state,
+    mark_position_open_unaligned,
     record_fill_from_order,
     reconcile_symbol_state,
 )
@@ -41,6 +43,7 @@ __all__ = [
     "CURRENT_STATE_SCHEMA_VERSION",
     "CloseDecision",
     "ExcessConvergenceDecision",
+    "OPEN_2410_ALIGNMENT_GRACE_SECONDS",
     "StateStore",
     "StateStoreError",
     "apply_order_fill_to_state",
@@ -52,6 +55,7 @@ __all__ = [
     "evaluate_excess_convergence",
     "get_active_close_plan",
     "mark_close_child_expired",
+    "mark_position_open_unaligned",
     "migrate_state_payload",
     "plan_confirmed_filled",
     "plan_effective_remaining",

@@ -214,6 +214,11 @@ WARNING_CODES: dict[str, tuple[str, str, str]] = {
         "已通过成交表同步部分成交",
         "委托表暂未见该合同号，已按成交表同步部分成交进度。",
     ),
+    "OPEN_POS_2410_LAG": (
+        "I108",
+        "开仓成交后等待持仓表刷新对齐",
+        "开仓委托已确认成交但持仓表尚未同步到最新手数，已暂缓下调持仓上限并等待终端刷新。",
+    ),
 }
 
 RECOVERY_ACTION_MESSAGES: dict[str, str] = {

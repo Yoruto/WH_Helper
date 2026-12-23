@@ -302,6 +302,17 @@ def apply_startup_trade_inference(
         and not state.get("day_stop")
         and not local_fills_today
     )
+    has_live_local_activity = bool(
+        local_fills_today or state.get("position") is not None or state.get("pending_order") is not None
+    )
+    if has_live_local_activity:
+        # Once live local strategy trading or position tracking has begun for this trading day,
+        # strictly freeze live nominal accounting so delayed 2412 trade tables can never overwrite
+        # live net_loss / stop_streak / target_count mid-session.
+        state["startup_inferred_day"] = trading_day
+        if prev_source not in {"trades", "live_roll"}:
+            state["startup_inferred_source"] = "live_ledger"
+        return None
     reverifying_legacy = already_same_day and allow_reverify_legacy and prev_source is None and is_fresh_local
     if already_same_day and not replacing_fallback and not reverifying_legacy:
         return None

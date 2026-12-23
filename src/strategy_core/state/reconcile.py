@@ -222,6 +222,34 @@ def normalize_position_quantities(pos: dict[str, Any]) -> dict[str, Any]:
     return pos
 
 
+# Bounded grace window for WH6 2410 position table to catch up after an OPEN fill raises target_max_qty.
+OPEN_2410_ALIGNMENT_GRACE_SECONDS = 15.0
+_OPEN_SHRINK_CONFIRM_THRESHOLD = 2
+
+
+def mark_position_open_unaligned(
+    pos: dict[str, Any] | None,
+    *,
+    expected_qty: int,
+    now_ts: float | None = None,
+    symbol_state: dict[str, Any] | None = None,
+) -> None:
+    """Mark a position cycle as awaiting 2410 catch-up to ``expected_qty`` after an OPEN fill."""
+    if not isinstance(pos, dict) or int(expected_qty) <= 0:
+        return
+    prev_expected = int(pos.get("open_expected_qty") or 0)
+    pos["open_expected_qty"] = max(prev_expected, int(expected_qty))
+    pos["open_aligned_in_2410"] = False
+    pos["open_filled_at"] = float(time.time() if now_ts is None else now_ts)
+    if isinstance(symbol_state, dict):
+        _reset_confirm_counter(
+            symbol_state,
+            "open_shrink_confirm_count",
+            "last_open_shrink_captured_mono",
+            "last_open_shrink_boot_id",
+        )
+
+
 def _snapshot_extra(account: AccountSnapshot) -> dict[str, Any]:
     return account.extra if isinstance(account.extra, dict) else {}
 
@@ -583,42 +611,58 @@ def sync_account_trades(
         warnings.append(f"TRADE_SYNCED:{trd.trade_id}:{effect}:{qty}")
         if effect == "OPEN":
             record_verified_new_open_evidence(symbol_state, direction=pos_dir, qty=qty)
-        elif effect == "REDUCE" and plan is not None and plan_matches_position(plan, direction=pos_dir):
-            if managed and oid:
-                oid_total = _sum_order_trade_filled(
-                    account,
-                    oid,
-                    target=target,
-                    trading_day=effective_trade_day,
-                    stable_only=True,
-                    expected_effect="REDUCE",
-                    expected_side=str(trd.side or "").upper(),
-                )
-                child_key, child_entry = find_close_child(plan, order_id=oid)
-                orig_q = int(child_entry.get("original_qty") or 0) if isinstance(child_entry, dict) else 0
-                is_term = bool(child_entry.get("terminal")) if isinstance(child_entry, dict) else False
-                term_st = child_entry.get("terminal_status") if isinstance(child_entry, dict) else None
-                _delta, cp_warns = record_close_child_progress(
-                    symbol_state,
-                    direction=pos_dir,
-                    child_order_id=child_key,
-                    order_id=oid,
-                    trading_day=effective_trade_day,
-                    observed_filled=oid_total,
-                    original_qty=orig_q,
-                    terminal=is_term,
-                    terminal_status=term_st,
-                    filled_known=True,
-                )
-                warnings.extend(cp_warns)
-            elif not managed:
-                record_external_reduce(
-                    symbol_state,
-                    direction=pos_dir,
-                    qty=qty,
-                    trade_key=trade_key,
-                    inferred=False,
-                )
+        elif effect == "REDUCE":
+            if not managed:
+                cur_pos_ext = symbol_state.get("position")
+                if (
+                    isinstance(cur_pos_ext, dict)
+                    and cur_pos_ext.get("direction") == pos_dir
+                    and cur_pos_ext.get("open_aligned_in_2410") is False
+                ):
+                    # Verified broker 2412 external close trade immediately releases OPEN 2410 lag grace.
+                    cur_pos_ext["open_aligned_in_2410"] = True
+                    _reset_confirm_counter(
+                        symbol_state,
+                        "open_shrink_confirm_count",
+                        "last_open_shrink_captured_mono",
+                        "last_open_shrink_boot_id",
+                    )
+            if plan is not None and plan_matches_position(plan, direction=pos_dir):
+                if managed and oid:
+                    oid_total = _sum_order_trade_filled(
+                        account,
+                        oid,
+                        target=target,
+                        trading_day=effective_trade_day,
+                        stable_only=True,
+                        expected_effect="REDUCE",
+                        expected_side=str(trd.side or "").upper(),
+                    )
+                    child_key, child_entry = find_close_child(plan, order_id=oid)
+                    orig_q = int(child_entry.get("original_qty") or 0) if isinstance(child_entry, dict) else 0
+                    is_term = bool(child_entry.get("terminal")) if isinstance(child_entry, dict) else False
+                    term_st = child_entry.get("terminal_status") if isinstance(child_entry, dict) else None
+                    _delta, cp_warns = record_close_child_progress(
+                        symbol_state,
+                        direction=pos_dir,
+                        child_order_id=child_key,
+                        order_id=oid,
+                        trading_day=effective_trade_day,
+                        observed_filled=oid_total,
+                        original_qty=orig_q,
+                        terminal=is_term,
+                        terminal_status=term_st,
+                        filled_known=True,
+                    )
+                    warnings.extend(cp_warns)
+                elif not managed:
+                    record_external_reduce(
+                        symbol_state,
+                        direction=pos_dir,
+                        qty=qty,
+                        trade_key=trade_key,
+                        inferred=False,
+                    )
     return warnings
 
 
@@ -740,6 +784,7 @@ def apply_order_fill_to_state(
     order_id: str | None = None,
     managed: bool = True,
     cumulative_filled_qty: int | None = None,
+    now_ts: float | None = None,
 ) -> None:
     """Apply an observed fill (OPEN or REDUCE) idempotently to fills and strategy position."""
     if filled_qty <= 0:
@@ -796,7 +841,7 @@ def apply_order_fill_to_state(
     if effect == "OPEN" and target_meta is not None:
         pos = symbol_state.get("position")
         if pos is None:
-            symbol_state["position"] = {
+            new_pos: dict[str, Any] = {
                 "direction": pos_dir,
                 "target_max_qty": int(filled_qty),
                 "actual_qty": int(filled_qty),
@@ -809,10 +854,23 @@ def apply_order_fill_to_state(
                 "exit_target": None,
                 "entry_kind": entry_kind or target_meta.get("entry_kind") or "NORMAL_ENTRY",
             }
+            mark_position_open_unaligned(
+                new_pos,
+                expected_qty=int(filled_qty),
+                now_ts=now_ts,
+                symbol_state=symbol_state,
+            )
+            symbol_state["position"] = new_pos
         elif pos.get("direction") == pos_dir:
             normalize_position_quantities(pos)
             pos["target_max_qty"] = position_target_max_qty(pos) + int(filled_qty)
             pos["actual_qty"] = position_actual_qty(pos) + int(filled_qty)
+            mark_position_open_unaligned(
+                pos,
+                expected_qty=position_target_max_qty(pos),
+                now_ts=now_ts,
+                symbol_state=symbol_state,
+            )
     elif effect == "REDUCE" and symbol_state.get("position") is not None:
         pos = symbol_state["position"]
         normalize_position_quantities(pos)
@@ -1016,6 +1074,7 @@ def _sync_open_target_max_from_order_fill(
     order_side: str,
     confirmed_filled: int,
     warnings: list[str],
+    now_ts: float | None = None,
 ) -> None:
     """Advance same-direction position.target_max_qty for additional confirmed fills of this OPEN order.
 
@@ -1037,6 +1096,12 @@ def _sync_open_target_max_from_order_fill(
     old_target = position_target_max_qty(cur_pos)
     if capped_fill > old_target:
         cur_pos["target_max_qty"] = capped_fill
+        mark_position_open_unaligned(
+            cur_pos,
+            expected_qty=capped_fill,
+            now_ts=now_ts,
+            symbol_state=symbol_state,
+        )
     if position_actual_qty(cur_pos) <= position_target_max_qty(cur_pos):
         symbol_state["same_dir_excess_confirm_count"] = 0
         warnings[:] = [w for w in warnings if not w.startswith("SAME_DIR_EXCESS:")]
@@ -1051,6 +1116,7 @@ def _reconcile_late_expired_orders(
     *,
     trading_day: str | None,
     claimed_order_ids: set[str] | None = None,
+    now_ts: float | None = None,
 ) -> list[str]:
     """Revoke local_ttl_expiry and rebind any order that shows up late in broker orders."""
     expired_list = symbol_state.get("expired_pending_orders")
@@ -1147,7 +1213,17 @@ def _reconcile_late_expired_orders(
                 update_position=update_pos,
                 order_id=order.order_id or None,
                 cumulative_filled_qty=observed_filled,
+                now_ts=now_ts,
             )
+            if order.offset == "OPEN":
+                _sync_open_target_max_from_order_fill(
+                    symbol_state,
+                    pending=entry,
+                    order_side=order.side,
+                    confirmed_filled=observed_filled,
+                    warnings=warnings,
+                    now_ts=now_ts,
+                )
             entry["applied_fill_qty"] = observed_filled
         elif order.offset != "OPEN":
             order_pos_dir = "LONG" if order.side == "SELL" else "SHORT"
@@ -1277,6 +1353,12 @@ def reconcile_symbol_state(
             "last_post_drift_untracked_captured_mono",
             "last_post_drift_untracked_boot_id",
         )
+        _reset_confirm_counter(
+            symbol_state,
+            "open_shrink_confirm_count",
+            "last_open_shrink_captured_mono",
+            "last_open_shrink_boot_id",
+        )
         warnings.insert(0, "POSITIONS_UNAVAILABLE")
     elif not positions_usable:
         _reset_confirm_counter(
@@ -1290,6 +1372,12 @@ def reconcile_symbol_state(
             "pos_absent_confirm_count",
             "last_pos_absent_captured_mono",
             "last_pos_absent_boot_id",
+        )
+        _reset_confirm_counter(
+            symbol_state,
+            "open_shrink_confirm_count",
+            "last_open_shrink_captured_mono",
+            "last_open_shrink_boot_id",
         )
         _logger.warning(
             "Reconcile deferred on suspect positions snapshot: cid=%s reason=%s pos_len=%s lvm=%s equity=%s available=%s orders_complete=%s",
@@ -1473,6 +1561,7 @@ def reconcile_symbol_state(
                             update_position=will_create_open,
                             order_id=oid,
                             cumulative_filled_qty=observed_filled,
+                            now_ts=eff_now,
                         )
                         if will_create_open and symbol_state.get("position") is not None:
                             open_just_created_pos = True
@@ -1483,6 +1572,7 @@ def reconcile_symbol_state(
                                 order_side=exp_side,
                                 confirmed_filled=observed_filled,
                                 warnings=warnings,
+                                now_ts=eff_now,
                             )
                             record_verified_new_open_evidence(symbol_state, direction=p_dir, qty=observed_filled)
                         pending["applied_fill_qty"] = observed_filled
@@ -1541,6 +1631,7 @@ def reconcile_symbol_state(
                             update_position=will_create_open,
                             order_id=oid,
                             cumulative_filled_qty=observed_filled,
+                            now_ts=eff_now,
                         )
                         if will_create_open and symbol_state.get("position") is not None:
                             open_just_created_pos = True
@@ -1551,6 +1642,7 @@ def reconcile_symbol_state(
                                 order_side=exp_side,
                                 confirmed_filled=observed_filled,
                                 warnings=warnings,
+                                now_ts=eff_now,
                             )
                             record_verified_new_open_evidence(symbol_state, direction=p_dir, qty=observed_filled)
                         pending["applied_fill_qty"] = observed_filled
@@ -1746,6 +1838,7 @@ def reconcile_symbol_state(
                         update_position=will_create_open,
                         order_id=order.order_id or None,
                         cumulative_filled_qty=effective_filled,
+                        now_ts=eff_now,
                     )
                     if will_create_open and symbol_state.get("position") is not None:
                         open_just_created_pos = True
@@ -1756,6 +1849,7 @@ def reconcile_symbol_state(
                             order_side=order.side,
                             confirmed_filled=effective_filled,
                             warnings=warnings,
+                            now_ts=eff_now,
                         )
                         record_verified_new_open_evidence(symbol_state, direction=order_pos_dir, qty=effective_filled)
                     pending["applied_fill_qty"] = effective_filled
@@ -1834,6 +1928,7 @@ def reconcile_symbol_state(
                         update_position=will_create_open,
                         order_id=order.order_id or None,
                         cumulative_filled_qty=observed_filled,
+                        now_ts=eff_now,
                     )
                     if will_create_open and symbol_state.get("position") is not None:
                         open_just_created_pos = True
@@ -1844,6 +1939,7 @@ def reconcile_symbol_state(
                             order_side=order.side,
                             confirmed_filled=observed_filled,
                             warnings=warnings,
+                            now_ts=eff_now,
                         )
                         record_verified_new_open_evidence(symbol_state, direction=order_pos_dir, qty=observed_filled)
                     pending["applied_fill_qty"] = observed_filled
@@ -1858,6 +1954,7 @@ def reconcile_symbol_state(
                 matching_pos,
                 trading_day=trading_day,
                 claimed_order_ids=claimed_order_ids,
+                now_ts=now_ts,
             )
         )
 
@@ -1963,6 +2060,12 @@ def reconcile_symbol_state(
                     "last_excess_confirm_captured_mono",
                     "last_excess_confirm_boot_id",
                 )
+                _reset_confirm_counter(
+                    symbol_state,
+                    "open_shrink_confirm_count",
+                    "last_open_shrink_captured_mono",
+                    "last_open_shrink_boot_id",
+                )
                 if not pending_is_open:
                     symbol_state["last_open_target"] = None
                 if plan_matches:
@@ -2016,20 +2119,62 @@ def reconcile_symbol_state(
             if actual_qty < target_max:
                 if orders_complete and not has_open_in_flight and not pending_is_reduce:
                     # External/manual reduction shrinks strategy upper cap so we never auto-reopen.
-                    # Never infer external reduction from a conflicting 0-qty row or on the same frame
-                    # an own REDUCE order just terminated (keep E intact so protect() can still lock T=0).
+                    # Never infer external reduction from a conflicting 0-qty row, on the same frame
+                    # an own REDUCE order just terminated, or while a freshly filled OPEN has not yet
+                    # aligned in 2410 (guarded by a bounded 15s grace window + 2-frame confirm, and
+                    # released immediately if 2412 shows a verified external close trade).
                     if actual_qty > 0 and not reduce_terminated_this_step:
-                        if plan_after is not None and plan_matches_position(plan_after, direction=exp_dir):
-                            eff_rem_now = plan_effective_remaining(plan_after)
-                            if eff_rem_now is not None and actual_qty < eff_rem_now:
-                                record_external_reduce(
+                        allow_shrink = True
+                        if pos.get("open_aligned_in_2410") is False:
+                            eff_now_step = float(time.time() if now_ts is None else now_ts)
+                            raw_filled_at = pos.get("open_filled_at")
+                            try:
+                                open_filled_at = float(raw_filled_at) if raw_filled_at is not None else eff_now_step
+                            except (TypeError, ValueError):
+                                open_filled_at = eff_now_step
+                            grace_elapsed = (eff_now_step - open_filled_at) >= OPEN_2410_ALIGNMENT_GRACE_SECONDS
+                            if not grace_elapsed:
+                                allow_shrink = False
+                                _reset_confirm_counter(
                                     symbol_state,
-                                    direction=exp_dir,
-                                    qty=eff_rem_now - actual_qty,
-                                    inferred=True,
+                                    "open_shrink_confirm_count",
+                                    "last_open_shrink_captured_mono",
+                                    "last_open_shrink_boot_id",
                                 )
-                        pos["target_max_qty"] = actual_qty
-                        warnings.append(f"TARGET_MAX_SHRUNK:{target_max}->{actual_qty}")
+                                warnings.append(f"OPEN_POS_2410_LAG:actual={actual_qty}<expected={target_max}")
+                            else:
+                                shrink_cnt = _advance_confirm_counter(
+                                    symbol_state,
+                                    "open_shrink_confirm_count",
+                                    "last_open_shrink_captured_mono",
+                                    "last_open_shrink_boot_id",
+                                    captured_mono,
+                                )
+                                if shrink_cnt < _OPEN_SHRINK_CONFIRM_THRESHOLD:
+                                    allow_shrink = False
+                                    warnings.append(
+                                        f"OPEN_POS_2410_LAG:actual={actual_qty}<expected={target_max}:confirm={shrink_cnt}/{_OPEN_SHRINK_CONFIRM_THRESHOLD}"
+                                    )
+                                else:
+                                    pos["open_aligned_in_2410"] = True
+                                    _reset_confirm_counter(
+                                        symbol_state,
+                                        "open_shrink_confirm_count",
+                                        "last_open_shrink_captured_mono",
+                                        "last_open_shrink_boot_id",
+                                    )
+                        if allow_shrink:
+                            if plan_after is not None and plan_matches_position(plan_after, direction=exp_dir):
+                                eff_rem_now = plan_effective_remaining(plan_after)
+                                if eff_rem_now is not None and actual_qty < eff_rem_now:
+                                    record_external_reduce(
+                                        symbol_state,
+                                        direction=exp_dir,
+                                        qty=eff_rem_now - actual_qty,
+                                        inferred=True,
+                                    )
+                            pos["target_max_qty"] = actual_qty
+                            warnings.append(f"TARGET_MAX_SHRUNK:{target_max}->{actual_qty}")
                     elif (
                         actual_qty == 0
                         and plan_after is not None
@@ -2042,6 +2187,16 @@ def reconcile_symbol_state(
                 symbol_state.pop("last_excess_confirm_captured_mono", None)
                 symbol_state.pop("last_excess_confirm_boot_id", None)
             elif actual_qty > target_max:
+                if pos.get("open_aligned_in_2410") is False and actual_qty >= int(
+                    pos.get("open_expected_qty") or target_max
+                ):
+                    pos["open_aligned_in_2410"] = True
+                _reset_confirm_counter(
+                    symbol_state,
+                    "open_shrink_confirm_count",
+                    "last_open_shrink_captured_mono",
+                    "last_open_shrink_boot_id",
+                )
                 if plan_unaligned_lag:
                     # 2410 is still showing stale pre-fill quantity after a satisfied close_plan.
                     # Do NOT treat stale lag as broker excess or advance same_dir_excess_confirm_count.
@@ -2074,6 +2229,16 @@ def reconcile_symbol_state(
                         symbol_state.pop("last_excess_confirm_captured_mono", None)
                         symbol_state.pop("last_excess_confirm_boot_id", None)
             else:
+                if pos.get("open_aligned_in_2410") is False and actual_qty >= int(
+                    pos.get("open_expected_qty") or target_max
+                ):
+                    pos["open_aligned_in_2410"] = True
+                _reset_confirm_counter(
+                    symbol_state,
+                    "open_shrink_confirm_count",
+                    "last_open_shrink_captured_mono",
+                    "last_open_shrink_boot_id",
+                )
                 symbol_state["same_dir_excess_confirm_count"] = 0
                 symbol_state.pop("last_excess_confirm_captured_mono", None)
                 symbol_state.pop("last_excess_confirm_boot_id", None)
@@ -2158,6 +2323,12 @@ def reconcile_symbol_state(
                 "post_drift_untracked_confirm_count",
                 "last_post_drift_untracked_captured_mono",
                 "last_post_drift_untracked_boot_id",
+            )
+            _reset_confirm_counter(
+                symbol_state,
+                "open_shrink_confirm_count",
+                "last_open_shrink_captured_mono",
+                "last_open_shrink_boot_id",
             )
 
     return warnings
