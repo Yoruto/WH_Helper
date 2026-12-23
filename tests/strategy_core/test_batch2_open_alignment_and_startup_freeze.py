@@ -216,6 +216,91 @@ class Batch2Open2410AlignmentGuardTests(unittest.TestCase):
             runner.step(now=t0 + timedelta(seconds=6))
             self.assertEqual(bridge.sent_intents, [])
 
+    def test_open_terminal_while_position_is_none_and_2410_lags_preserves_confirmed_target_max(self) -> None:
+        """RV-02 regression: position is still None when 2411 reaches FILLED(7) and 2410 already lags at 3."""
+        cid = "SHFE.ao2702"
+        day = "2026-12-23"
+        base_ts = 1_700_000_000.0
+        st = default_symbol_state()
+        st["trading_day"] = day
+        st["position"] = None
+        st["last_open_target"] = {
+            "direction": "SHORT",
+            "quantity": 7,
+            "theory": "2657",
+            "stop": "6",
+            "profit": "18",
+            "entry_kind": "NORMAL_ENTRY",
+        }
+        st["pending_order"] = {
+            "client_order_id": "cli-ao-rv02",
+            "order_id": "ORD-RV02",
+            "native_id": "ORD-RV02",
+            "contract_id": cid,
+            "effect": "OPEN",
+            "direction": "SHORT",
+            "original_qty": 7,
+            "filled_qty": 3,
+            "applied_fill_qty": 3,
+            "status": OrderStatus.PARTIAL.value,
+            "send_state": SendState.NATIVE_SEEN.value,
+            "trading_day": day,
+            "submitted_at": base_ts - 2.0,
+            "target": dict(st["last_open_target"]),
+        }
+        order_filled_7 = Order(
+            order_id="ORD-RV02",
+            contract=cid,
+            side="SELL",
+            offset="OPEN",
+            quantity=7,
+            filled_quantity=7,
+            status=OrderStatus.FILLED,
+            client_order_id="cli-ao-rv02",
+        )
+        pos_lag_3 = Position(contract=cid, direction="SHORT", today_qty=3, yesterday_qty=0, total_qty=3)
+        pos_7 = Position(contract=cid, direction="SHORT", today_qty=7, yesterday_qty=0, total_qty=7)
+
+        # Frame 1: position was None, 2411 is FILLED(7), 2410 lags at 3 -> adopted target_max MUST be 7 (unaligned)!
+        w1 = reconcile_symbol_state(
+            st,
+            cid,
+            _acct(positions=[pos_lag_3], orders=[order_filled_7], captured_mono=500.0),
+            trading_day=day,
+            now_ts=base_ts,
+        )
+        self.assertIsNone(st["pending_order"])
+        self.assertIsNotNone(st["position"])
+        self.assertEqual(st["position"]["actual_qty"], 3)
+        self.assertEqual(st["position"]["target_max_qty"], 7)
+        self.assertFalse(st["position"]["open_aligned_in_2410"])
+        self.assertFalse(any(w.startswith("TARGET_MAX_SHRUNK:") for w in w1), w1)
+
+        # Frame 2 (+2s): 2410 still lags at 3 -> guarded, target_max stays 7!
+        w2 = reconcile_symbol_state(
+            st,
+            cid,
+            _acct(positions=[pos_lag_3], orders=[order_filled_7], captured_mono=502.0),
+            trading_day=day,
+            now_ts=base_ts + 2.0,
+        )
+        self.assertEqual(st["position"]["target_max_qty"], 7)
+        self.assertTrue(any(w.startswith("OPEN_POS_2410_LAG:") for w in w2), w2)
+        self.assertFalse(any(w.startswith("TARGET_MAX_SHRUNK:") for w in w2), w2)
+
+        # Frame 3 (+4s): 2410 catches up to 7 -> cleanly aligned, zero SAME_DIR_EXCESS!
+        w3 = reconcile_symbol_state(
+            st,
+            cid,
+            _acct(positions=[pos_7], orders=[order_filled_7], captured_mono=504.0),
+            trading_day=day,
+            now_ts=base_ts + 4.0,
+        )
+        self.assertEqual(st["position"]["actual_qty"], 7)
+        self.assertEqual(st["position"]["target_max_qty"], 7)
+        self.assertTrue(st["position"]["open_aligned_in_2410"])
+        self.assertFalse(any(w.startswith("SAME_DIR_EXCESS:") for w in w3), w3)
+
     def test_open_alignment_guard_covers_sync_fill_and_terminal_by_trades(self) -> None:
         cid = "SHFE.ao2702"
         day = "2026-12-23"

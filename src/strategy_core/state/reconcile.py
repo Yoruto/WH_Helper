@@ -1548,8 +1548,15 @@ def reconcile_symbol_state(
     pending = symbol_state.get("pending_order")
     pending_was_open = isinstance(pending, dict) and str(pending.get("effect") or "").upper() == "OPEN"
     open_just_created_pos = False
+    confirmed_open_fill_by_dir: dict[str, int] = {}
     reduce_terminated_this_step = False
     full_close_terminal_this_step: tuple[str, int] | None = None  # (direction, residual_qty)
+
+    def _record_confirmed_open_fill(pending_rec: dict[str, Any], direction: str, filled_qty: int) -> None:
+        intended = _pending_original_qty(pending_rec)
+        capped = min(int(filled_qty), intended) if intended > 0 else int(filled_qty)
+        if capped > 0:
+            confirmed_open_fill_by_dir[direction] = max(confirmed_open_fill_by_dir.get(direction, 0), capped)
 
     if isinstance(pending, dict):
         p_bound = str(pending.get("order_id") or pending.get("native_id") or "").strip()
@@ -1685,6 +1692,8 @@ def reconcile_symbol_state(
                             dispatch_pos_qty=pending.get("base_position_qty"),
                         )
                         warnings.extend(cp_warns)
+                    if p_eff == "OPEN" and observed_filled > 0:
+                        _record_confirmed_open_fill(pending, p_dir, observed_filled)
                     if delta_to_apply > 0 and trading_day:
                         cur_pos = symbol_state.get("position")
                         order_offset = "OPEN" if p_eff == "OPEN" else "CLOSE"
@@ -1755,6 +1764,8 @@ def reconcile_symbol_state(
                             dispatch_pos_qty=pending.get("base_position_qty"),
                         )
                         warnings.extend(cp_warns)
+                    if p_eff == "OPEN" and observed_filled > 0:
+                        _record_confirmed_open_fill(pending, p_dir, observed_filled)
                     if delta_fill > 0 and trading_day:
                         cur_pos = symbol_state.get("position")
                         order_offset = "OPEN" if p_eff == "OPEN" else "CLOSE"
@@ -1961,6 +1972,8 @@ def reconcile_symbol_state(
                         dispatch_pos_qty=pending.get("base_position_qty"),
                     )
                     warnings.extend(cp_warns)
+                if order.offset == "OPEN" and effective_filled > 0:
+                    _record_confirmed_open_fill(pending, order_pos_dir, effective_filled)
                 if delta_to_apply > 0 and trading_day:
                     cur_pos = symbol_state.get("position")
                     will_create_open = (
@@ -2051,6 +2064,8 @@ def reconcile_symbol_state(
                     warnings.extend(cp_warns)
                 already_applied = int(pending.get("applied_fill_qty") or 0)
                 delta_fill = max(0, observed_filled - already_applied)
+                if order.offset == "OPEN" and observed_filled > 0:
+                    _record_confirmed_open_fill(pending, order_pos_dir, observed_filled)
                 if order.status == OrderStatus.PARTIAL and delta_fill > 0 and trading_day:
                     cur_pos = symbol_state.get("position")
                     will_create_open = (
@@ -2415,11 +2430,20 @@ def reconcile_symbol_state(
                     adopted_cap = max(1, int(target_meta.get("quantity") or adopted_actual))
                 except (TypeError, ValueError):
                     adopted_cap = adopted_actual
-                # Never inflate target_max_qty past the strategy's intended entry quantity.
-                adopted_target_max = (
-                    min(adopted_actual, adopted_cap) if adopted_actual > adopted_cap else adopted_actual
-                )
-                symbol_state["position"] = {
+                confirmed_open_qty = confirmed_open_fill_by_dir.get(adopted.direction, 0)
+                if (
+                    isinstance(pending_after, dict)
+                    and str(pending_after.get("effect") or "").upper() == "OPEN"
+                    and str(pending_after.get("direction") or "").upper() == adopted.direction
+                ):
+                    p_filled = int(pending_after.get("filled_qty") or 0)
+                    p_intended = _pending_original_qty(pending_after)
+                    p_capped = min(p_filled, p_intended) if p_intended > 0 else p_filled
+                    confirmed_open_qty = max(confirmed_open_qty, p_capped)
+                # Never inflate target_max_qty past the strategy's intended entry quantity,
+                # while preserving confirmed OPEN fill quantity when 2410 lags behind 2411/2412.
+                adopted_target_max = min(adopted_cap, max(adopted_actual, confirmed_open_qty))
+                adopted_pos: dict[str, Any] = {
                     "direction": adopted.direction,
                     "target_max_qty": adopted_target_max,
                     "actual_qty": adopted_actual,
@@ -2432,6 +2456,14 @@ def reconcile_symbol_state(
                     "exit_target": None,
                     "entry_kind": target_meta.get("entry_kind") or "NORMAL_ENTRY",
                 }
+                if adopted_target_max > adopted_actual:
+                    mark_position_open_unaligned(
+                        adopted_pos,
+                        expected_qty=adopted_target_max,
+                        now_ts=float(time.time() if now_ts is None else now_ts),
+                        symbol_state=symbol_state,
+                    )
+                symbol_state["position"] = adopted_pos
                 if not symbol_state.get("position_cycle_id"):
                     symbol_state["position_cycle_id"] = f"cyc-{contract_id}"
             else:
