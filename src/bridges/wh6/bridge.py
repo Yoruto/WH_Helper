@@ -115,7 +115,12 @@ def normalize_wh6_positions(
     *,
     reverse_map: Mapping[str, str] | None = None,
 ) -> list[Position] | None:
-    """Convert raw WH6 2410 position rows to normalized Position list."""
+    """Convert raw WH6 2410 position rows to normalized Position list.
+
+    Returns ``None`` when any row contains missing or inconsistent core fields
+    (contract, direction, total_qty, available/today quantities) so mid-refresh
+    blank cells are never fabricated as zero or SHORT.
+    """
     if rows is None:
         return None
     rev = {k.upper(): v for k, v in (reverse_map or {}).items()}
@@ -123,23 +128,65 @@ def normalize_wh6_positions(
     for r in rows:
         raw_contract = (r.get("合约") or "").strip()
         if not raw_contract:
-            continue
+            return None
         contract = rev.get(raw_contract.upper(), raw_contract)
         raw_dir = (r.get("方向") or r.get("买卖") or "").strip()
-        direction: PositionDirection = "LONG" if raw_dir in {"多", "买", "LONG"} else "SHORT"
-        total_qty = _to_int(r.get("总仓") or r.get("持仓") or r.get("数量"), 0)
-        today_qty = _to_int(r.get("今仓"), -1)
-        yesterday_qty = _to_int(r.get("昨仓"), -1)
-        if today_qty < 0 and yesterday_qty < 0:
+        if raw_dir in {"多", "买", "LONG"}:
+            direction: PositionDirection = "LONG"
+        elif raw_dir in {"空", "卖", "SHORT"}:
+            direction = "SHORT"
+        else:
+            return None
+        raw_total = r.get("总仓")
+        if raw_total is None or not str(raw_total).strip():
+            raw_total = r.get("持仓")
+        if raw_total is None or not str(raw_total).strip():
+            raw_total = r.get("数量")
+        total_qty = parse_wh6_nonneg_int(raw_total)
+        if total_qty is None:
+            return None
+        raw_today = r.get("今仓")
+        raw_yesterday = r.get("昨仓")
+        today_present = raw_today is not None and bool(str(raw_today).strip())
+        yesterday_present = raw_yesterday is not None and bool(str(raw_yesterday).strip())
+        today_parsed = parse_wh6_nonneg_int(raw_today) if today_present else None
+        yesterday_parsed = parse_wh6_nonneg_int(raw_yesterday) if yesterday_present else None
+        if (today_present and today_parsed is None) or (yesterday_present and yesterday_parsed is None):
+            return None
+        if today_parsed is None and yesterday_parsed is None:
             today_qty = total_qty
             yesterday_qty = 0
-        elif today_qty < 0:
-            today_qty = max(0, total_qty - yesterday_qty)
-        elif yesterday_qty < 0:
-            yesterday_qty = max(0, total_qty - today_qty)
+        elif today_parsed is None:
+            assert yesterday_parsed is not None
+            if yesterday_parsed > total_qty:
+                return None
+            yesterday_qty = yesterday_parsed
+            today_qty = total_qty - yesterday_qty
+        elif yesterday_parsed is None:
+            if today_parsed > total_qty:
+                return None
+            today_qty = today_parsed
+            yesterday_qty = total_qty - today_qty
+        else:
+            if today_parsed + yesterday_parsed != total_qty:
+                return None
+            today_qty = today_parsed
+            yesterday_qty = yesterday_parsed
         avg_price = _to_decimal(r.get("开仓均价") or r.get("持仓均价") or r.get("均价"))
-        available_qty = parse_wh6_nonneg_int(r.get("可用"))
-        today_available_qty = parse_wh6_nonneg_int(r.get("今可用"))
+        raw_avail = r.get("可用")
+        avail_present = raw_avail is not None and bool(str(raw_avail).strip())
+        available_qty = parse_wh6_nonneg_int(raw_avail) if avail_present else None
+        if avail_present and available_qty is None:
+            return None
+        if available_qty is not None and available_qty > total_qty:
+            return None
+        raw_today_avail = r.get("今可用")
+        today_avail_present = raw_today_avail is not None and bool(str(raw_today_avail).strip())
+        today_available_qty = parse_wh6_nonneg_int(raw_today_avail) if today_avail_present else None
+        if today_avail_present and today_available_qty is None:
+            return None
+        if today_available_qty is not None and today_available_qty > total_qty:
+            return None
         raw_margin = _to_decimal(r.get("保证金") or r.get("占用保证金"))
         pos_margin = max(Decimal("0"), raw_margin) if raw_margin is not None else None
         result.append(

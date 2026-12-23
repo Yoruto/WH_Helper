@@ -1401,6 +1401,14 @@ def reconcile_symbol_state(
         )
         if match_conflicts:
             warnings.extend(match_conflicts)
+            pending["identity_conflict"] = True
+            pending["terminal_conflict"] = True
+            pending["ttl_absent_confirm_count"] = 0
+            pending.pop("last_ttl_absent_captured_mono", None)
+            pending.pop("last_ttl_absent_boot_id", None)
+        elif pending.get("identity_conflict"):
+            pending.pop("identity_conflict", None)
+            pending["terminal_conflict"] = False
         if order is None and ambig_count > 1:
             pending["send_state"] = SendState.UNKNOWN.value
             pending["ttl_absent_confirm_count"] = 0
@@ -1415,7 +1423,7 @@ def reconcile_symbol_state(
             )
             # R19: A bound order_id omitted from 2411 can still resolve via conflict-free complete 2412 trades.
             pending_day = str(pending.get("trading_day") or trading_day or "").strip() or None
-            if oid and ambig_count == 0 and is_trades_complete(account):
+            if oid and ambig_count == 0 and not match_conflicts and is_trades_complete(account):
                 stable_filled = _sum_order_trade_filled(
                     account,
                     oid,
@@ -1537,6 +1545,7 @@ def reconcile_symbol_state(
                         warnings.append(f"PENDING_UNNUMBERED_VISIBLE:{cid or contract_id}:{unnumbered_visible}")
                 absent_confirm_eligible = (
                     not oid
+                    and not match_conflicts
                     and orders_scope_all
                     and is_positions_complete(account)
                     and ambig_count == 0
@@ -1684,14 +1693,24 @@ def reconcile_symbol_state(
                     pending["applied_fill_qty"] = effective_filled
                     if restored_cycle and symbol_state.get("position") is None:
                         symbol_state["position_cycle_id"] = None
-                    # Full close confirmed terminal: clear any stale mid-fill shrunken remainder (e.g. 14->3)
-                    # and suppress premature TARGET_MAX_SHRUNK / STATE_DRIFT_NO_POS warnings from this same snapshot.
-                    if (
+                    # Full close confirmed terminal: compare cumulative filled qty against the
+                    # dispatch-time baseline (never a mid-fill shrunken prev_pos_owned) so split fills
+                    # preserve the intended remainder while genuine full closes still clear stale rows.
+                    raw_base_qty = pending.get("base_position_qty")
+                    if raw_base_qty is not None:
+                        close_base_qty: int | None = max(0, int(raw_base_qty))
+                    elif prev_filled > 0 or already_applied > 0:
+                        close_base_qty = None
+                    else:
+                        close_base_qty = prev_pos_owned
+                    full_close_confirmed = (
                         order.offset != "OPEN"
                         and order.status == OrderStatus.FILLED
-                        and effective_filled >= prev_pos_owned
-                        and prev_pos_owned > 0
-                    ):
+                        and close_base_qty is not None
+                        and close_base_qty > 0
+                        and effective_filled >= close_base_qty
+                    )
+                    if full_close_confirmed:
                         post_pos = symbol_state.get("position")
                         if post_pos is not None and post_pos.get("direction") == order_pos_dir:
                             symbol_state["position"] = None
@@ -1699,10 +1718,18 @@ def reconcile_symbol_state(
                             if not pending_is_open:
                                 symbol_state["last_open_target"] = None
                         warnings[:] = [w for w in warnings if not w.startswith("TARGET_MAX_SHRUNK:")]
+                        residual_qty = sum(
+                            int(p.total_qty)
+                            for p in matching_pos
+                            if p.direction == order_pos_dir and int(p.total_qty) > 0
+                        )
+                        if residual_qty > 0:
+                            warnings.append(f"CLOSE_RESIDUAL_POS_CONFLICT:{contract_id}:{order_pos_dir}:{residual_qty}")
                     if (
                         order.offset != "OPEN"
                         and drift_no_pos_warning is not None
-                        and effective_filled >= prev_pos_owned
+                        and close_base_qty is not None
+                        and effective_filled >= close_base_qty
                         and drift_no_pos_warning in warnings
                     ):
                         warnings.remove(drift_no_pos_warning)

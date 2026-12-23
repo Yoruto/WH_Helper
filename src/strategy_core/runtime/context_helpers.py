@@ -11,7 +11,7 @@ from strategy_core.domain.values import decimal_text
 from strategy_core.dsv.business_statistics import reduce_stops
 from strategy_core.dsv.transition import price_value
 from strategy_core.market.ctp_adapter import snapshot_to_dsv_tick
-from strategy_core.scheduling import TradingCalendar, is_night_session
+from strategy_core.scheduling import TradingCalendar, is_night_session, resolve_session_window
 
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -468,6 +468,8 @@ def evaluate_quote_admissibility(
     now_dt: datetime | None = None,
     max_quote_age_seconds: float = 0.0,
     future_skew_seconds: float = 5.0,
+    contract_id: str | None = None,
+    calendar: TradingCalendar | None = None,
 ) -> tuple[bool, str | None]:
     """Single authoritative gate determining whether a quote may drive price decisions or caches.
 
@@ -505,9 +507,17 @@ def evaluate_quote_admissibility(
         if quote_dt.hour >= 18:
             if q_date >= sess_date:
                 return False, "QUOTE_TRADING_DAY_MISMATCH"
+            if contract_id:
+                q_sess = resolve_session_window(contract_id, quote_dt, calendar=calendar)
+                if q_sess.trading_day != eff_sess_day:
+                    return False, "QUOTE_TRADING_DAY_MISMATCH"
         elif quote_dt.hour < 8:
             if q_date > sess_date:
                 return False, "QUOTE_TRADING_DAY_MISMATCH"
+            if contract_id:
+                q_sess = resolve_session_window(contract_id, quote_dt, calendar=calendar)
+                if q_sess.trading_day != eff_sess_day:
+                    return False, "QUOTE_TRADING_DAY_MISMATCH"
         else:
             if q_date != sess_date:
                 return False, "QUOTE_TRADING_DAY_MISMATCH"

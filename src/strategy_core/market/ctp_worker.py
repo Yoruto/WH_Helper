@@ -271,8 +271,8 @@ class OpenCtpMdDriver:
                 nRequestID: int,
                 bIsLast: bool,
             ) -> None:
-                del pSpecificInstrument, nRequestID, bIsLast
-                driver._on_rsp_sub_market_data(pRspInfo)
+                del nRequestID, bIsLast
+                driver._on_rsp_sub_market_data(pSpecificInstrument, pRspInfo)
 
             def OnRspError(self, pRspInfo: Any, nRequestID: int, bIsLast: bool) -> None:
                 del nRequestID, bIsLast
@@ -370,11 +370,20 @@ class OpenCtpMdDriver:
                 self._subscribed_insts.update(insts)
         self._emit_state("WAITING_FIRST_QUOTE", None)
 
-    def _on_rsp_sub_market_data(self, rsp_info: Any) -> None:
+    def _on_rsp_sub_market_data(self, specific_instrument: Any, rsp_info: Any = None) -> None:
+        if rsp_info is None and specific_instrument is not None and not hasattr(specific_instrument, "InstrumentID"):
+            # Backward-compatible guard if called with (rsp_info,) only.
+            rsp_info = specific_instrument
+            specific_instrument = None
         error_id = int(getattr(rsp_info, "ErrorID", 0) or 0) if rsp_info is not None else 0
         if error_id != 0:
+            inst_id = _as_text(getattr(specific_instrument, "InstrumentID", "")).strip()
+            if inst_id:
+                with self._lock:
+                    self._subscribed_insts.discard(inst_id)
             err_msg = _as_text(getattr(rsp_info, "ErrorMsg", ""))[:160]
-            self._emit_state("DEGRADED", f"CTP_MD_SUB_FAILED:{error_id}:{err_msg}")
+            detail = f"{inst_id}:{err_msg}" if inst_id else err_msg
+            self._emit_state("DEGRADED", f"CTP_MD_SUB_FAILED:{error_id}:{detail}")
 
     def _on_rsp_error(self, rsp_info: Any) -> None:
         error_id = int(getattr(rsp_info, "ErrorID", 0) or 0) if rsp_info is not None else 0

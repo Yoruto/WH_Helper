@@ -36,7 +36,12 @@ from strategy_core.runtime.context_helpers import (
 )
 from strategy_core.scheduling import TradingCalendar
 from strategy_core.state import StateStore, apply_order_fill_to_state
-from strategy_core.state.reconcile import order_remaining_qty, record_open_reject
+from strategy_core.state.reconcile import (
+    is_positions_complete,
+    order_remaining_qty,
+    position_actual_qty,
+    record_open_reject,
+)
 
 _BEIJING = timezone(timedelta(hours=8))
 
@@ -173,6 +178,7 @@ def _build_pending_payload(
     baseline_order_ids: list[str] | None = None,
     baseline_unassigned_counts: dict[str, int] | None = None,
     baseline_empty_order_count: int | None = None,
+    base_position_qty: int | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "child_order_id": intent.client_order_id,
@@ -211,6 +217,8 @@ def _build_pending_payload(
         payload["baseline_unassigned_counts"] = dict(baseline_unassigned_counts)
     if baseline_empty_order_count is not None:
         payload["baseline_empty_order_count"] = max(0, int(baseline_empty_order_count))
+    if base_position_qty is not None and intent.offset != "OPEN":
+        payload["base_position_qty"] = max(0, int(base_position_qty))
     if target_meta is not None:
         meta = dict(target_meta)
         if entry_kind:
@@ -276,6 +284,19 @@ def _record_order_outcome(
         )
         else None
     )
+    base_pos_qty: int | None = (
+        int(existing_pending["base_position_qty"])
+        if (
+            same_staged_pending
+            and isinstance(existing_pending, dict)
+            and existing_pending.get("base_position_qty") is not None
+        )
+        else (
+            position_actual_qty(state.get("position"))
+            if intent.offset != "OPEN" and isinstance(state.get("position"), dict)
+            else None
+        )
+    )
 
     if (
         eff_disp
@@ -330,6 +351,7 @@ def _record_order_outcome(
             baseline_order_ids=baseline_ids,
             baseline_unassigned_counts=baseline_unassigned,
             baseline_empty_order_count=baseline_empty_count,
+            base_position_qty=base_pos_qty,
         )
         if target_meta is not None and intent.offset == "OPEN":
             meta = dict(target_meta)
@@ -427,6 +449,11 @@ def _submit_order_with_boundary(
                 )
                 and (intent.quantity <= 0 or int(o.quantity or 0) <= 0 or int(o.quantity) == intent.quantity)
             )
+        base_pos_qty = (
+            position_actual_qty(state.get("position"))
+            if intent.offset != "OPEN" and isinstance(state.get("position"), dict)
+            else None
+        )
         staged = _build_pending_payload(
             intent,
             trading_day=trading_day,
@@ -439,6 +466,7 @@ def _submit_order_with_boundary(
             baseline_order_ids=known_ids,
             baseline_unassigned_counts=unassigned,
             baseline_empty_order_count=empty_count,
+            base_position_qty=base_pos_qty,
         )
         prev_pending = state.get("pending_order")
         state["pending_order"] = staged
@@ -633,6 +661,8 @@ def _plan_close_offsets(
     close_lots: int,
 ) -> list[tuple[Offset, int]]:
     """Compute exact close offsets via close_routes deducting active close reservations."""
+    if not is_positions_complete(account):
+        return []
     pos_rec = next(
         (
             p

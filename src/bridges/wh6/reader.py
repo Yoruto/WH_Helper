@@ -25,6 +25,7 @@ from bridges.wh6.guard import (
     read_window_text,
     verify_simulation_process,
 )
+from bridges.wh6.ui_input import _send_message_timeout
 from bridges.wh6.ui_tree.schema import WH6UIMap, load_ui_map
 from bridges.wh6.window import ensure_account_window, find_account_window
 
@@ -106,11 +107,11 @@ def _build_cache_request(uia, client):
 
 
 def _query_listview_item_count(hwnd: int | None) -> int | None:
-    """Query real SysListView32 row count via Win32 LVM_GETITEMCOUNT (including any '合计' row)."""
+    """Query real SysListView32 row count via Win32 LVM_GETITEMCOUNT with SMTO_ABORTIFHUNG timeout."""
     if not hwnd or int(hwnd) <= 0:
         return None
     try:
-        count = int(win32gui.SendMessage(int(hwnd), _LVM_GETITEMCOUNT, 0, 0))
+        count = int(_send_message_timeout(int(hwnd), _LVM_GETITEMCOUNT, 0, 0, timeout_ms=1000))
     except Exception:
         return None
     return count if count >= 0 else None

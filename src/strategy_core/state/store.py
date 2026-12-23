@@ -160,9 +160,30 @@ def migrate_state_payload(
     path: Path | None = None,
 ) -> tuple[int, dict[str, dict[str, Any]]]:
     """Extract and migrate raw state JSON (legacy v0 or versioned envelope) to current schema."""
-    if _is_envelope(raw):
-        version = int(raw["schema_version"])
-        symbols_raw = raw["symbols"]
+    backups = _available_backups(path) if path else ()
+    if "schema_version" in raw:
+        raw_version = raw.get("schema_version")
+        if not isinstance(raw_version, int) or isinstance(raw_version, bool):
+            raise StateStoreError(
+                f"状态文件 schema_version 类型非法 ({type(raw_version).__name__}): {path}",
+                path=path,
+                backup_paths=backups,
+            )
+        symbols_raw = raw.get("symbols")
+        if not isinstance(symbols_raw, dict):
+            raise StateStoreError(
+                f"状态文件 symbols 结构非法 (期望 object，实际 {type(symbols_raw).__name__}): {path}",
+                path=path,
+                backup_paths=backups,
+            )
+        bad_keys = [str(k) for k, v in symbols_raw.items() if not isinstance(v, dict)]
+        if bad_keys:
+            raise StateStoreError(
+                f"状态文件合约条目类型非法 ({', '.join(bad_keys[:5])}): {path}",
+                path=path,
+                backup_paths=backups,
+            )
+        version = int(raw_version)
     else:
         version = 0
         symbols_raw = raw
@@ -171,13 +192,13 @@ def migrate_state_payload(
         raise StateStoreError(
             f"状态文件 schema_version 非法 ({version}): {path}",
             path=path,
-            backup_paths=_available_backups(path) if path else (),
+            backup_paths=backups,
         )
     if version > CURRENT_STATE_SCHEMA_VERSION:
         raise StateStoreError(
             f"状态文件版本 ({version}) 高于当前程序支持版本 ({CURRENT_STATE_SCHEMA_VERSION}): {path}",
             path=path,
-            backup_paths=_available_backups(path) if path else (),
+            backup_paths=backups,
         )
 
     symbols: dict[str, dict[str, Any]] = {str(k): v for k, v in symbols_raw.items() if isinstance(v, dict)}

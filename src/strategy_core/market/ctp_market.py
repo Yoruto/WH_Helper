@@ -48,6 +48,46 @@ def _sanitize_stderr_line(line: str, *, max_len: int = 240) -> str:
 
 _IPC_PROTOCOL_VERSION = "CTP_MD_WORKER/1"
 _MAX_IPC_LINE_BYTES = 16_384
+_NON_RETRYABLE_SUB_ERROR_MARKERS = (
+    "不存在",
+    "无效合约",
+    "非法合约",
+    "找不到合约",
+    "合约已退市",
+    "not exist",
+    "not found",
+    "invalid instrument",
+    "unknown instrument",
+)
+
+
+def _parse_sub_failed_reason(reason: Any) -> tuple[int, str | None, str] | None:
+    """Parse ``CTP_MD_SUB_FAILED:<err_id>:[<inst_id>:]<msg>`` emitted by ctp_worker."""
+    text = str(reason or "").strip()
+    if not text.startswith("CTP_MD_SUB_FAILED:"):
+        return None
+    parts = text.split(":", 3)
+    if len(parts) < 3:
+        return None
+    try:
+        error_id = int(parts[1])
+    except ValueError:
+        return None
+    if len(parts) == 4:
+        inst_id = parts[2].strip() or None
+        err_msg = parts[3].strip()
+    else:
+        inst_id = None
+        err_msg = parts[2].strip()
+    return error_id, inst_id, err_msg
+
+
+def _is_non_retryable_sub_error(err_msg: str) -> bool:
+    """Return True when subscription error clearly points to an invalid/unknown instrument."""
+    lowered = (err_msg or "").lower()
+    return any(marker in lowered for marker in _NON_RETRYABLE_SUB_ERROR_MARKERS)
+
+
 _KNOWN_CTP_MD_MODULES = ("openctp_ctp", "ctp_md", "ctp")
 
 SOURCE_STATES = frozenset(
@@ -337,6 +377,9 @@ class SubprocessCtpMarketClient:
         self._dropped_control_items = 0
         self._reconnect_attempts = 0
         self._next_reconnect_mono_ns: int | None = None
+        self._sub_retry_attempts = 0
+        self._next_sub_retry_mono_ns: int | None = None
+        self._failed_sub_insts: set[str] = set()
         self._stopped = False
 
     def start(self, contracts: Iterable[str]) -> None:
@@ -453,6 +496,12 @@ class SubprocessCtpMarketClient:
                 return
             self._contracts = new_set
             self._mailbox.retain_contracts(new_set)
+            if self._failed_sub_insts:
+                active_bare = {c.split(".")[-1].strip() for c in new_set if c.strip()}
+                self._failed_sub_insts.intersection_update(active_bare)
+                if not self._failed_sub_insts:
+                    self._next_sub_retry_mono_ns = None
+                    self._sub_retry_attempts = 0
             if self._proc is not None and self._proc.poll() is None:
                 self._enqueue_control_locked(
                     {
@@ -604,10 +653,32 @@ class SubprocessCtpMarketClient:
         kind = msg.get("kind")
         if kind == "STATE":
             next_state = msg.get("state")
+            next_reason = msg.get("reason")
             with self._lock:
                 if epoch == self._worker_epoch and next_state in SOURCE_STATES:
                     self._state = next_state
-                    self._reason = msg.get("reason")
+                    self._reason = next_reason
+                    if next_state == "DEGRADED":
+                        parsed = _parse_sub_failed_reason(next_reason)
+                        if parsed is not None:
+                            err_id, inst_id, err_msg = parsed
+                            if _is_non_retryable_sub_error(err_msg):
+                                if inst_id:
+                                    self._failed_sub_insts.add(inst_id)
+                                self._next_sub_retry_mono_ns = None
+                                detail = f"{inst_id}:{err_msg}" if inst_id else err_msg
+                                self._reason = f"CTP_MD_SUB_INVALID_CONTRACT:{err_id}:{detail}"
+                            else:
+                                if inst_id:
+                                    self._failed_sub_insts.add(inst_id)
+                                backoff = self.config.reconnect_backoff_seconds
+                                delay_s = backoff[min(self._sub_retry_attempts, len(backoff) - 1)]
+                                self._sub_retry_attempts += 1
+                                self._next_sub_retry_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
+                    elif next_state in {"CONNECTING", "RECONNECTING", "STOPPED"}:
+                        self._next_sub_retry_mono_ns = None
+                        self._sub_retry_attempts = 0
+                        self._failed_sub_insts.clear()
             return
         if kind == "QUOTE":
             contract_id = msg.get("contract_id")
@@ -642,6 +713,15 @@ class SubprocessCtpMarketClient:
                         if self._state == "WAITING_FIRST_QUOTE":
                             self._state = "READY"
                         self._reconnect_attempts = 0
+                        bare_inst = contract_id.split(".")[-1].strip()
+                        if bare_inst in self._failed_sub_insts:
+                            self._failed_sub_insts.discard(bare_inst)
+                            if not self._failed_sub_insts:
+                                self._sub_retry_attempts = 0
+                                self._next_sub_retry_mono_ns = None
+                                if self._state == "DEGRADED":
+                                    self._state = "READY"
+                                    self._reason = None
             self._mailbox.publish(snap)
 
     def _schedule_reconnect_locked(self, reason: str) -> None:
@@ -663,6 +743,24 @@ class SubprocessCtpMarketClient:
             ):
                 self._next_reconnect_mono_ns = None
                 self._spawn_worker_locked()
+            elif (
+                not self._stopped
+                and self._state == "DEGRADED"
+                and self._next_sub_retry_mono_ns is not None
+                and now_ns >= self._next_sub_retry_mono_ns
+                and self._proc is not None
+                and self._proc.poll() is None
+            ):
+                self._next_sub_retry_mono_ns = None
+                self._enqueue_control_locked(
+                    {
+                        "protocol": _IPC_PROTOCOL_VERSION,
+                        "kind": "SUBSCRIBE",
+                        "boot_id": self.boot_id,
+                        "worker_epoch": self._worker_epoch,
+                        "contracts": sorted(self._contracts),
+                    }
+                )
 
     def drain_snapshots(self, *, max_items: int = 64) -> list[MarketQuoteSnapshot]:
         self.poll_supervision()

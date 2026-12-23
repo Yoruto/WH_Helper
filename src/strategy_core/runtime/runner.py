@@ -412,7 +412,10 @@ def run_once(
             snapshot,
             session_trading_day=session.trading_day,
             now_dt=wall_dt,
-            max_quote_age_seconds=0.0,
+            max_quote_age_seconds=float(eff_settings.get("max_quote_age_seconds") or 0.0),
+            future_skew_seconds=float(eff_settings.get("max_quote_future_seconds", 5.0)),
+            contract_id=target_contract,
+            calendar=calendar,
         )
         is_invalid_quote = not quote_ok
         if is_invalid_quote and not tick.get("reject_reason"):
@@ -904,22 +907,28 @@ def run_once(
 
     if state.get("position") is not None:
         suspect_pos_warn = next((w for w in reconcile_warnings if w.startswith("POSITIONS_SUSPECT_")), None)
+        pos_absent_confirming = int(state.get("pos_absent_confirm_count") or 0) > 0
+        hold_close_reason: str | None = None
         if suspect_pos_warn is not None:
-            return {
-                "decision": {
-                    "reason": "HOLD_POSITIONS_SUSPECT",
-                    "suspect_reason": suspect_pos_warn,
-                    "warnings": reconcile_warnings,
-                }
-            }, None
-        if int(state.get("pos_absent_confirm_count") or 0) > 0:
-            return {
-                "decision": {
-                    "reason": "HOLD_POS_ABSENT_CONFIRMING",
-                    "confirm_count": int(state.get("pos_absent_confirm_count") or 0),
-                    "warnings": reconcile_warnings,
-                }
-            }, None
+            hold_close_reason = "HOLD_POSITIONS_SUSPECT"
+        elif pos_absent_confirming:
+            hold_close_reason = "HOLD_POS_ABSENT_CONFIRMING"
+        elif not is_positions_complete(account):
+            hold_close_reason = "HOLD_ACCOUNT_STALE"
+
+        def _hold_close_outcome(exit_target_val: Any = None) -> tuple[dict[str, Any], None]:
+            decision: dict[str, Any] = {
+                "reason": hold_close_reason or "HOLD_ACCOUNT_STALE",
+                "warnings": reconcile_warnings,
+            }
+            if suspect_pos_warn is not None:
+                decision["suspect_reason"] = suspect_pos_warn
+            if pos_absent_confirming:
+                decision["confirm_count"] = int(state.get("pos_absent_confirm_count") or 0)
+            if exit_target_val is not None:
+                decision["exit_target"] = exit_target_val
+            return {"decision": decision}, None
+
         prev_pos = state["position"]
         close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
         if in_scheduled_close_window(
@@ -927,6 +936,10 @@ def run_once(
             wall_dt,
             close_before_seconds=close_before,
         ):
+            if hold_close_reason is not None:
+                if not getattr(bridge, "dry_run", False):
+                    prev_pos["exit_target"] = 0
+                return _hold_close_outcome(prev_pos.get("exit_target"))
             close_lots = position_actual_qty(prev_pos)
             if exit_now_ts < reduce_cd_until:
                 return {
@@ -952,7 +965,7 @@ def run_once(
                 prev_pos["exit_target"] = 0
                 if is_night and state.get("night_reference"):
                     state["night_reference"]["fallback"] = prev_pos["direction"]
-                last_val = price_value(tick.get("last"))
+                last_val = price_value(tick.get("last")) if not is_invalid_quote else None
                 if last_val is not None:
                     movement = Decimal(str(last_val)) - Decimal(str(prev_pos["theory"]))
                     if prev_pos["direction"] == "SHORT":
@@ -1042,6 +1055,8 @@ def run_once(
                                 "warnings": reconcile_warnings,
                             }
                         }, None
+                if hold_close_reason is not None:
+                    return _hold_close_outcome(updated_pos.get("exit_target"))
                 intents, close_res = _dispatch_close(
                     state=state,
                     contract_id=target_contract,
@@ -1098,6 +1113,8 @@ def run_once(
                             "warnings": reconcile_warnings,
                         }
                     }, None
+            if hold_close_reason is not None:
+                return _hold_close_outcome(updated_pos.get("exit_target"))
             close_lots = position_actual_qty(updated_pos) - int(updated_pos["exit_target"])
             intents, close_res = _dispatch_close(
                 state=state,
@@ -1237,6 +1254,8 @@ def run_once(
                             "intents": conv_intents,
                             "warnings": reconcile_warnings,
                         }, conv_res
+        if hold_close_reason in {"HOLD_POSITIONS_SUSPECT", "HOLD_POS_ABSENT_CONFIRMING"}:
+            return _hold_close_outcome(updated_pos.get("exit_target"))
         return {
             "decision": {
                 "reason": events[-1]["reason"] if events else "HOLD_PROTECT",
@@ -1246,6 +1265,13 @@ def run_once(
         }, None
 
     if allow_convergence and is_positions_complete(account) and is_orders_complete(account):
+        if any(w.startswith("CLOSE_RESIDUAL_POS_CONFLICT:") for w in reconcile_warnings):
+            return {
+                "decision": {
+                    "reason": "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                    "warnings": reconcile_warnings,
+                }
+            }, None
         assert account.positions is not None
         can_converge = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
         if can_converge:
@@ -2416,6 +2442,7 @@ class MultiSymbolRunner:
                         same_dir_qty != position_actual_qty(pos_cur)
                         or same_dir_qty != position_target_max_qty(pos_cur)
                         or int(st.get("same_dir_excess_confirm_count") or 0) > 0
+                        or int(st.get("pos_absent_confirm_count") or 0) > 0
                     )
                 if has_excess or has_unmatched_open or has_same_dir_excess or pos_changed_or_confirming:
                     due_contracts.append(cid)
@@ -2551,6 +2578,10 @@ class MultiSymbolRunner:
                 resolved_contracts.append(cid)
             if exec_res is not None:
                 account_dirty = True
+            decision_obj = outcome.get("decision") if isinstance(outcome, dict) else None
+            if isinstance(decision_obj, dict) and decision_obj.get("reason") == "HOLD_CLOSE_RESIDUAL_CONFLICT":
+                account_dirty = True
+                self._last_pending_reconcile_mono = 0.0
             events.append(
                 {
                     "contract_id": cid,
@@ -2577,6 +2608,9 @@ class MultiSymbolRunner:
                 session_trading_day=session.trading_day,
                 now_dt=wall_dt,
                 max_quote_age_seconds=max_age_cfg,
+                future_skew_seconds=float(self.settings.get("max_quote_future_seconds", 5.0)),
+                contract_id=snap.contract_id,
+                calendar=self.calendar,
             )
             agg = self.aggregators[snap.contract_id]
             if snap_valid:
@@ -2669,6 +2703,10 @@ class MultiSymbolRunner:
                 resolved_contracts.append(snap.contract_id)
             if exec_res is not None:
                 account_dirty = True
+            decision_obj = outcome.get("decision") if isinstance(outcome, dict) else None
+            if isinstance(decision_obj, dict) and decision_obj.get("reason") == "HOLD_CLOSE_RESIDUAL_CONFLICT":
+                account_dirty = True
+                self._last_pending_reconcile_mono = 0.0
             events.append(
                 {
                     "contract_id": snap.contract_id,

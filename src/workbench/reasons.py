@@ -81,6 +81,8 @@ ENTRY_MESSAGES: dict[str, str] = {
     "UNMATCHED_OPEN_CANCEL": "已对未匹配的开仓挂单发起撤单",
     "HOLD_POSITIONS_SUSPECT": "持仓快照疑似异常/残缺，本帧暂缓清仓与交易",
     "HOLD_POS_ABSENT_CONFIRMING": "持仓首次缺失，等待下一独立快照确认",
+    "HOLD_ACCOUNT_STALE": "账户快照过期或持仓不完整，已保留退出目标并等待重读",
+    "HOLD_CLOSE_RESIDUAL_CONFLICT": "全平委托已成交但持仓表仍有残留，已暂缓收敛并等待刷新",
     "HOLD_POST_DRIFT_UNTRACKED_CONFIRMING": "漂移后持仓重现，等待二次确认后处理",
     "POSITIONS_SUSPECT_MASS_DROP": "多合约持仓同时缺失且无平仓成交，已暂缓处理",
     "POSITIONS_SUSPECT_MARGIN_MISMATCH": "持仓表为空但仍存在未解释保证金占用，已暂缓处理",
