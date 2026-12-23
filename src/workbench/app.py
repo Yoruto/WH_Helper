@@ -1430,20 +1430,27 @@ class StrategyWorkbench(QMainWindow):
             self._refresh_alert_banner()
             return False
 
-        # FIX-R07 / RR11: Refuse starting when out-of-list symbols have active positions/orders/pending states
-        unmanaged = self._config_service.find_unmanaged_active_symbols(self._latest_snapshot)
-        if unmanaged:
-            summary = "、".join(unmanaged)
+        # Refuse starting ONLY if StateStore has an unresolved out-of-list pending order;
+        # out-of-list broker positions are allowed to start and will be auto-flattened by the engine.
+        unmanaged_pending = self._config_service.find_unmanaged_state_pending_orders()
+        if unmanaged_pending:
+            summary = "、".join(unmanaged_pending)
             msg = (
-                f"检测到当前合约清单之外存在活动持仓/挂单/未确认状态：{summary}。\n\n"
-                "为防止切换日夜盘或合约清单后失管，已拒绝启动策略；请切回原清单或先平仓/撤单确认后再启动。"
+                f"检测到当前合约清单之外存在未终结/未确认的本地委托记录：{summary}。\n\n"
+                "为防止切换合约清单后丢失在途委托对账，已拒绝启动策略；请切回原清单完成核对后再启动。"
             )
-            self.append_log(f"[ERROR] 拒绝启动（清单外存在活动状态）: {summary}")
-            self._record_important_event("系统", f"启动被拦截 (清单外活动状态): {summary}")
+            self.append_log(f"[ERROR] 拒绝启动（清单外存在未终结本地委托）: {summary}")
+            self._record_important_event("系统", f"启动被拦截 (清单外未终结委托): {summary}")
             if show_dialogs:
-                QMessageBox.warning(self, "清单外存在活动状态", msg)
+                QMessageBox.warning(self, "清单外存在未终结委托", msg)
             self._refresh_alert_banner()
             return False
+
+        out_of_list_pos = self._config_service.find_unmanaged_account_positions(self._latest_snapshot)
+        if out_of_list_pos:
+            summary_pos = "、".join(out_of_list_pos)
+            self.append_log(f"[INFO] 检测到监控清单外账户持仓，策略启动后将自动平仓: {summary_pos}")
+            self._record_important_event("系统", f"清单外持仓将自动平仓: {summary_pos}", event_type="out_of_list_close")
 
         self._header_bar.set_running_state(True)
         self._workspace_view.set_editing_locked(True)
@@ -1497,18 +1504,17 @@ class StrategyWorkbench(QMainWindow):
             cid = ev["contract_id"]
             self._latest_events[cid] = ev
             row = self._row_by_contract.get(cid)
-            if row is None:
-                continue
             spec = self._config_service.find_symbol(cid) or {}
             reason = ev["outcome"]["decision"].get("reason", "")
             st = ev.get("strategy_state") or {}
             pos = st.get("position")
             triggers = ev.get("trigger_prices") or {}
 
-            self._workspace_view.update_symbol_row(row, *derive_symbol_row_update(spec, ev, engine_running=running))
-            bars = ev.get("bars") or []
-            if bars:
-                self._workspace_view.update_candles(cid, bars, compute_chart_lines(triggers, pos))
+            if row is not None:
+                self._workspace_view.update_symbol_row(row, *derive_symbol_row_update(spec, ev, engine_running=running))
+                bars = ev.get("bars") or []
+                if bars:
+                    self._workspace_view.update_candles(cid, bars, compute_chart_lines(triggers, pos))
 
             exec_res = ev.get("exec_result")
             if exec_res is not None:

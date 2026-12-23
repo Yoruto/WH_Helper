@@ -11,6 +11,7 @@ from typing import Any, Collection, Mapping
 from uuid import uuid4
 
 from contracts import AccountSnapshot, Order, OrderStatus, is_terminal_order_status
+from strategy_core.domain.values import decimal_text
 from strategy_core.execution.types import BrokerOrderState, CancelStatus, SendState
 from strategy_core.scheduling.sessions import resolve_session_window
 from strategy_core.state.close_plan import (
@@ -225,6 +226,147 @@ def normalize_position_quantities(pos: dict[str, Any]) -> dict[str, Any]:
 # Bounded grace window for WH6 2410 position table to catch up after an OPEN fill raises target_max_qty.
 OPEN_2410_ALIGNMENT_GRACE_SECONDS = 15.0
 _OPEN_SHRINK_CONFIRM_THRESHOLD = 2
+UNTRACKED_ADOPT_QUOTE_WAIT_SECONDS = 10.0
+
+
+def evaluate_untracked_position_adoption(
+    symbol_state: dict[str, Any],
+    *,
+    contract_id: str,
+    account: AccountSnapshot,
+    spec: Mapping[str, Any],
+    settings: Mapping[str, Any],
+    tick: Mapping[str, Any] | None,
+    quote_valid: bool,
+    in_scheduled_close: bool,
+    now_ts: float,
+) -> tuple[str, dict[str, Any] | None]:
+    """Decide whether an in-list untracked broker position conforms to DSV strategy for adoption.
+
+    Returns ``(verdict, adopted_position_or_none)`` where ``verdict`` is one of:
+      - ``"NONE"``: no untracked broker position exists (or already managed).
+      - ``"WAIT_QUOTE"``: today-only single-direction candidate awaiting initial live quote (bounded 10s).
+      - ``"ADOPT"``: conforms to strategy -> caller adopts ``adopted_position`` with trigger-line theory.
+      - ``"CONVERGE"``: non-compliant -> caller must auto-close via ``CONVERGE_EXCESS_POS``.
+    """
+    if symbol_state.get("position") is not None or symbol_state.get("pending_order") is not None:
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "NONE", None
+    if not is_positions_complete(account) or not is_orders_complete(account) or account.positions is None:
+        return "NONE", None
+    target = _normalize_contract(contract_id)
+    non_zero_rows = [p for p in account.positions if _normalize_contract(p.contract) == target and int(p.total_qty) > 0]
+    if not non_zero_rows:
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "NONE", None
+
+    # Preconditions that immediately disqualify adoption (even before quote arrival).
+    if (
+        not spec.get("enabled", True)
+        or bool(symbol_state.get("day_stop"))
+        or symbol_state.get("last_drift_no_pos_mono") is not None
+        or symbol_state.get("close_plan") is not None
+        or symbol_state.get("last_completed_close_plan") is not None
+        or in_scheduled_close
+        or len(non_zero_rows) != 1
+    ):
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+
+    pos_row = non_zero_rows[0]
+    pos_dir = str(pos_row.direction or "").strip().upper()
+    if pos_dir not in {"LONG", "SHORT"}:
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+
+    # Must be intraday today-only (no overnight/yesterday lots) with known avg_price and no active close order.
+    if int(pos_row.yesterday_qty or 0) > 0 or int(pos_row.today_qty or 0) != int(pos_row.total_qty):
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+    if pos_row.avg_price is None or pos_row.avg_price <= 0:
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+    if active_close_reserved_qty(account, contract_id, pos_dir) > 0:
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+
+    try:
+        open_off = Decimal(str(spec.get("open_offset") or "0"))
+        stop_off = Decimal(str(spec.get("stop_offset") or "0"))
+        profit_off = Decimal(str(spec.get("profit_offset") or "0"))
+    except (InvalidOperation, ValueError):
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+    if min(open_off, stop_off, profit_off) <= 0:
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+
+    # Wait briefly (up to 10s) for initial live quote on startup before judging trigger/price compliance.
+    has_quote_prices = False
+    day_high = day_low = last_px = None
+    if quote_valid and isinstance(tick, Mapping):
+        try:
+            dh = Decimal(str(tick.get("day_high"))) if tick.get("day_high") is not None else None
+            dl = Decimal(str(tick.get("day_low"))) if tick.get("day_low") is not None else None
+            lp = Decimal(str(tick.get("last"))) if tick.get("last") is not None else None
+            if dh is not None and dl is not None and lp is not None and dh > 0 and dl > 0 and lp > 0 and dh >= dl:
+                day_high, day_low, last_px = dh, dl, lp
+                has_quote_prices = True
+        except (InvalidOperation, ValueError):
+            has_quote_prices = False
+
+    if not has_quote_prices:
+        first_seen = symbol_state.get("first_untracked_seen_at")
+        if first_seen is None:
+            symbol_state["first_untracked_seen_at"] = float(now_ts)
+            return "WAIT_QUOTE", None
+        try:
+            elapsed = float(now_ts) - float(first_seen)
+        except (TypeError, ValueError):
+            elapsed = UNTRACKED_ADOPT_QUOTE_WAIT_SECONDS
+        if 0 <= elapsed < UNTRACKED_ADOPT_QUOTE_WAIT_SECONDS:
+            return "WAIT_QUOTE", None
+        symbol_state.pop("first_untracked_seen_at", None)
+        return "CONVERGE", None
+
+    assert day_high is not None and day_low is not None and last_px is not None
+    symbol_state.pop("first_untracked_seen_at", None)
+
+    long_line = day_low + open_off
+    short_line = day_high - open_off
+    if pos_dir == "LONG":
+        if day_high < long_line:
+            return "CONVERGE", None
+        theory = long_line
+    else:
+        if day_low > short_line:
+            return "CONVERGE", None
+        theory = short_line
+
+    if abs(pos_row.avg_price - theory) > stop_off:
+        return "CONVERGE", None
+
+    total_qty = int(pos_row.total_qty)
+    max_vol = max(1, int(settings.get("max_volume") or total_qty))
+    order_vol = int(spec.get("order_volume") or 0)
+    adopted_cap = min(total_qty, order_vol, max_vol) if order_vol > 0 else min(total_qty, max_vol)
+    adopted_cap = max(1, adopted_cap)
+
+    adopted: dict[str, Any] = {
+        "direction": pos_dir,
+        "target_max_qty": adopted_cap,
+        "actual_qty": total_qty,
+        "theory": decimal_text(theory),
+        "stop": decimal_text(stop_off),
+        "profit": decimal_text(profit_off),
+        "peak": "0",
+        "protected": False,
+        "half_stage": 0,
+        "exit_target": None,
+        "entry_kind": "ADOPTED_UNTRACKED",
+        "open_aligned_in_2410": True,
+    }
+    return "ADOPT", adopted
 
 
 def mark_position_open_unaligned(

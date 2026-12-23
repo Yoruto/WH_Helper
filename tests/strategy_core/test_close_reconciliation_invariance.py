@@ -213,9 +213,21 @@ class CloseReconciliationInvarianceTests(unittest.TestCase):
             for mode in modes:
                 for size in range(3 if split else 2, 15):
                     with self.subTest(split=split, mode=mode, size=size):
-                        runner, b, feed, st, _ = self._make_runner(size)
+                        runner, b, feed, st, _ = self._make_runner(
+                            size,
+                            other_specs=(Y_SPEC,) if mode == "gap" else (),
+                        )
                         if mode == "gap":
                             b.seed_position(OTHER_CID, "LONG", today_qty=1, avg_price="8000")
+                            runner.state_by_symbol[OTHER_CID].update(
+                                trading_day=DAY,
+                                position={
+                                    **_pos_state(1),
+                                    "theory": "8000",
+                                    "stop": "30",
+                                    "profit": "90",
+                                },
+                            )
                         self._step(runner, feed, T0, _quote(T0, 20225))
                         target = st["position"]["exit_target"]
                         close_qty = size - target

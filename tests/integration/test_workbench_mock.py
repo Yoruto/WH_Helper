@@ -607,13 +607,10 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 self.assertEqual(win._config_service.state_file_path(), (root / DEFAULT_MOCK_STATE_FILE).resolve())
                 self.assertNotIn("SHFE.rb2701", win._saved_states)
 
-                # Seed out-of-list position on mock bridge -> RR11 blocks start_engine
+                # Out-of-list broker position is now allowed to start (no longer blocks start_engine);
+                # unresolved out-of-list pending_order in StateStore still blocks start_engine.
                 win._bridge.connect()
                 win._bridge.seed_position("CFFEX.IF2701", "LONG", today_qty=1, avg_price="4000")  # type: ignore[attr-defined]
-                self.assertFalse(win.start_engine(interactive=False))
-
-                # Clear out-of-list position -> Mock runs lifecycle & persists ONLY to mock-bridge/state.json
-                win._bridge._positions.clear()  # type: ignore[attr-defined]
                 self.assertTrue(win.start_engine(interactive=False))
                 app.processEvents()
                 # Switching bridge while engine running is blocked
@@ -624,6 +621,14 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 assert win._worker is not None
                 self.assertTrue(win._worker.wait(5000))
                 app.processEvents()
+
+                # Unresolved out-of-list pending_order persisted in mock state still blocks start_engine
+                mock_state_path = win._config_service.state_file_path()
+                st_out = default_symbol_state()
+                st_out["pending_order"] = {"order_id": "ORD-OUT-1", "status": "SUBMITTED"}
+                StateStore(mock_state_path).save({"CFFEX.IF2701": st_out})
+                self.assertFalse(win.start_engine(interactive=False))
+                StateStore(mock_state_path).save({})
             finally:
                 win.close()
                 app.processEvents()

@@ -103,6 +103,38 @@ class WorkbenchConfigService:
 
         return issues
 
+    def find_unmanaged_state_pending_orders(
+        self,
+        *,
+        bridge_name: str | None = None,
+    ) -> list[str]:
+        """Detect unresolved out-of-list pending orders persisted in StateStore."""
+        configured = {resolve_contract_id(s).strip().upper() for s in self.symbols}
+        issues: list[str] = []
+        saved = self.load_saved_states(bridge_name=bridge_name)
+        for cid, st in saved.items():
+            if not isinstance(st, dict):
+                continue
+            if cid.strip().upper() in configured:
+                continue
+            if st.get("pending_order") is not None:
+                issues.append(f"{cid}(状态文件未终结/未确认委托)")
+        return issues
+
+    def find_unmanaged_account_positions(
+        self,
+        latest_snapshot: AccountSnapshot | None = None,
+    ) -> list[str]:
+        """List non-zero account positions outside the current configured symbols list."""
+        if latest_snapshot is None or latest_snapshot.positions is None:
+            return []
+        configured = {resolve_contract_id(s).strip().upper() for s in self.symbols}
+        out: list[str] = []
+        for pos in latest_snapshot.positions:
+            if pos.total_qty > 0 and pos.contract.strip().upper() not in configured:
+                out.append(f"{pos.contract}({pos.direction}x{pos.total_qty})")
+        return out
+
     def _notify_bridge_map(self, bridge: TradingBridge | None) -> None:
         if bridge is not None:
             refresh_fn = getattr(bridge, "refresh_contract_map", None)

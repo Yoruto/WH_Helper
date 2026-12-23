@@ -91,6 +91,7 @@ ENTRY_MESSAGES: dict[str, str] = {
     "HOLD_ORDERS_UNAVAILABLE": "委托列表暂不可读，已保留退出目标并等待刷新",
     "HOLD_IDENTITY_CONFLICT": "在途委托存在身份冲突，已暂缓操作并继续核对",
     "HOLD_POST_DRIFT_UNTRACKED_CONFIRMING": "漂移后持仓重现，等待二次确认后处理",
+    "HOLD_ADOPT_WAITING_QUOTE": "检测到监控合约未托管持仓，等待实时行情以核验是否符合策略",
     "POSITIONS_SUSPECT_MASS_DROP": "多合约持仓同时缺失且无平仓成交，已暂缓处理",
     "POSITIONS_SUSPECT_MARGIN_MISMATCH": "持仓表为空但仍存在未解释保证金占用，已暂缓处理",
 }
@@ -218,6 +219,11 @@ WARNING_CODES: dict[str, tuple[str, str, str]] = {
         "I108",
         "开仓成交后等待持仓表刷新对齐",
         "开仓委托已确认成交但持仓表尚未同步到最新手数，已暂缓下调持仓上限并等待终端刷新。",
+    ),
+    "UNTRACKED_POS_ADOPTED": (
+        "I109",
+        "已接管符合策略的监控持仓",
+        "启动前已存在的监控合约持仓符合当日策略条件，已按当日触发线接管并纳入止损/止盈保护。",
     ),
 }
 

@@ -22,7 +22,9 @@ from strategy_core.state.close_plan import (
 )
 from strategy_core.state.reconcile import (
     OPEN_2410_ALIGNMENT_GRACE_SECONDS,
+    UNTRACKED_ADOPT_QUOTE_WAIT_SECONDS,
     apply_order_fill_to_state,
+    evaluate_untracked_position_adoption,
     mark_position_open_unaligned,
     record_fill_from_order,
     reconcile_symbol_state,
@@ -46,6 +48,7 @@ __all__ = [
     "OPEN_2410_ALIGNMENT_GRACE_SECONDS",
     "StateStore",
     "StateStoreError",
+    "UNTRACKED_ADOPT_QUOTE_WAIT_SECONDS",
     "apply_order_fill_to_state",
     "apply_startup_trade_inference",
     "collect_deduplicated_close_reservations",
@@ -53,6 +56,7 @@ __all__ = [
     "ensure_or_tighten_close_plan",
     "evaluate_close_decision",
     "evaluate_excess_convergence",
+    "evaluate_untracked_position_adoption",
     "get_active_close_plan",
     "mark_close_child_expired",
     "mark_position_open_unaligned",

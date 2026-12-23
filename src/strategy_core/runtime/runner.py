@@ -103,6 +103,7 @@ from strategy_core.state import (
 from strategy_core.state.reconcile import (
     active_close_reserved_qty,
     active_open_orders_for_contract,
+    evaluate_untracked_position_adoption,
     has_matched_filled_reduce_order,
     is_orders_complete,
     is_orders_scope_all,
@@ -397,6 +398,7 @@ def run_once(
     margin_per_lot: str | None = None,
     allow_entry: bool = True,
     allow_convergence: bool = False,
+    allow_untracked_adoption: bool = True,
     block_entry_reason: str | None = None,
     store: StateStore | None = None,
     all_states: dict[str, dict[str, Any]] | None = None,
@@ -1002,6 +1004,57 @@ def run_once(
     exit_now_ts = wall_dt.timestamp()
     reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
     suspect_pos_warn = next((w for w in reconcile_warnings if w.startswith("POSITIONS_SUSPECT_")), None)
+
+    # Batch 4: For monitored contracts with an untracked broker position at startup, evaluate whether
+    # it conforms to today's DSV strategy before deciding between adoption (hold & protect) vs auto-close.
+    if (
+        allow_convergence
+        and allow_untracked_adoption
+        and state.get("position") is None
+        and state.get("pending_order") is None
+        and suspect_pos_warn is None
+        and is_positions_complete(account)
+        and is_orders_complete(account)
+    ):
+        can_exec_adopt = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
+        if can_exec_adopt:
+            close_before_adopt = int(eff_settings.get("close_before_seconds", 20) or 0)
+            adopt_verdict, adopted_pos = evaluate_untracked_position_adoption(
+                state,
+                contract_id=target_contract,
+                account=account,
+                spec=eff_spec,
+                settings=eff_settings,
+                tick=tick,
+                quote_valid=(snapshot is not None and not is_invalid_quote),
+                in_scheduled_close=in_scheduled_close_window(session, wall_dt, close_before_seconds=close_before_adopt),
+                now_ts=exit_now_ts,
+            )
+            if adopt_verdict == "WAIT_QUOTE":
+                return {
+                    "decision": {
+                        "reason": "HOLD_ADOPT_WAITING_QUOTE",
+                        "warnings": reconcile_warnings,
+                    }
+                }, None
+            if adopt_verdict == "ADOPT" and adopted_pos is not None:
+                state["position"] = adopted_pos
+                if not state.get("position_cycle_id"):
+                    state["position_cycle_id"] = f"cyc-adopt-{target_contract}"
+                reconcile_warnings[:] = [w for w in reconcile_warnings if not w.startswith("UNTRACKED_POS:")]
+                adopt_warn = (
+                    f"UNTRACKED_POS_ADOPTED:{target_contract}:{adopted_pos['direction']}:"
+                    f"{adopted_pos['target_max_qty']}:theory={adopted_pos['theory']}"
+                )
+                reconcile_warnings.append(adopt_warn)
+                _STRATEGY_LOGGER.info(
+                    "Adopted strategy-compliant untracked position: cid=%s dir=%s actual=%s target_max=%s theory=%s",
+                    target_contract,
+                    adopted_pos["direction"],
+                    adopted_pos["actual_qty"],
+                    adopted_pos["target_max_qty"],
+                    adopted_pos["theory"],
+                )
 
     def _observed_pos_qty_for_dir(direction: str) -> int | None:
         if not is_positions_complete(account) or suspect_pos_warn is not None or account.positions is None:
@@ -2638,8 +2691,36 @@ class MultiSymbolRunner:
         account = self._apply_positions_suspect_guard(account)
         # Also include managed contracts with untracked/opposite broker positions, unmatched active OPEN
         # orders, same-direction excess, or in-progress confirmation counters that must be reset on incomplete reads.
+        unconfigured_due: list[str] = []
+        pruned_unconfigured = False
+        configured_norm = {cid.strip().upper() for cid in self.symbols_by_contract}
         if is_positions_complete(account) and is_orders_complete(account):
             assert account.positions is not None
+            seen_unconf: set[str] = set()
+            suspect_snap = bool((account.extra or {}).get("positions_suspect_reason"))
+            for p in account.positions:
+                if int(p.total_qty) <= 0:
+                    continue
+                norm_p = p.contract.strip().upper()
+                if norm_p in configured_norm or norm_p in seen_unconf:
+                    continue
+                if not suspect_snap:
+                    seen_unconf.add(norm_p)
+                    unconfigured_due.append(p.contract)
+            for out_cid, out_st in list(self.state_by_symbol.items()):
+                if out_cid in self.symbols_by_contract:
+                    continue
+                norm_out = out_cid.strip().upper()
+                if norm_out in seen_unconf:
+                    continue
+                if isinstance(out_st, dict) and (
+                    out_st.get("pending_order") is not None or out_st.get("close_plan") is not None
+                ):
+                    seen_unconf.add(norm_out)
+                    unconfigured_due.append(out_cid)
+                elif not suspect_snap and isinstance(out_st, dict) and out_st.get("position") is None:
+                    self.state_by_symbol.pop(out_cid, None)
+                    pruned_unconfigured = True
             for cid, st in self.state_by_symbol.items():
                 if (
                     cid not in self.symbols_by_contract
@@ -2709,7 +2790,12 @@ class MultiSymbolRunner:
                     or has_plan_reconciling
                 ):
                     due_contracts.append(cid)
-        if not snapped_contracts and not urgent_close_contracts and not due_contracts:
+        if not snapped_contracts and not urgent_close_contracts and not due_contracts and not unconfigured_due:
+            if pruned_unconfigured:
+                try:
+                    _save_state_with_short_retry(self.store, self.state_by_symbol, force=False)
+                except Exception:
+                    pass
             return []
         active_count = max(
             1,
@@ -2972,10 +3058,95 @@ class MultiSymbolRunner:
                 }
             )
 
+        def _run_unconfigured_contract(out_cid: str) -> None:
+            nonlocal account, open_count, account_dirty
+            if account_dirty:
+                account, _ = self._fetch_account_safe(time.monotonic(), force=True)
+                account = self._apply_positions_suspect_guard(account)
+                open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
+                account_dirty = False
+            st_out = self.state_by_symbol.setdefault(out_cid, default_symbol_state())
+            had_uncertain_pending = self._is_pending_uncertain(st_out.get("pending_order"))
+            session = resolve_session_window(out_cid, wall_dt, calendar=self.calendar)
+            out_spec = {
+                "contract_id": out_cid,
+                "tick_size": "1",
+                "multiplier": "1",
+                "open_offset": "0",
+                "stop_offset": "0",
+                "profit_offset": "0",
+                "enabled": False,
+            }
+            outcome, exec_res = run_once(
+                state=st_out,
+                snapshot=None,
+                account=account,
+                frame={"wall_time": wall_dt.isoformat()},
+                spec=out_spec,
+                settings=self.settings,
+                bridge=self.bridge,
+                session_open=session_open or session.session_open,
+                session_close=session_close or session.session_close,
+                multiplier="1",
+                contract_id=out_cid,
+                session_window=session,
+                calendar=self.calendar,
+                active_symbols=active_count,
+                open_symbols=open_count,
+                allow_entry=False,
+                allow_convergence=not bool((account.extra or {}).get("positions_suspect_reason")),
+                allow_untracked_adoption=False,
+                store=self.store,
+                all_states=self.state_by_symbol,
+                clock=step_clock,
+                check_execution_allowed=self.check_execution_allowed,
+            )
+            _attach_sync_err(outcome)
+            if had_uncertain_pending and not self._is_pending_uncertain(st_out.get("pending_order")):
+                resolved_contracts.append(out_cid)
+            if exec_res is not None:
+                account_dirty = True
+            has_broker_pos_now = any(
+                p.contract.strip().upper() == out_cid.strip().upper() and int(p.total_qty) > 0
+                for p in (account.positions or [])
+            )
+            if (
+                out_cid not in self.symbols_by_contract
+                and st_out.get("position") is None
+                and st_out.get("pending_order") is None
+                and st_out.get("close_plan") is None
+                and not has_broker_pos_now
+            ):
+                self.state_by_symbol.pop(out_cid, None)
+            if exec_res is not None or (outcome.get("warnings") if isinstance(outcome, dict) else None):
+                events.append(
+                    {
+                        "contract_id": out_cid,
+                        "last": None,
+                        "outcome": outcome,
+                        "exec_result": exec_res,
+                        "strategy_state": {
+                            "position": None,
+                            "day_stop": False,
+                            "day_stop_reason": None,
+                            "pending_order": dict(st_out["pending_order"])
+                            if isinstance(st_out.get("pending_order"), dict)
+                            else None,
+                            "trading_day": session.trading_day,
+                        },
+                        "session": {
+                            "trading_day": session.trading_day,
+                            "open": session.session_open,
+                            "close": session.session_close,
+                        },
+                    }
+                )
+
         # M6 scheduling order:
         # 1) Tail-close (without tick, then with tick)
         # 2) Position protection / exit / active order management / convergence
-        # 3) Flat symbols that may increase risk (new entries)
+        # 3) Out-of-list broker position auto-convergence
+        # 4) Flat symbols that may increase risk (new entries)
         for cid in urgent_close_contracts:
             _run_due_contract(cid)
         for snap in urgent_snaps:
@@ -2984,6 +3155,8 @@ class MultiSymbolRunner:
             _run_snap(snap)
         for cid in due_contracts:
             _run_due_contract(cid)
+        for out_cid in unconfigured_due:
+            _run_unconfigured_contract(out_cid)
         for snap in flat_snaps:
             _run_snap(snap)
 
