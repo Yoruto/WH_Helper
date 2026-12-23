@@ -45,7 +45,18 @@
 
 ---
 
-## 4. 一致性验证与夜盘修复
+## 4. WH_Helper 策略契约修订与一致性验证
+
+### 4.1 相对 OnlineTrader 基线的已确认契约修订
+
+- **分钟 K 线机会仅在真正出手报单时消耗（`last_signal_bar`）**：
+  - 保留 1 分钟 K 线作为开仓频率上限（单合约每分钟最多真正出手开仓 1 次）；
+  - 仅在 `NORMAL_ENTRY` 通过全部发送前本地校验并真正发出委托时写入 `last_signal_bar`（遇到 `dry_run` 或发送前本地阻断时回滚，不白耗本分钟）；
+  - 所有未实际出手的临时拦截（包括 `CHASE_CAP_EXCEEDED` 超出追价上限、`ENTRY_THROTTLED` 1 秒同向节流、`HYSTERESIS_NOT_READY`、`NO_CHASE_AFTER_ACT`、`STOP_COOLDOWN`、`QUOTE_NEAR_LIMIT`、`INSUFFICIENT_MARGIN` 等）**不再消耗当前 1 分钟 K 线**。因此只要价格在同一分钟内回到未超追价上限的合法开仓区间且满足其余过滤，立即允许下单。
+- **策略主动超时撤单不计入拒单冷却/熔断**：
+  - 对策略主动发起撤单（`cancel_status` 已进入发送边界）后异步对账确认 0 成交 `CANCELED` 的开仓委托，与同步撤单保持一致，不触发 `record_open_reject`（30s 指数退避与 5 次当日熔断）；交易所拒单/废单（`REJECTED`）及非主动外部撤单仍严格计入拒单冷却与熔断。
+
+### 4.2 一致性验证与夜盘修复
 
 - **OnlineTrader 对齐测试**：
   - [tests/strategy_core/test_online_trader_parity.py](../tests/strategy_core/test_online_trader_parity.py)
@@ -54,4 +65,4 @@
 - **夜盘修复回归**：[tests/strategy_core/test_night_session_bugfixes.py](../tests/strategy_core/test_night_session_bugfixes.py)（覆盖跨午夜时段、交易日归属、夜盘浸泡发现的边界问题）。
 
 > [!NOTE]
-> 修复 Bridge 或 UI 恢复异常时不得改变策略参数含义或既有 DSV 规则语义。任何策略规则变更均须同步核对 OnlineTrader 对齐测试。
+> 修复 Bridge 或 UI 恢复异常时不得改变策略参数含义或既有 DSV 规则语义。任何策略规则变更均须同步核对并更新文档与对齐测试。

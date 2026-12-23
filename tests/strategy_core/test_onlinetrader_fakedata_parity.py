@@ -851,6 +851,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         trading_day: str,
         steps: list[dict],
         trade_overrides: dict | None = None,
+        expect_wh_unconsumed_on_no_entry: bool = False,
     ) -> dict:
         """Run deterministic scripted ticks identically on OnlineTrader DsvSession and WH_Helper run_once."""
         self._verify_online_trader_baseline_sha()
@@ -1154,7 +1155,13 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                     f"Scripted order #{idx} price mismatch",
                 )
         ot_sym = ot_snap["symbols"][symbol]
-        self.assertEqual(wh_state.get("last_signal_bar"), ot_sym.get("last_signal_bar"))
+        if expect_wh_unconsumed_on_no_entry:
+            # Confirmed WH_Helper contract (docs/strategy.md §4.1): only actual order submission
+            # consumes last_signal_bar; legacy OnlineTrader baseline consumed it on non-entry blocks too.
+            self.assertIsNone(wh_state.get("last_signal_bar"))
+            self.assertIsNotNone(ot_sym.get("last_signal_bar"))
+        else:
+            self.assertEqual(wh_state.get("last_signal_bar"), ot_sym.get("last_signal_bar"))
         self.assertEqual(bool(wh_state.get("day_stop")), bool(ot_sym.get("day_stop")))
         if wh_state.get("position") is not None and ot_sym.get("position") is not None:
             self.assertEqual(bool(wh_state["position"].get("protected")), bool(ot_sym["position"].get("protected")))
@@ -1199,15 +1206,17 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         self.assertEqual(stats["wh_offsets"], stats["ot_offsets"])
 
     def test_fakedata_shfe_bu2701_parity(self) -> None:
-        session = SessionWindow(
-            trading_day="2026-11-25",
-            session_open="2026-11-25T09:00:00+08:00",
-            session_close="2026-11-25T15:00:00+08:00",
-            is_opening_session=True,
-            force_close_at_end=False,
-        )
+        """Verify SHFE.bu2701 matches OnlineTrader up to tick 9 CHASE_CAP_EXCEEDED and then exercises
+        WH_Helper's confirmed bar-consumption contract (docs/strategy.md §4.1): tick 9 does NOT consume
+        bar 21:01, allowing the exact SHORT entry at tick 15 (21:01:45) and subsequent CLOSE_TODAY STOP_LOSS.
+        """
+        self._verify_online_trader_baseline_sha()
+        load_confirmed_baseline, DsvProfile, DsvSession = _load_ot_runtime()
+        symbol = "SHFE.bu2701"
+        ticks = _load_ticks(symbol, limit=1500, stride=15)
+        self.assertGreater(len(ticks), 100)
         spec = {
-            "contract_id": "SHFE.bu2701",
+            "contract_id": symbol,
             "tick_size": "1",
             "multiplier": "10",
             "open_offset": "20",
@@ -1216,17 +1225,197 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             "half_close_ratio": "0.5",
             "order_volume": 1,
         }
-        stats = self._run_dsv_session_parity(
-            symbol="SHFE.bu2701",
-            spec=spec,
-            session_window=None,
+        base_settings = load_confirmed_baseline()[0].to_settings()
+        base_settings["trade"].update(
+            {
+                "aggressive_mode": False,
+                "passive_entry_first": False,
+                "max_risk_ratio": 0.85,
+                "total_margin_cap": 0.7,
+                "risk_per_trade_ratio": 0.002,
+                "max_volume": 30,
+                "min_one_lot_fallback": True,
+                "max_daily_orders": 200,
+                "max_net_loss_stops": 0,
+                "month_stop_days": 0,
+                "max_symbols_enabled": False,
+                "participate_auction": False,
+                "no_open_after_open": False,
+                "no_open_after_open_minutes": 0,
+                "no_open_before_close_minutes": 0,
+                "close_before_seconds": 0,
+                "max_quote_age_seconds": 0,
+                "min_days_to_expiry": 5,
+                "geometry_filter_enabled": False,
+                "first_minute_jump_block_enabled": False,
+                "first_minute_hysteresis_enabled": False,
+                "morning_open_gap_block_enabled": False,
+                "near_limit_block_enabled": False,
+                "take_profit_limit_block_enabled": False,
+                "stop_cooldown_enabled": False,
+                "require_trigger_update": False,
+                "no_chase_after_act": False,
+                "continuation_entry": False,
+                "protect_80_enabled": True,
+                "protect_80_ratio": 0.8,
+                "protect_keep_ratio": 0.5,
+                "protect_stop_day": False,
+                "stop_day_on_trailing": False,
+                "stop_day_on_profit": True,
+                "half_close_enabled": False,
+                "half_stage2": False,
+                "trailing_activate_ratio": 0.8,
+                "trailing_pullback_ratio": 0.1,
+            }
         )
-        self.assertEqual(stats["wh_intents"], stats["ot_orders"])
-        self.assertGreater(stats["wh_intents"], 0)
-        self.assertGreater(stats["reason_counts"].get("NORMAL_ENTRY", 0), 0)
-        self.assertGreater(stats["reason_counts"].get("STOP_LOSS", 0), 0)
-        self.assertIn("CLOSE_TODAY", stats["wh_offsets"])
-        self.assertEqual(stats["wh_offsets"], stats["ot_offsets"])
+        base_settings["symbols"] = [
+            {
+                "name": symbol,
+                "code": symbol,
+                "open_offset": 20.0,
+                "stop_offset": 10.0,
+                "profit_offset": 30.0,
+                "order_volume": 1,
+                "half_close_ratio": 0.5,
+                "hysteresis_points": 0.0,
+            }
+        ]
+        profile = DsvProfile.from_settings(base_settings)
+        port = _SimpleRecordingPort()
+        bridge = MockBridge(equity="1000000", available="850000", risk_ratio="0.15", auto_fill=True)
+        bridge.connect()
+        wh_state = default_symbol_state()
+        wh_reasons: list[str] = []
+        ot_prefix_reasons: list[str] = []
+        first_session = resolve_session_window(symbol, datetime.fromisoformat(ticks[0]["bj_iso"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ot_session = DsvSession(
+                Path(tmp) / "facts.db",
+                account_key=f"DEV:parity-{symbol}",
+                provider="OFFLINE",
+                trading_day=first_session.trading_day,
+                profile=profile,
+                port=port,
+            )
+            try:
+                ot_session.command({"id": "start", "action": "START"})
+                for seq, row in enumerate(ticks, start=1):
+                    cur_session = resolve_session_window(symbol, datetime.fromisoformat(row["bj_iso"]))
+                    quote = _FakeQuote(
+                        contract_id=symbol,
+                        source_time_utc=row["utc_iso"],
+                        last=row["last"],
+                        day_high=row["day_high"],
+                        day_low=row["day_low"],
+                        bid1=row["bid1"],
+                        ask1=row["ask1"],
+                        tick_size=spec["tick_size"],
+                        lower_limit=row["lower_limit"],
+                        upper_limit=row["upper_limit"],
+                    )
+                    wh_out, _ = run_once(
+                        state=wh_state,
+                        snapshot=quote,
+                        account=bridge.get_account(),
+                        frame={"wall_time": row["bj_iso"], "wall_reads": {"opening_observation": row["bj_iso"]}},
+                        spec=spec,
+                        settings=base_settings["trade"],
+                        bridge=bridge,
+                        session_open=cur_session.session_open,
+                        session_close=cur_session.session_close,
+                        multiplier=str(spec["multiplier"]),
+                        contract_id=symbol,
+                        candle_id=row["candle_id"],
+                        session_window=cur_session,
+                    )
+                    wh_reasons.append(wh_out["decision"].get("reason", ""))
+                    if seq <= 15:
+                        open_utc = (
+                            datetime.fromisoformat(cur_session.session_open)
+                            .astimezone(timezone.utc)
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+                        close_utc = (
+                            datetime.fromisoformat(cur_session.session_close)
+                            .astimezone(timezone.utc)
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+                        ot_market_entry = {
+                            "contract_id": symbol,
+                            "ticks": [
+                                {
+                                    "native_time": row["utc_iso"],
+                                    "candle_id": row["candle_id"],
+                                    "last": row["last"],
+                                    "day_high": row["day_high"],
+                                    "day_low": row["day_low"],
+                                    "bid1": row["bid1"],
+                                    "ask1": row["ask1"],
+                                    "tick_size": spec["tick_size"],
+                                    "lower_limit": row["lower_limit"],
+                                    "upper_limit": row["upper_limit"],
+                                }
+                            ],
+                            "opening_session": cur_session.is_opening_session,
+                            "session_open": open_utc,
+                            "session_close": close_utc,
+                            "wall_reads": {"opening_observation": row["utc_iso"]},
+                            "long_qty": 0,
+                            "short_qty": 0,
+                            "long_today": 0,
+                            "long_historical": 0,
+                            "short_today": 0,
+                            "short_historical": 0,
+                            "available": "850000",
+                            "equity": "1000000",
+                            "risk_ratio": "0.15",
+                            "margin": "150000",
+                            "frozen_margin": "0",
+                            "pending_margin": "0",
+                            "symbol_margin": "0",
+                            "multiplier": str(spec["multiplier"]),
+                        }
+                        ot_frame = {
+                            "id": f"bu-round-{seq}",
+                            "sequence": seq,
+                            "session_id": "parity-session",
+                            "wall_time": row["utc_iso"],
+                            "monotonic_ms": seq * 1000,
+                            "market": [ot_market_entry],
+                            "native": [],
+                        }
+                        ot_receipt = ot_session.apply_round(ot_frame)
+                        ot_prefix_reasons.append(ot_receipt["decisions"][-1].get("reason", ""))
+                        if seq == 9:
+                            # Tick 9 (21:01:00): both hit CHASE_CAP_EXCEEDED; WH_Helper leaves bar unconsumed,
+                            # whereas legacy OnlineTrader consumes 21:01.
+                            self.assertEqual(wh_reasons[-1], "CHASE_CAP_EXCEEDED")
+                            self.assertEqual(ot_prefix_reasons[-1], "CHASE_CAP_EXCEEDED")
+                            self.assertIsNone(wh_state.get("last_signal_bar"))
+                            self.assertEqual(
+                                ot_session.snapshot()["symbols"][symbol].get("last_signal_bar"),
+                                "2026-11-24 21:01",
+                            )
+                        elif seq == 15:
+                            # Tick 15 (21:01:45): price returns to 4148/bid1=4147 within the same minute ->
+                            # WH_Helper enters SHORT NORMAL_ENTRY while legacy OnlineTrader stays BAR_CONSUMED.
+                            self.assertEqual(wh_reasons[-1], "NORMAL_ENTRY")
+                            self.assertEqual(ot_prefix_reasons[-1], "BAR_CONSUMED")
+                            self.assertEqual(wh_state.get("last_signal_bar"), "2026-11-24 21:01")
+            finally:
+                ot_session.close()
+
+        self.assertEqual(wh_reasons[:9], ot_prefix_reasons[:9])
+        counts = Counter(wh_reasons)
+        self.assertEqual(counts.get("NORMAL_ENTRY", 0), 1)
+        self.assertEqual(counts.get("STOP_LOSS", 0), 1)
+        self.assertEqual(
+            [(i.side, i.offset, int(i.quantity)) for i in bridge.submitted_intents],
+            [("SELL", "OPEN", 1), ("BUY", "CLOSE_TODAY", 1)],
+        )
 
     def test_fakedata_full_dsv_features_parity(self) -> None:
         """Full-feature DSV parity with geometry, first-minute, gap, limit, cooldown, half-close & continuation enabled."""
@@ -1395,6 +1584,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "open_jump_block_ratio": 0.8,
                 "entry_slip_ratio": 0.9,
             },
+            expect_wh_unconsumed_on_no_entry=True,
             steps=[
                 # LONG=3520, profit=30, ratio=0.8 -> jump >= 24 pts -> last=3545 triggers jump day_stop!
                 {

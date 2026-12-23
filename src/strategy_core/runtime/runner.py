@@ -1353,8 +1353,6 @@ def run_once(
 
     if "expiry_days_checked" in decision:
         state["expiry_days_checked"] = decision["expiry_days_checked"]
-    if "consume" in decision:
-        state["last_signal_bar"] = decision["consume"]
     if decision.get("day_stop"):
         state["day_stop"] = True
         if decision.get("day_stop_reason"):
@@ -1449,7 +1447,10 @@ def run_once(
         prev_last_order_ms = state.get("last_order_ms")
         prev_last_order_dir = state.get("last_order_direction")
         prev_target_count = state.get("target_count")
+        prev_last_signal_bar = state.get("last_signal_bar")
         if not is_dry:
+            if "consume" in decision:
+                state["last_signal_bar"] = decision["consume"]
             state["last_order_ms"] = target["order_ms"]
             state["last_order_direction"] = target["direction"]
             state["target_count"] = int(state.get("target_count", 0)) + 1
@@ -1482,6 +1483,7 @@ def run_once(
         if res.raw_details and res.raw_details.get("persist_save_error"):
             reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")
         if _is_dry_run_diagnostic(res) or _is_pre_send_local_block(res):
+            state["last_signal_bar"] = prev_last_signal_bar
             state["last_order_ms"] = prev_last_order_ms
             state["last_order_direction"] = prev_last_order_dir
             if prev_target_count is None:
@@ -1489,6 +1491,16 @@ def run_once(
             else:
                 state["target_count"] = prev_target_count
             _rollback_continuation_attempted()
+            if (
+                store is not None
+                and all_states is not None
+                and not _is_dry_run_diagnostic(res)
+                and (res.raw_details or {}).get("error_code") != "E_STATE_PERSIST_FAILED"
+            ):
+                try:
+                    _save_state_with_short_retry(store, all_states, force=False)
+                except Exception:
+                    pass
         return {
             "decision": decision,
             "price_proposal": price_proposal,

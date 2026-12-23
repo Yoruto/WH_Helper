@@ -368,7 +368,6 @@ def _ordinary_signal(
         if direction is not None:
             return {
                 "reason": "NO_CHASE_AFTER_ACT",
-                "consume": bar,
                 "geometry_block": geometry_block,
                 "direction": direction,
                 "trigger_price": str(lines[direction]),
@@ -378,7 +377,7 @@ def _ordinary_signal(
         return {"reason": "GEOMETRY_BLOCK"}
     meta, blocked = _opening_observation(state, market, local_start, last, lines, stop, profit, spec, settings)
     if blocked:
-        return {"reason": blocked, "consume": bar, **meta}
+        return {"reason": blocked, **meta}
     return meta | _ordinary_target(
         state,
         frame,
@@ -424,13 +423,13 @@ def _ordinary_target(
     if direction is None:
         return {"reason": "TRIGGER_NOT_REACHED"}
     if settings["max_symbols_enabled"] and open_symbols >= settings["max_symbols_on"]:
-        return {"reason": "ACTIVE_SYMBOL_LIMIT", "consume": bar}
+        return {"reason": "ACTIVE_SYMBOL_LIMIT"}
     theory = lines[direction]
     gap_block = _morning_gap_check(state, frame, market, local_start, direction, theory, opening, settings)
     if gap_block == "MORNING_OPEN_PRICE_UNAVAILABLE":
         return {"reason": "MORNING_OPEN_PRICE_UNAVAILABLE"}
     if gap_block == "MORNING_OPEN_GAP_BLOCK":
-        return {"reason": "MORNING_OPEN_GAP_BLOCK", "consume": bar}
+        return {"reason": "MORNING_OPEN_GAP_BLOCK"}
     previous_stop = state.get("last_stop")
     if previous_stop and previous_stop["direction"] == direction:
         if settings["stop_cooldown_enabled"] and previous_stop.get("until") is not None:
@@ -438,9 +437,9 @@ def _ordinary_target(
             if active is None:
                 active = _clock(frame, market, "cooldown").timestamp() < float(previous_stop["until"])
             if active:
-                return {"reason": "STOP_COOLDOWN", "consume": bar}
+                return {"reason": "STOP_COOLDOWN"}
         if settings["require_trigger_update"] and abs(float(previous_stop["theory"]) - theory) < 1e-6:
-            return {"reason": "STOP_TRIGGER_UNCHANGED", "consume": bar}
+            return {"reason": "STOP_TRIGGER_UNCHANGED"}
     elapsed_chase = (_clock(frame, market, "chase") - local_start).total_seconds()
     near_open = market["opening_session"] and 0 <= elapsed_chase <= float(settings["chase_window_minutes"]) * 60
     cap_distance = max(
@@ -455,12 +454,12 @@ def _ordinary_target(
     else:
         exceeds = any(0 < p < band for p in (last, opponent)) and not any(p >= theory for p in (last, opponent))
     if exceeds:
-        return {"reason": "CHASE_CAP_EXCEEDED", "consume": bar}
+        return {"reason": "CHASE_CAP_EXCEEDED"}
     upper, lower = (price_value(tick.get(key)) for key in ("upper_limit", "lower_limit"))
     if settings.get("take_profit_limit_block_enabled", True) and (
         (buy and upper and theory + profit > upper) or (not buy and lower and theory - profit < lower)
     ):
-        return {"reason": "TAKE_PROFIT_OUTSIDE_LIMIT", "consume": bar}
+        return {"reason": "TAKE_PROFIT_OUTSIDE_LIMIT"}
     near_limit_ratio = float(settings.get("near_limit_ratio", 0.01))
     if (
         settings.get("near_limit_block_enabled", True)
@@ -470,7 +469,7 @@ def _ordinary_target(
             or (lower and (last - lower) / lower < near_limit_ratio)
         )
     ):
-        return {"reason": "QUOTE_NEAR_LIMIT", "consume": bar}
+        return {"reason": "QUOTE_NEAR_LIMIT"}
     order_time = _clock(frame, market, "submit").timestamp()
     previous = state.get("last_order_ms")
     if state.get("last_order_direction") == direction and previous is not None:
@@ -478,13 +477,13 @@ def _ordinary_target(
         if active is None:
             active = int(order_time * 1000) - int(previous) < 1000
         if active:
-            return {"reason": "ENTRY_THROTTLED", "consume": bar}
+            return {"reason": "ENTRY_THROTTLED"}
     lots = _lots(market, settings, spec, active_symbols)
     if not lots:
-        return {"reason": "FUNDS_UNAVAILABLE" if lots is None else "INSUFFICIENT_MARGIN", "consume": bar}
+        return {"reason": "FUNDS_UNAVAILABLE" if lots is None else "INSUFFICIENT_MARGIN"}
     qty_issue = _open_quantity_issue(market, lots, allow_split=allow_algo_split)
     if qty_issue is not None:
-        return {"reason": qty_issue, "consume": bar}
+        return {"reason": qty_issue}
     submitted = _clock(frame, market, "pending_start").timestamp()
     context_at = _clock(frame, market, "price_context").timestamp()
     mode = "ACTIVE" if near_open else "PASSIVE" if settings["passive_entry_first"] else "CAP"

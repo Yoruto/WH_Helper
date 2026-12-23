@@ -10,7 +10,7 @@ from typing import Any, Mapping
 from uuid import uuid4
 
 from contracts import AccountSnapshot, Order, OrderStatus, is_terminal_order_status
-from strategy_core.execution.types import BrokerOrderState, SendState
+from strategy_core.execution.types import BrokerOrderState, CancelStatus, SendState
 
 _BEIJING = timezone(timedelta(hours=8))
 _BARE_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?$")
@@ -1401,7 +1401,14 @@ def reconcile_symbol_state(
                     and str(pending.get("effect") or "").upper() == "OPEN"
                     and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
                 ):
-                    record_open_reject(symbol_state)
+                    cancel_st = str(pending.get("cancel_status") or "").strip().upper()
+                    strategy_initiated_cancel = order.status == OrderStatus.CANCELED and cancel_st in {
+                        CancelStatus.SEND_POSSIBLE.value,
+                        CancelStatus.CALL_RETURNED.value,
+                        CancelStatus.UNKNOWN.value,
+                    }
+                    if not strategy_initiated_cancel:
+                        record_open_reject(symbol_state)
                 symbol_state["pending_order"] = None
                 warnings.append(f"PENDING_TERMINAL:{order.order_id}:{order.status.value}")
             elif order.status == OrderStatus.UNKNOWN:
