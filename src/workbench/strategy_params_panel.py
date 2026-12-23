@@ -591,7 +591,7 @@ class StrategyParametersPanel(QWidget):
                 "first_minute_jump_block_enabled",
                 "开盘观察期跳空日停",
                 card,
-                switch_tip="开盘观察时长内，最新价偏离任一触发线 ≥ profit_offset × 偏离阈值时，直接触发该合约当日停开",
+                switch_tip="开盘观察时长内，最新价同向突破超过触发线 ≥ profit_offset × 偏离阈值时，直接阻断当帧开仓并触发该合约当日停开",
                 inline_specs=(
                     ("input", "first_minute_observation_seconds", "观察时长", "decimal", "秒", "", 60),
                     (

@@ -30,17 +30,34 @@ def continuation_direction(price, night_last, night_high, night_low, offset, fal
     return None
 
 
-def opening_jump_block(last_price, trigger, profit_distance, ratio):
-    """DSV gui.opening_jump_block uses an inclusive absolute distance."""
+def opening_jump_block(last_price, trigger, profit_distance, ratio, *, direction: str | None = None):
+    """Evaluate first-minute opening jump block.
+
+    When ``direction`` is ``'LONG'`` or ``'SHORT'``, checks inclusive same-side
+    breakout distance (``last >= trigger + profit * ratio`` for LONG,
+    ``last <= trigger - profit * ratio`` for SHORT) so flat opens and far
+    opposite trigger lines never false-trigger ``FIRST_MINUTE_JUMP_DAY_STOP``.
+    When ``direction`` is omitted, retains the legacy absolute-distance formula
+    for direct callers.
+    """
     if all(type(value) is float for value in (last_price, trigger, profit_distance, ratio)):
-        return (
-            last_price > 0
-            and trigger > 0
-            and profit_distance > 0
-            and abs(last_price - trigger) >= profit_distance * ratio
-        )
+        if not (last_price > 0 and trigger > 0 and profit_distance > 0):
+            return False
+        threshold = profit_distance * ratio
+        if direction == "LONG":
+            return (last_price - trigger) >= threshold
+        if direction == "SHORT":
+            return (trigger - last_price) >= threshold
+        return abs(last_price - trigger) >= threshold
     price, line, take, factor = map(Decimal, (last_price, trigger, profit_distance, ratio))
-    return price > 0 and line > 0 and take > 0 and abs(price - line) >= take * factor
+    if not (price > 0 and line > 0 and take > 0):
+        return False
+    threshold = take * factor
+    if direction == "LONG":
+        return (price - line) >= threshold
+    if direction == "SHORT":
+        return (line - price) >= threshold
+    return abs(price - line) >= threshold
 
 
 def hysteresis_ready(direction, last_price, trigger, distance, armed):

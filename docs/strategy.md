@@ -55,6 +55,10 @@
   - 所有未实际出手的临时拦截（包括 `CHASE_CAP_EXCEEDED` 超出追价上限、`ENTRY_THROTTLED` 1 秒同向节流、`HYSTERESIS_NOT_READY`、`NO_CHASE_AFTER_ACT`、`STOP_COOLDOWN`、`QUOTE_NEAR_LIMIT`、`INSUFFICIENT_MARGIN` 等）**不再消耗当前 1 分钟 K 线**。因此只要价格在同一分钟内回到未超追价上限的合法开仓区间且满足其余过滤，立即允许下单。
 - **策略主动超时撤单不计入拒单冷却/熔断**：
   - 对策略主动发起撤单（`cancel_status` 已进入发送边界）后异步对账确认 0 成交 `CANCELED` 的开仓委托，与同步撤单保持一致，不触发 `record_open_reject`（30s 指数退避与 5 次当日熔断）；交易所拒单/废单（`REJECTED`）及非主动外部撤单仍严格计入拒单冷却与熔断。
+- **开盘首分钟跳空日停改为同侧方向性突破并当帧阻断（`FIRST_MINUTE_JUMP_DAY_STOP`）**：
+  - 仅在 `opening_session=True` 且处于首分钟观察窗口（`0 <= seconds <= first_minute_observation_seconds`、未锁入贴线滞回）时评估；
+  - 跳空判定改为严格的**同侧方向性超额突破**：做多侧 `last >= LONG + profit_offset × open_jump_block_ratio` 或做空侧 `last <= SHORT - profit_offset × open_jump_block_ratio`（修复旧基线 `abs(last - line)` 导致平开未突破或远离反侧线即全天误杀的问题）；
+  - 评估顺序**前置到 `NO_CHASE_AFTER_ACT` 与 `GEOMETRY_BLOCK` 之前**（避免默认配置下同为 `0.8 × profit_offset` 被提前短路），命中时**当帧直接返回 `FIRST_MINUTE_JUMP_DAY_STOP` 阻断开仓**并置 `day_stop=True`（不再穿透到 `_ordinary_target`）；有夜盘品种在次日日盘 09:00 仍保留同侧方向性跳空日停。
 
 ### 4.2 一致性验证与夜盘修复
 

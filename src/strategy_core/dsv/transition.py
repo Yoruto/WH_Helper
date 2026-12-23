@@ -81,17 +81,46 @@ def _profit_activation(settings):
     return float(settings["protect_80_ratio"]) or 0.8
 
 
-def _opening_observation(state, market, start, last, lines, stop, profit, spec, settings):
+def _sync_opening_observation_session(state, market):
     if state.get("opening_observation_start") != market["session_open"]:
         state.update(
             opening_observation_start=market["session_open"], open_half_reached=False, need_hyst=False, hyst_armed=False
         )
-    jump_enabled = settings.get("first_minute_jump_block_enabled", True)
+
+
+def _opening_jump_block_decision(state, market, start, last, lines, profit, settings):
+    """Check same-side directional first-minute opening jump BEFORE NO_CHASE_AFTER_ACT / GEOMETRY_BLOCK."""
+    _sync_opening_observation_session(state, market)
+    if not settings.get("first_minute_jump_block_enabled", True):
+        return None
+    if not market.get("opening_session", True):
+        return None
+    observed = market.get("wall_reads", {}).get("opening_observation")
+    if observed is None:
+        return None
+    seconds = (datetime.fromisoformat(observed) - start).total_seconds()
+    obs_seconds = float(settings.get("first_minute_observation_seconds", 60))
+    if not (0 <= seconds <= obs_seconds) or state.get("need_hyst"):
+        return None
+    ratio = float(settings["open_jump_block_ratio"])
+    long_jump = opening_jump_block(last, lines["LONG"], profit, ratio, direction="LONG")
+    short_jump = opening_jump_block(last, lines["SHORT"], profit, ratio, direction="SHORT")
+    if long_jump or short_jump:
+        return {
+            "reason": "FIRST_MINUTE_JUMP_DAY_STOP",
+            "day_stop": True,
+            "day_stop_reason": "FIRST_MINUTE_JUMP_DAY_STOP",
+            "direction": "LONG" if long_jump else "SHORT",
+        }
+    return None
+
+
+def _opening_observation(state, market, start, last, lines, stop, profit, spec, settings):
+    _sync_opening_observation_session(state, market)
     hyst_enabled = settings.get("first_minute_hysteresis_enabled", True)
     if not hyst_enabled:
         state["need_hyst"] = False
         state["hyst_armed"] = False
-    if not jump_enabled and not hyst_enabled:
         return {}, None
     observed = market.get("wall_reads", {}).get("opening_observation")
     if observed is None:
@@ -99,28 +128,20 @@ def _opening_observation(state, market, start, last, lines, stop, profit, spec, 
     seconds = (datetime.fromisoformat(observed) - start).total_seconds()
     obs_seconds = float(settings.get("first_minute_observation_seconds", 60))
     long, short = lines["LONG"], lines["SHORT"]
-    jump = False
     if 0 <= seconds <= obs_seconds and not state["need_hyst"]:
-        if jump_enabled:
-            ratio = float(settings["open_jump_block_ratio"])
-            jump = any(opening_jump_block(last, line, profit, ratio) for line in (long, short))
-        if hyst_enabled:
-            hyst_ticks = float(settings.get("first_minute_hysteresis_ticks", 1.5))
-            if last >= long + profit * 0.5 or last <= short - profit * 0.5:
-                state["open_half_reached"] = True
-            elif not state["open_half_reached"]:
-                step = price_value(market["tick"].get("tick_size")) or 1.0
-                state["need_hyst"] = any(abs(last - line) <= step * hyst_ticks for line in (long, short))
-    meta = {}
-    if jump:
-        meta.update(day_stop=True, day_stop_reason="FIRST_MINUTE_JUMP_DAY_STOP")
-    if hyst_enabled and state["need_hyst"]:
+        hyst_ticks = float(settings.get("first_minute_hysteresis_ticks", 1.5))
+        if last >= long + profit * 0.5 or last <= short - profit * 0.5:
+            state["open_half_reached"] = True
+        elif not state["open_half_reached"]:
+            step = price_value(market["tick"].get("tick_size")) or 1.0
+            state["need_hyst"] = any(abs(last - line) <= step * hyst_ticks for line in (long, short))
+    if state["need_hyst"]:
         direction = "LONG" if last < (long + short) / 2 else "SHORT"
         distance = float(spec["hysteresis_points"]) or stop
         ready, state["hyst_armed"] = hysteresis_ready(direction, last, lines[direction], distance, state["hyst_armed"])
         if not ready:
-            return meta, "HYSTERESIS_NOT_READY"
-    return meta, None
+            return {}, "HYSTERESIS_NOT_READY"
+    return {}, None
 
 
 def _open_quantity_issue(market, lots, *, allow_split=False):
@@ -388,6 +409,9 @@ def _ordinary_signal(
     bar = tick["candle_id"]
     if state["last_signal_bar"] == bar:
         return {"reason": "GEOMETRY_BLOCK" if geometry_block else "BAR_CONSUMED"}
+    jump_decision = _opening_jump_block_decision(state, market, local_start, last, lines, profit, settings)
+    if jump_decision is not None:
+        return jump_decision
     activation = profit * (
         _profit_activation(settings) if settings["protect_80_enabled"] else float(settings["trailing_activate_ratio"])
     )

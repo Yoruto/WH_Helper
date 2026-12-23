@@ -853,6 +853,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
         trade_overrides: dict | None = None,
         expect_wh_unconsumed_on_no_entry: bool = False,
         expect_wh_consumed_on_continuation: bool = False,
+        expect_wh_jump_blocks_immediately: bool = False,
     ) -> dict:
         """Run deterministic scripted ticks identically on OnlineTrader DsvSession and WH_Helper run_once."""
         self._verify_online_trader_baseline_sha()
@@ -1140,7 +1141,16 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
             finally:
                 session.close()
 
-        self.assertEqual(wh_reasons, ot_reasons)
+        if expect_wh_jump_blocks_immediately:
+            # Confirmed WH_Helper contract (docs/strategy.md §4.1): directional first-minute jump
+            # immediately returns FIRST_MINUTE_JUMP_DAY_STOP and blocks entry on the same frame,
+            # whereas legacy OnlineTrader baseline fell through to _ordinary_target (e.g. CHASE_CAP_EXCEEDED).
+            self.assertEqual(len(wh_reasons), len(ot_reasons))
+            self.assertEqual(wh_reasons[0], "FIRST_MINUTE_JUMP_DAY_STOP")
+            self.assertNotEqual(ot_reasons[0], "NORMAL_ENTRY")
+            self.assertEqual(wh_reasons[1:], ot_reasons[1:])
+        else:
+            self.assertEqual(wh_reasons, ot_reasons)
         self.assertEqual(len(bridge.submitted_intents), len(port.orders))
         for idx, (wh_intent, ot_order) in enumerate(zip(bridge.submitted_intents, port.orders)):
             ot_norm_offset = _OT_TO_WH_OFFSET.get(ot_order["native_offset"], ot_order["native_offset"])
@@ -1591,6 +1601,7 @@ class OnlineTraderFakeDataParityTests(unittest.TestCase):
                 "entry_slip_ratio": 0.9,
             },
             expect_wh_unconsumed_on_no_entry=True,
+            expect_wh_jump_blocks_immediately=True,
             steps=[
                 # LONG=3520, profit=30, ratio=0.8 -> jump >= 24 pts -> last=3545 triggers jump day_stop!
                 {
