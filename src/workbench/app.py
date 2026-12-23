@@ -167,6 +167,7 @@ class StrategyWorkbench(QMainWindow):
         self._saved_states: dict[str, dict[str, Any]] = {}
         self._last_feed_status: dict[str, Any] = {"state": "STOPPED"}
         self._last_logged_reason: dict[str, str] = {}
+        self._last_day_stop_state: dict[str, tuple[bool, str | None]] = {}
         log_cfg = self.config.get("log_file")
         self._log_file: Path | None = (
             resolve_app_path(log_cfg, base=self._config_service.base_dir)
@@ -739,6 +740,11 @@ class StrategyWorkbench(QMainWindow):
     # --- Config & Symbol CRUD ---
     def _load_saved_states(self) -> None:
         self._saved_states = self._config_service.load_saved_states()
+        self._last_day_stop_state = {
+            cid: (bool(st.get("day_stop")), st.get("day_stop_reason"))
+            for cid, st in self._saved_states.items()
+            if isinstance(st, dict)
+        }
         self._refresh_strategy_state_table()
         self._refresh_alert_banner()
 
@@ -1132,6 +1138,8 @@ class StrategyWorkbench(QMainWindow):
         self._latest_events.clear()
         self._latest_warnings.clear()
         self._last_logged_warnings.clear()
+        self._last_logged_reason.clear()
+        self._last_day_stop_state.clear()
         self.append_log(f"切换 Bridge -> {bridge_name} (实单执行 | 状态文件: {self._config_service.state_file_path()})")
         self._load_saved_states()
         self._populate_symbols_table()
@@ -1507,10 +1515,34 @@ class StrategyWorkbench(QMainWindow):
                 msg = f"触发执行: {format_reason_text(reason)} -> {translate_exec_result(exec_res.status, exec_res.reason)}"
                 self._record_important_event(cid, msg, event_type=f"exec:{reason}:{exec_res.status.value}")
                 self.append_log(f"[{cid}] {msg} | 原始: {exec_res.status.value} ({exec_res.reason})")
-            elif reason in {"PROTECTION_ACTIVATED", "DAY_STOP", "FIRST_MINUTE_JUMP_DAY_STOP"}:
+            elif reason == "PROTECTION_ACTIVATED":
                 if self._last_logged_reason.get(cid) != reason:
                     self._last_logged_reason[cid] = reason
-                    self._record_important_event(cid, format_reason_text(reason), event_type=f"reason:{reason}")
+                    reason_cn = format_reason_text(reason)
+                    self._record_important_event(cid, reason_cn, event_type=f"reason:{reason}")
+                    self.append_log(f"[INFO] [{cid}] {reason_cn} | 原始: {reason}")
+
+            cur_day_stop = bool(st.get("day_stop"))
+            cur_day_stop_reason = str(st.get("day_stop_reason") or "").strip() or None
+            prev_day_stop_state = self._last_day_stop_state.get(cid, (False, None))
+            cur_day_stop_state = (cur_day_stop, cur_day_stop_reason)
+            if cur_day_stop_state != prev_day_stop_state:
+                self._last_day_stop_state[cid] = cur_day_stop_state
+                if cur_day_stop:
+                    reason_code = cur_day_stop_reason or "DAY_STOP"
+                    reason_cn = format_reason_text(reason_code)
+                    self._record_important_event(
+                        cid,
+                        f"当日停开: {reason_cn}",
+                        event_type=f"day_stop:{reason_code}",
+                    )
+                    self.append_log(
+                        f"[WARN] [{cid}] 触发当日停开: {reason_cn} | 原始: {reason_code} "
+                        f"(net_loss={st.get('net_loss', '0')}, stop_streak={st.get('stop_streak', 0)}, "
+                        f"target_count={st.get('target_count', 0)}, trading_day={st.get('trading_day')})"
+                    )
+                elif prev_day_stop_state[0]:
+                    self.append_log(f"[INFO] [{cid}] 当日停开状态已重置 (trading_day={st.get('trading_day')})")
 
             outcome = ev.get("outcome") or {}
             warns = list(outcome.get("warnings") or (outcome.get("decision") or {}).get("warnings") or [])

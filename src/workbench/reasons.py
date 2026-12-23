@@ -173,11 +173,47 @@ WARNING_CODES: dict[str, tuple[str, str, str]] = {
         "减仓计划数量异常冲突",
         "委托或成交进度与基准仓量存在冲突，已暂缓新增平仓并自动补查委托与成交。",
     ),
+    "POSITIONS_UNAVAILABLE": (
+        "W123",
+        "持仓表暂不可读",
+        "持仓表暂未完整可读，稍后将自动重试或切回持仓页读取，期间暂缓开仓与清仓判定。",
+    ),
+    "ORDER_ID_IDENTITY_CONFLICT": (
+        "W124",
+        "委托合同号身份冲突",
+        "柜台返回委托的合约/买卖/开平与本地记录不一致，已暂缓撤单与平仓并持续核对。",
+    ),
+    "ORDERS_FILTER_NOT_ALL": (
+        "W125",
+        "委托筛选未处于「显示全部」",
+        "当前未确认委托缺失判定已暂停，待切换显示全部后核对。",
+    ),
+    "PENDING_UNNUMBERED_VISIBLE": (
+        "W126",
+        "检测到未编号活动委托",
+        "终端可见同向未分配合同号的委托行，已暂缓超时释放并继续等待编号刷新。",
+    ),
+    "PENDING_TERMINAL_FILL_UNKNOWN": (
+        "W127",
+        "终态委托成交量不可读",
+        "终态委托的已成交手数暂不可读，已保留核对记录且未计入拒单冷却。",
+    ),
+    "CLOSE_RESERVATION_UNKNOWN": (
+        "W128",
+        "平仓预留数量暂不明确",
+        "存在未明原委托量的在途平仓单，已暂缓新增平仓并等待委托/成交表刷新。",
+    ),
     "PENDING_TERMINAL": ("I101", "委托已确认终态", "无需人工操作。"),
     "PENDING_BOUND": ("I102", "委托已绑定合同号", "已进入正常跟踪。"),
     "PENDING_CLEARED_NOT_SENT": ("I103", "委托确认未发出，已清理", "无需人工操作。"),
     "TRADE_SYNCED": ("I104", "成交记录已同步", "无需人工操作。"),
     "STARTUP_INFERRED": ("I105", "已按当日成交恢复风控计数", "启动期已完成当日成交核对。"),
+    "PENDING_TERMINAL_BY_TRADES": ("I106", "已通过成交表确认委托终态", "委托表未见该合同号，但成交表已确认全额成交。"),
+    "PENDING_PARTIAL_BY_TRADES": (
+        "I107",
+        "已通过成交表同步部分成交",
+        "委托表暂未见该合同号，已按成交表同步部分成交进度。",
+    ),
 }
 
 RECOVERY_ACTION_MESSAGES: dict[str, str] = {
@@ -263,10 +299,13 @@ def format_warning_text(
         if is_market_closed:
             display = (
                 f"[{code}] {cid} 存在{qty_part}未托管持仓"
-                "（当前已休盘/收盘，策略无记录且不会自动处理），请在下个开盘时段到终端核对"
+                "（当前已休盘/收盘，策略无记录且不会自动处理），请在下个开盘时段到交易终端核对处理"
             )
         else:
-            display = f"[{code}] {cid} 存在{qty_part}未托管持仓（策略无记录，不会自动止损/止盈），请在交易终端核对处理"
+            display = (
+                f"[{code}] {cid} 存在{qty_part}未托管持仓"
+                "（策略无记录；策略运行中将按规则自动收敛平仓，停止时不自动处理，也可在交易终端核对处理）"
+            )
     elif prefix == "PENDING_AMBIGUOUS":
         cnt = parts[2].strip() if len(parts) >= 3 else ""
         cnt_part = f"（{cnt} 笔候选）" if cnt else ""

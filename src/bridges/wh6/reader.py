@@ -571,12 +571,15 @@ def read_account_snapshot(
     expected_account: str | None = None,
     auto_recover_window: bool = True,
     include_trades: bool = False,
+    auto_restore_positions_tab: bool = False,
 ) -> AccountSnapshot:
     """Read current funds, contract, positions, orders, and trades from a verified WH6 simulation terminal.
 
     When ``include_trades=True``, performs a background-only Win32 click on ``CCustomTabCtrl (aid=1516)``
     to read 2412 (trades) and immediately restores 2410 (positions) without stealing foreground focus or
-    moving the mouse cursor. Default ``include_trades=False`` never switches tabs.
+    moving the mouse cursor. When ``auto_restore_positions_tab=True`` (and ``include_trades=False``),
+    only switches back to 2410 if the upper tab is proven to be sitting on 2412 (``trades_complete`` is
+    True while ``positions_complete`` is False), leaving latency-sensitive executor probes untouched.
     """
     info = verify_simulation_process(pid, expected_account=expected_account)
     live_caption = read_window_text(info.main_hwnd) or info.caption
@@ -626,8 +629,8 @@ def read_account_snapshot(
                     continue
                 break
 
-        if include_trades and acct_hwnd and not bool(win32gui.IsIconic(acct_hwnd)):
-            if parsed.get("positions_complete") and not parsed.get("trades_complete"):
+        if acct_hwnd and not bool(win32gui.IsIconic(acct_hwnd)):
+            if include_trades and parsed.get("positions_complete") and not parsed.get("trades_complete"):
                 try:
                     ok_trd, trd_parsed = _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "TRADES")
                     if ok_trd and trd_parsed is not None:
@@ -638,7 +641,11 @@ def read_account_snapshot(
                     restored, _ = _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "POSITIONS")
                     if not restored:
                         _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "POSITIONS")
-            elif parsed.get("trades_complete") and not parsed.get("positions_complete"):
+            elif (
+                (include_trades or auto_restore_positions_tab)
+                and parsed.get("trades_complete")
+                and not parsed.get("positions_complete")
+            ):
                 ok_pos, pos_parsed = _switch_upper_tab_bg(uia, client, acct_hwnd, info.pid, "POSITIONS")
                 if ok_pos and pos_parsed is not None:
                     parsed["positions"] = pos_parsed["positions"]

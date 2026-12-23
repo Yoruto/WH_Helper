@@ -112,17 +112,26 @@ def _summarize_state(state_path: Path) -> dict[str, Any]:
         "symbols_with_day_stop": 0,
         "total_fills": 0,
         "pending_statuses": [],
+        "day_stop_details": {},
+        "symbol_summaries": {},
     }
     if meta["exists"] and not meta["corrupted"]:
         try:
             symbols = store.load()
             summary["symbol_count"] = len(symbols)
             pending_statuses: list[dict[str, str]] = []
+            day_stop_details: dict[str, str] = {}
+            symbol_summaries: dict[str, dict[str, Any]] = {}
             for cid, st in symbols.items():
-                if st.get("position") is not None:
+                if not isinstance(st, dict):
+                    continue
+                pos = st.get("position")
+                has_pos = isinstance(pos, dict)
+                if has_pos:
                     summary["symbols_with_position"] += 1
                 pending = st.get("pending_order")
-                if isinstance(pending, dict):
+                has_pending = isinstance(pending, dict)
+                if has_pending:
                     summary["symbols_with_pending_order"] += 1
                     pending_statuses.append(
                         {
@@ -130,12 +139,40 @@ def _summarize_state(state_path: Path) -> dict[str, Any]:
                             "status": str(pending.get("status") or "UNKNOWN"),
                         }
                     )
-                if st.get("day_stop"):
+                is_day_stop = bool(st.get("day_stop"))
+                day_stop_reason = st.get("day_stop_reason")
+                if is_day_stop:
                     summary["symbols_with_day_stop"] += 1
+                    day_stop_details[cid] = redact_sensitive_text(str(day_stop_reason or "DAY_STOP"))
                 fills = st.get("fills")
-                if isinstance(fills, list):
-                    summary["total_fills"] += len(fills)
+                fill_count = len(fills) if isinstance(fills, list) else 0
+                summary["total_fills"] += fill_count
+                cp = st.get("close_plan")
+                cp_status = str(cp.get("status")) if isinstance(cp, dict) and cp.get("status") is not None else None
+                symbol_summaries[cid] = {
+                    "trading_day": st.get("trading_day"),
+                    "day_stop": is_day_stop,
+                    "day_stop_reason": redact_sensitive_text(str(day_stop_reason)) if day_stop_reason else None,
+                    "net_loss": str(st.get("net_loss") or "0"),
+                    "stop_streak": int(st.get("stop_streak") or 0),
+                    "target_count": int(st.get("target_count") or 0),
+                    "daily_orders_count": int(st.get("daily_orders_count") or 0),
+                    "last_signal_bar": st.get("last_signal_bar"),
+                    "opening_observation_start": st.get("opening_observation_start"),
+                    "has_position": has_pos,
+                    "position_direction": pos.get("direction") if has_pos else None,
+                    "position_actual_qty": pos.get("actual_qty", pos.get("owned")) if has_pos else None,
+                    "position_target_max_qty": pos.get("target_max_qty", pos.get("owned")) if has_pos else None,
+                    "has_pending_order": has_pending,
+                    "pending_status": str(pending.get("status") or "UNKNOWN") if has_pending else None,
+                    "close_plan_status": cp_status,
+                    "startup_inferred_day": st.get("startup_inferred_day"),
+                    "startup_inferred_source": st.get("startup_inferred_source"),
+                    "fill_count": fill_count,
+                }
             summary["pending_statuses"] = pending_statuses
+            summary["day_stop_details"] = day_stop_details
+            summary["symbol_summaries"] = symbol_summaries
         except Exception as exc:
             summary["load_error"] = f"{type(exc).__name__}: {exc}"
     return summary

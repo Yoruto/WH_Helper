@@ -118,6 +118,30 @@ from strategy_core.state.reconcile import (
 from strategy_core.state.startup_inference import select_startup_trades
 
 _BEIJING = timezone(timedelta(hours=8))
+_STRATEGY_LOGGER = logging.getLogger("wh_helper.strategy")
+
+
+def _log_day_stop_latch(
+    contract_id: str,
+    state: dict[str, Any],
+    *,
+    prev_day_stop: bool,
+    prev_reason: Any,
+    source: str,
+) -> None:
+    cur_day_stop = bool(state.get("day_stop"))
+    cur_reason = state.get("day_stop_reason")
+    if cur_day_stop and (not prev_day_stop or cur_reason != prev_reason):
+        _STRATEGY_LOGGER.warning(
+            "day_stop latched (%s): cid=%s trading_day=%s reason=%s net_loss=%s stop_streak=%s target_count=%s",
+            source,
+            contract_id,
+            state.get("trading_day"),
+            cur_reason or "DAY_STOP",
+            state.get("net_loss", "0"),
+            state.get("stop_streak", 0),
+            state.get("target_count", 0),
+        )
 
 
 def _is_order_cancelable(order: Any | None) -> bool:
@@ -488,7 +512,16 @@ def run_once(
     )
     if infer_warning is not None:
         reconcile_warnings.append(infer_warning)
+        prev_ds = bool(state.get("day_stop"))
+        prev_ds_reason = state.get("day_stop_reason")
         _apply_reduce_stops(state, target_contract, reconcile_day, eff_spec, eff_settings, calendar)
+        _log_day_stop_latch(
+            target_contract,
+            state,
+            prev_day_stop=prev_ds,
+            prev_reason=prev_ds_reason,
+            source="startup_inference",
+        )
 
     # R06-d (AUD-12): If a prior post-send state save failed, retry saving before allowing
     # any new sends; keep blocking unsafe sends and surface visible warning until saved cleanly.
@@ -1542,7 +1575,16 @@ def run_once(
             }
         }, None
 
+    prev_ds_pre_entry = bool(state.get("day_stop"))
+    prev_ds_reason_pre_entry = state.get("day_stop_reason")
     _apply_reduce_stops(state, target_contract, session.trading_day, eff_spec, eff_settings, calendar)
+    _log_day_stop_latch(
+        target_contract,
+        state,
+        prev_day_stop=prev_ds_pre_entry,
+        prev_reason=prev_ds_reason_pre_entry,
+        source="reduce_stops",
+    )
 
     if _daily_orders_exhausted(state, eff_settings, session.trading_day):
         return {
@@ -1598,9 +1640,18 @@ def run_once(
     if "expiry_days_checked" in decision:
         state["expiry_days_checked"] = decision["expiry_days_checked"]
     if decision.get("day_stop"):
+        prev_ds_dec = bool(state.get("day_stop"))
+        prev_ds_reason_dec = state.get("day_stop_reason")
         state["day_stop"] = True
         if decision.get("day_stop_reason"):
             state["day_stop_reason"] = decision["day_stop_reason"]
+        _log_day_stop_latch(
+            target_contract,
+            state,
+            prev_day_stop=prev_ds_dec,
+            prev_reason=prev_ds_reason_dec,
+            source=str(decision.get("reason") or "entry_decision"),
+        )
     prev_continuation_attempted = state.get("continuation_attempted")
     if decision.get("reason") == "CONTINUATION_ENTRY":
         state["continuation_attempted"] = True

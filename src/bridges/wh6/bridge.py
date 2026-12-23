@@ -375,6 +375,8 @@ class WH6Bridge:
         self._filter_probe_min_interval_seconds: float = 15.0
         self._last_trades_sync_mono: float = 0.0
         self._trades_sync_min_interval_seconds: float = 15.0
+        self._last_pos_tab_restore_mono: float = 0.0
+        self._pos_tab_restore_min_interval_seconds: float = 3.0
         self._last_broker_pnl_summary: dict[str, Any] | None = None
         self._recovery = WH6RecoveryManager(
             config=self._recovery_config,
@@ -1112,16 +1114,25 @@ class WH6Bridge:
         return self._executor
 
     def _read_raw_account(self, *, include_trades: bool = False) -> WH6AccountSnapshot:
+        now_mono = time.monotonic()
+        allow_pos_restore = not include_trades and (
+            self._last_pos_tab_restore_mono <= 0.0
+            or (now_mono - self._last_pos_tab_restore_mono) >= self._pos_tab_restore_min_interval_seconds
+        )
         try:
             read_kwargs: dict[str, Any] = {"expected_account": self._resolve_expected_account()}
             if include_trades:
                 read_kwargs["include_trades"] = True
+            elif allow_pos_restore:
+                read_kwargs["auto_restore_positions_tab"] = True
             snap = read_account_snapshot(self.pid, **read_kwargs)
         except WH6SafetyError as exc:
             self._process = None
             self._executor = None
             code = "E_WH6_ACCOUNT_MISMATCH" if exc.code == "E_WH6_ACCOUNT_MISMATCH" else "E_WH6_SAFETY"
             raise BridgeError(str(exc), code=code) from exc
+        if allow_pos_restore and bool(getattr(snap, "trades_complete", False)):
+            self._last_pos_tab_restore_mono = time.monotonic()
         if (
             snap.process.masked_account
             and self._bound_account is None
