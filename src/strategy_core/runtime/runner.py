@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import inspect
 import json
+import logging
 from pathlib import Path
 import threading
 import time
@@ -94,6 +95,7 @@ from strategy_core.state import (
 from strategy_core.state.reconcile import (
     active_close_reserved_qty,
     active_open_orders_for_contract,
+    has_matched_filled_reduce_order,
     is_orders_complete,
     is_orders_scope_all,
     is_positions_complete,
@@ -901,6 +903,23 @@ def run_once(
     reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
 
     if state.get("position") is not None:
+        suspect_pos_warn = next((w for w in reconcile_warnings if w.startswith("POSITIONS_SUSPECT_")), None)
+        if suspect_pos_warn is not None:
+            return {
+                "decision": {
+                    "reason": "HOLD_POSITIONS_SUSPECT",
+                    "suspect_reason": suspect_pos_warn,
+                    "warnings": reconcile_warnings,
+                }
+            }, None
+        if int(state.get("pos_absent_confirm_count") or 0) > 0:
+            return {
+                "decision": {
+                    "reason": "HOLD_POS_ABSENT_CONFIRMING",
+                    "confirm_count": int(state.get("pos_absent_confirm_count") or 0),
+                    "warnings": reconcile_warnings,
+                }
+            }, None
         prev_pos = state["position"]
         close_before = int(eff_settings.get("close_before_seconds", 20) or 0)
         if in_scheduled_close_window(
@@ -1243,6 +1262,16 @@ def run_once(
                 None,
             )
             if excess_pos is not None:
+                last_drift_mono = state.get("last_drift_no_pos_mono")
+                if last_drift_mono is not None and (time.monotonic() - float(last_drift_mono)) < 60.0:
+                    if int(state.get("post_drift_untracked_confirm_count") or 0) < 2:
+                        return {
+                            "decision": {
+                                "reason": "HOLD_POST_DRIFT_UNTRACKED_CONFIRMING",
+                                "confirm_count": int(state.get("post_drift_untracked_confirm_count") or 0),
+                                "warnings": reconcile_warnings,
+                            }
+                        }, None
                 gross_lots = int(excess_pos.total_qty)
                 reserved = active_close_reserved_qty(account, target_contract, excess_pos.direction)
                 uncovered_lots = max(0, gross_lots - reserved)
@@ -1705,6 +1734,7 @@ class MultiSymbolRunner:
         self._account_sync_failures: int = 0
         self._account_sync_next_retry_mono: float = 0.0
         self._last_account_sync_error: str | None = None
+        self._mass_drop_confirm: dict[str, Any] | None = None
         # In-memory only: distinguish cold-start vs live cross-day rolls per contract.
         self._seen_live_day_by_symbol: dict[str, str] = {}
         self._startup_verified_by_symbol: set[tuple[str, str]] = set()
@@ -2078,6 +2108,72 @@ class MultiSymbolRunner:
         self._last_account_sync_error = None
         return snap, None
 
+    def _apply_positions_suspect_guard(self, account: AccountSnapshot) -> AccountSnapshot:
+        """Detect sudden multi-contract disappearance or unexplained empty-margin snapshots (L1b + L2).
+
+        Marks only the 1st independent suspect snapshot with ``positions_suspect_reason`` so transient
+        WH6 mid-refresh truncations cannot wipe positions, trigger duplicate opens, or trigger false
+        convergence liquidations; 2 consecutive independent snapshots release the guard automatically.
+        """
+        if not is_positions_complete(account) or account.positions is None:
+            self._mass_drop_confirm = None
+            return account
+        extra = dict(account.extra or {})
+        held_cids: list[str] = []
+        missing_cids: list[str] = []
+        for cid, st in self.state_by_symbol.items():
+            if not isinstance(st, dict):
+                continue
+            pos = st.get("position")
+            if not isinstance(pos, dict):
+                continue
+            held_cids.append(cid)
+            exp_dir = "LONG" if pos.get("direction") == "LONG" else "SHORT"
+            norm_cid = cid.strip().upper()
+            found = any(p.contract.strip().upper() == norm_cid and p.direction == exp_dir for p in account.positions)
+            if not found:
+                prev_qty = position_actual_qty(pos)
+                if not has_matched_filled_reduce_order(st, cid, exp_dir, prev_qty, account):
+                    missing_cids.append(cid)
+
+        suspect_reason: str | None = None
+        if len(missing_cids) >= 2:
+            suspect_reason = "POSITIONS_SUSPECT_MASS_DROP"
+        elif extra.get("positions_margin_suspect") is True and len(held_cids) >= 1:
+            suspect_reason = "POSITIONS_SUSPECT_MARGIN_MISMATCH"
+
+        if suspect_reason is None:
+            self._mass_drop_confirm = None
+            return account
+
+        key = (tuple(sorted(missing_cids)), suspect_reason)
+        captured_mono = extra.get("captured_mono")
+        prev = self._mass_drop_confirm
+        if prev is None or prev.get("key") != key:
+            count = 1
+        elif captured_mono is not None and prev.get("captured_mono") == captured_mono:
+            count = int(prev.get("count") or 1)
+        else:
+            count = int(prev.get("count") or 1) + 1
+        self._mass_drop_confirm = {"key": key, "captured_mono": captured_mono, "count": count}
+
+        if count < 2:
+            logging.getLogger("wh_helper.reconcile").warning(
+                "Suspect positions snapshot guarded (count=%s/2): reason=%s missing=%s held=%s pos_len=%s lvm=%s equity=%s available=%s orders_complete=%s",
+                count,
+                suspect_reason,
+                sorted(missing_cids),
+                len(held_cids),
+                len(account.positions),
+                extra.get("positions_lvm_count"),
+                account.equity,
+                account.available,
+                is_orders_complete(account),
+            )
+            extra["positions_suspect_reason"] = suspect_reason
+            return replace(account, extra=extra)
+        return account
+
     def reconcile_now(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """Immediately query account snapshot and reconcile active, pending, or broker-occupied symbols."""
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
@@ -2092,6 +2188,7 @@ class MultiSymbolRunner:
             require_all_orders=needs_all_orders,
             require_trades=needs_trades and not needs_all_orders,
         )
+        account = self._apply_positions_suspect_guard(account)
         resolved_contracts: list[str] = []
         events: list[dict[str, Any]] = []
         pos_contracts = (
@@ -2280,6 +2377,7 @@ class MultiSymbolRunner:
             now_mono,
             force=bool(urgent_close_contracts),
         )
+        account = self._apply_positions_suspect_guard(account)
         # Also include managed contracts with untracked/opposite broker positions, unmatched active OPEN
         # orders, same-direction excess, or in-progress confirmation counters that must be reset on incomplete reads.
         if is_positions_complete(account) and is_orders_complete(account):
@@ -2397,6 +2495,7 @@ class MultiSymbolRunner:
             nonlocal account, open_count, account_dirty
             if account_dirty:
                 account, _ = self._fetch_account_safe(time.monotonic(), force=True)
+                account = self._apply_positions_suspect_guard(account)
                 open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
                 account_dirty = False
             spec = self.symbols_by_contract[cid]
@@ -2430,7 +2529,7 @@ class MultiSymbolRunner:
                 active_symbols=active_count,
                 open_symbols=open_count,
                 allow_entry=False,
-                allow_convergence=True,
+                allow_convergence=not bool((account.extra or {}).get("positions_suspect_reason")),
                 store=self.store,
                 all_states=self.state_by_symbol,
                 clock=step_clock,
@@ -2490,11 +2589,18 @@ class MultiSymbolRunner:
             is_risk_increasing_candidate = st.get("position") is None and st.get("pending_order") is None
             if is_risk_increasing_candidate and account_dirty:
                 account, _ = self._fetch_account_safe(time.monotonic(), force=True)
+                account = self._apply_positions_suspect_guard(account)
                 open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
                 account_dirty = False
 
             allow_this_entry = True
             block_reason: str | None = None
+            suspect_snap_reason = str((account.extra or {}).get("positions_suspect_reason") or "").strip()
+            allow_this_convergence = True
+            if suspect_snap_reason:
+                allow_this_entry = False
+                block_reason = suspect_snap_reason
+                allow_this_convergence = False
             extra_pending_margin = Decimal("0")
             effective_open_symbols = open_count
             if is_risk_increasing_candidate:
@@ -2540,7 +2646,7 @@ class MultiSymbolRunner:
                 pending_margin=decimal_text(extra_pending_margin),
                 symbol_margin=_resolve_symbol_margin(account, snap.contract_id),
                 allow_entry=allow_this_entry,
-                allow_convergence=True,
+                allow_convergence=allow_this_convergence,
                 block_entry_reason=block_reason,
                 store=self.store,
                 all_states=self.state_by_symbol,

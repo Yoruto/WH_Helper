@@ -228,7 +228,22 @@ class PdfAuditFixesTests(unittest.TestCase):
                 captured_at="2026-12-21T14:30:00+08:00",
                 positions=[],
                 orders=[],
-                extra={"positions_complete": True, "orders_complete": True, "stale": False},
+                extra={"positions_complete": True, "orders_complete": True, "stale": False, "captured_mono": 10.0},
+            ),
+            trading_day="2026-12-21",
+        )
+        # First absent frame keeps position & last_open_target pending confirmation.
+        self.assertIsNotNone(st2["position"])
+        self.assertIsNotNone(st2["last_open_target"])
+
+        reconcile_symbol_state(
+            st2,
+            "SHFE.rb2701",
+            AccountSnapshot(
+                captured_at="2026-12-21T14:30:02+08:00",
+                positions=[],
+                orders=[],
+                extra={"positions_complete": True, "orders_complete": True, "stale": False, "captured_mono": 12.0},
             ),
             trading_day="2026-12-21",
         )

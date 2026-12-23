@@ -79,6 +79,11 @@ ENTRY_MESSAGES: dict[str, str] = {
     "RECONCILE_NOW": "正在执行账户与委托即时核对",
     "STOP_REQUESTED": "已收到停止指令，正在安全退出",
     "UNMATCHED_OPEN_CANCEL": "已对未匹配的开仓挂单发起撤单",
+    "HOLD_POSITIONS_SUSPECT": "持仓快照疑似异常/残缺，本帧暂缓清仓与交易",
+    "HOLD_POS_ABSENT_CONFIRMING": "持仓首次缺失，等待下一独立快照确认",
+    "HOLD_POST_DRIFT_UNTRACKED_CONFIRMING": "漂移后持仓重现，等待二次确认后处理",
+    "POSITIONS_SUSPECT_MASS_DROP": "多合约持仓同时缺失且无平仓成交，已暂缓处理",
+    "POSITIONS_SUSPECT_MARGIN_MISMATCH": "持仓表为空但仍存在未解释保证金占用，已暂缓处理",
 }
 
 
@@ -113,6 +118,21 @@ WARNING_CODES: dict[str, tuple[str, str, str]] = {
         "W105",
         "本地持仓记录与账户不一致",
         "账户当前已无该方向持仓，策略已同步清理本地记录。",
+    ),
+    "STATE_DRIFT_NO_POS_PENDING": (
+        "W117",
+        "持仓首次缺失待二次确认",
+        "为防止快照抖动误清空，等待下一张独立快照确认。",
+    ),
+    "POSITIONS_SUSPECT_MASS_DROP": (
+        "W118",
+        "持仓快照疑似大面积缺失",
+        "已暂缓清仓、新开仓与收敛平仓，将在下一拍自动重读核对。",
+    ),
+    "POSITIONS_SUSPECT_MARGIN_MISMATCH": (
+        "W119",
+        "空仓但存在未解释保证金占用",
+        "已暂缓清仓、新开仓与收敛平仓，将在下一拍自动重读核对。",
     ),
     "SAME_DIR_EXCESS": (
         "W106",

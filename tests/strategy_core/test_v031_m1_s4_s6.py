@@ -321,7 +321,14 @@ class V031M1S5TicklessAccountSyncTests(unittest.TestCase):
             self.assertEqual(st["position"]["target_max_qty"], 1)
             self.assertEqual(len(bridge.sent_intents), 0)
 
+            # First empty snapshot without a close order awaits 2-frame confirmation.
             runner.step(now=datetime(2026, 12, 22, 10, 0, 4, tzinfo=_BJ))
+            self.assertIsNotNone(st["position"])
+            self.assertEqual(st.get("pos_absent_confirm_count"), 1)
+            self.assertEqual(len(bridge.sent_intents), 0)
+
+            # Second independent empty snapshot confirms manual close and clears position.
+            runner.step(now=datetime(2026, 12, 22, 10, 0, 7, tzinfo=_BJ))
             self.assertIsNone(st["position"])
             self.assertEqual(len(bridge.sent_intents), 0)
 

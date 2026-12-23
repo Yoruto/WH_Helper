@@ -178,10 +178,11 @@ class NightSessionBugfixTests(unittest.TestCase):
         self.assertEqual(len(state["fills"]), 1)
         self.assertEqual(state["fills"][0].get("position_cycle_id"), "cyc-ord-2L3H752407")
 
-        # True external/manual close with no filled close order must still emit STATE_DRIFT_NO_POS
+        # True external/manual close with no filled close order requires 2 independent snapshots
+        # before clearing local position and emitting STATE_DRIFT_NO_POS.
         drift_state = default_symbol_state()
         drift_state["position"] = {"direction": "LONG", "owned": 1}
-        drift_warnings = reconcile_symbol_state(
+        drift_warnings_1 = reconcile_symbol_state(
             drift_state,
             "INE.sc2701",
             AccountSnapshot(
@@ -191,10 +192,29 @@ class NightSessionBugfixTests(unittest.TestCase):
                 risk_ratio=Decimal("0.00"),
                 positions=[],
                 orders=[],
+                extra={"positions_complete": True, "orders_complete": True, "captured_mono": 100.0},
             ),
             trading_day="2026-12-18",
         )
-        self.assertIn("STATE_DRIFT_NO_POS:INE.sc2701:LONG", drift_warnings)
+        self.assertIn("STATE_DRIFT_NO_POS_PENDING:INE.sc2701:LONG:1/2", drift_warnings_1)
+        self.assertIsNotNone(drift_state["position"])
+
+        drift_warnings_2 = reconcile_symbol_state(
+            drift_state,
+            "INE.sc2701",
+            AccountSnapshot(
+                captured_at=datetime(2026, 12, 18, 14, 58, 2, tzinfo=_BEIJING),
+                equity=Decimal("919142"),
+                available=Decimal("919142"),
+                risk_ratio=Decimal("0.00"),
+                positions=[],
+                orders=[],
+                extra={"positions_complete": True, "orders_complete": True, "captured_mono": 102.0},
+            ),
+            trading_day="2026-12-18",
+        )
+        self.assertIn("STATE_DRIFT_NO_POS:INE.sc2701:LONG", drift_warnings_2)
+        self.assertIsNone(drift_state["position"])
 
     def test_bridge_error_returns_rejected_without_crashing_runner(self) -> None:
         state = default_symbol_state()

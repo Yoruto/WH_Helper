@@ -44,6 +44,7 @@ from contracts import (
     Side,
     Trade,
     WatchlistSyncResult,
+    is_terminal_order_status,
     resolve_app_path,
     summarize_broker_trade_pnl,
 )
@@ -1154,6 +1155,20 @@ class WH6Bridge:
 
         orders_complete = orders is not None and bool(getattr(raw, "orders_complete", False))
         trades_complete = trades is not None and bool(getattr(raw, "trades_complete", False))
+        has_active_open_order = bool(
+            orders is not None and any(o.offset == "OPEN" and not is_terminal_order_status(o.status) for o in orders)
+        )
+        # Keep margin_source/positions_complete backward compatible for flat accounts, while flagging
+        # suspicious empty positions when unexplained occupied margin exists with no active OPEN order.
+        positions_margin_suspect = bool(
+            positions_complete
+            and positions is not None
+            and len(positions) == 0
+            and total_occupied is not None
+            and total_occupied > Decimal("0")
+            and orders_complete
+            and not has_active_open_order
+        )
         broker_pnl_summary: dict[str, Any] | None = None
         if trades_complete and trades is not None:
             broker_pnl_summary = summarize_broker_trade_pnl(trades)
@@ -1178,6 +1193,8 @@ class WH6Bridge:
             "orders_filter_mode": orders_filter_mode,
             "margin_source": margin_source,
             "total_occupied_margin": str(total_occupied) if total_occupied is not None else None,
+            "positions_margin_suspect": positions_margin_suspect,
+            "positions_lvm_count": getattr(raw, "positions_lvm_count", None),
             "funds_settling": funds_settling,
             "broker_pnl_summary": broker_pnl_summary,
             "last_broker_pnl_summary": (

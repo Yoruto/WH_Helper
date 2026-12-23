@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
+import logging
 import threading
 import time
 from typing import Any, Sequence
@@ -28,6 +29,8 @@ from bridges.wh6.ui_tree.schema import WH6UIMap, load_ui_map
 from bridges.wh6.window import ensure_account_window, find_account_window
 
 _BEIJING = timezone(timedelta(hours=8))
+_logger = logging.getLogger("wh_helper.wh6_reader")
+_LVM_GETITEMCOUNT = 0x1004
 
 _UIA_LOCAL = threading.local()
 _UI_MAP: WH6UIMap | None = None
@@ -81,6 +84,7 @@ class AccountSnapshot:
     orders_complete: bool = False
     trades_complete: bool = False
     orders_hwnd: int | None = None
+    positions_lvm_count: int | None = None
 
 
 def _build_cache_request(uia, client):
@@ -101,14 +105,32 @@ def _build_cache_request(uia, client):
     return cache
 
 
-def _extract_table(uia, table_el) -> tuple[list[dict[str, str]] | None, bool]:
+def _query_listview_item_count(hwnd: int | None) -> int | None:
+    """Query real SysListView32 row count via Win32 LVM_GETITEMCOUNT (including any '合计' row)."""
+    if not hwnd or int(hwnd) <= 0:
+        return None
+    try:
+        count = int(win32gui.SendMessage(int(hwnd), _LVM_GETITEMCOUNT, 0, 0))
+    except Exception:
+        return None
+    return count if count >= 0 else None
+
+
+def _extract_table(
+    uia,
+    table_el,
+    *,
+    expected_item_count: int | None = None,
+    table_label: str = "",
+) -> tuple[list[dict[str, str]] | None, bool]:
     """Extract rows from a cached UIA List (SysListView32) excluding '合计' summary rows.
 
-    Returns ``(rows, complete)`` so callers can distinguish unreadable/unrendered tables
+    Returns ``(rows, complete)`` so callers can distinguish unreadable/unrendered/truncated tables
     (``(None, False)``) from verified empty tables (``([], True)``).
     """
     headers: list[str] = []
     rows: list[dict[str, str]] = []
+    list_item_count = 0
 
     children = table_el.GetCachedChildren()
     if not children:
@@ -125,6 +147,7 @@ def _extract_table(uia, table_el) -> tuple[list[dict[str, str]] | None, bool]:
                     if h_item.CachedControlType == uia.UIA_HeaderItemControlTypeId:
                         headers.append((h_item.CachedName or "").strip())
         elif ctype == uia.UIA_ListItemControlTypeId:
+            list_item_count += 1
             cells: list[str] = []
             r_children = child.GetCachedChildren()
             if r_children:
@@ -136,7 +159,8 @@ def _extract_table(uia, table_el) -> tuple[list[dict[str, str]] | None, bool]:
                 if item_name:
                     cells = [item_name]
             if not cells:
-                continue
+                # Unpopulated ListItem cell text indicates mid-refresh rendering; never mark complete.
+                return None, False
             if any(c.startswith("合计") for c in cells[:2]):
                 continue
             if headers and len(cells) == len(headers):
@@ -146,6 +170,16 @@ def _extract_table(uia, table_el) -> tuple[list[dict[str, str]] | None, bool]:
                 return None, False
     # A valid SysListView32 exposes column headers even when empty; missing headers + no rows means unrendered.
     if not headers and not rows:
+        return None, False
+    if expected_item_count is not None and expected_item_count >= 0 and list_item_count != expected_item_count:
+        _logger.warning(
+            "WH6 table %s LVM_GETITEMCOUNT mismatch: lvm=%s uia_items=%s data_rows=%s headers=%s",
+            table_label or "?",
+            expected_item_count,
+            list_item_count,
+            len(rows),
+            len(headers),
+        )
         return None, False
     return rows, True
 
@@ -165,6 +199,7 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
         "orders_complete": False,
         "trades_complete": False,
         "orders_hwnd": None,
+        "positions_lvm_count": None,
     }
     stack = [root_el]
     while stack:
@@ -183,10 +218,22 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
             except comtypes.COMError:
                 pass
         elif aid == pos_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
-            rows, complete = _extract_table(uia, el)
+            try:
+                pos_hwnd = int(el.CachedNativeWindowHandle or 0)
+            except Exception:
+                pos_hwnd = 0
+            lvm_count = _query_listview_item_count(pos_hwnd) if pos_hwnd > 0 else None
+            rows, complete = _extract_table(
+                uia,
+                el,
+                expected_item_count=lvm_count,
+                table_label=pos_id,
+            )
             if complete or not result["positions_complete"]:
                 result["positions"] = rows
                 result["positions_complete"] = complete
+                if lvm_count is not None:
+                    result["positions_lvm_count"] = lvm_count
         elif aid == ord_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
             rows, complete = _extract_table(uia, el)
             # WH6 ACCOUNT_WINDOW exposes two aid=2411 SysListView32 controls (hidden sub-dialog + main list);
@@ -558,6 +605,7 @@ def read_account_snapshot(
         "orders_complete": False,
         "trades_complete": False,
         "orders_hwnd": None,
+        "positions_lvm_count": None,
     }
 
     if acct_hwnd and not minimized:
@@ -594,6 +642,7 @@ def read_account_snapshot(
                 if ok_pos and pos_parsed is not None:
                     parsed["positions"] = pos_parsed["positions"]
                     parsed["positions_complete"] = True
+                    parsed["positions_lvm_count"] = pos_parsed.get("positions_lvm_count")
                     if pos_parsed.get("orders_complete") and not parsed.get("orders_complete"):
                         parsed["orders"] = pos_parsed["orders"]
                         parsed["orders_complete"] = True
@@ -615,4 +664,5 @@ def read_account_snapshot(
         orders_complete=bool(parsed.get("orders_complete", False)),
         trades_complete=bool(parsed.get("trades_complete", False)),
         orders_hwnd=parsed.get("orders_hwnd"),
+        positions_lvm_count=parsed.get("positions_lvm_count"),
     )

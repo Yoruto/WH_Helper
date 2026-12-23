@@ -1865,8 +1865,13 @@ class Fix06ClockTaskNoStaleEntryTests(unittest.TestCase):
                 "half_stage": 0,
                 "exit_target": 0,
             }
-            events = runner.step(now=datetime(2026, 12, 18, 10, 5, 10, tzinfo=_BJ))
-            ev_a = next(e for e in events if e["contract_id"] == "SHFE.rb2701")
+            events1 = runner.step(now=datetime(2026, 12, 18, 10, 5, 10, tzinfo=_BJ))
+            ev_a1 = next(e for e in events1 if e["contract_id"] == "SHFE.rb2701")
+            self.assertEqual(ev_a1["outcome"]["decision"]["reason"], "HOLD_POS_ABSENT_CONFIRMING")
+            self.assertEqual(len(bridge.submitted_intents), 0)
+
+            events2 = runner.step(now=datetime(2026, 12, 18, 10, 5, 12, tzinfo=_BJ))
+            ev_a = next(e for e in events2 if e["contract_id"] == "SHFE.rb2701")
             self.assertEqual(ev_a["outcome"]["decision"]["reason"], "CLOCK_TASK_NO_FRESH_TICK")
             self.assertEqual(len(bridge.submitted_intents), 0)
             self.assertIsNone(runner.state_by_symbol["SHFE.rb2701"]["last_signal_bar"])
