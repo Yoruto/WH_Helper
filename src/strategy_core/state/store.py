@@ -12,10 +12,12 @@ import threading
 import time
 from typing import Any, Callable
 
+from strategy_core.state.close_plan import migrate_symbol_state_v1_to_v2
+
 _LOGGER = logging.getLogger(__name__)
 
 _BEIJING = timezone(timedelta(hours=8))
-CURRENT_STATE_SCHEMA_VERSION = 1
+CURRENT_STATE_SCHEMA_VERSION = 2
 _BACKUP_COUNT = 3
 _ENVELOPE_MARKER_KEYS = frozenset({"schema_version", "symbols"})
 
@@ -43,8 +45,18 @@ def _migrate_v0_to_v1(symbols: dict[str, dict[str, Any]]) -> dict[str, dict[str,
     return {str(k): (default_symbol_state() | v) for k, v in symbols.items() if isinstance(v, dict)}
 
 
+def _migrate_v1_to_v2(symbols: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Upgrade v1 symbol states to v2 with persistent close_plan support."""
+    return {
+        str(k): migrate_symbol_state_v1_to_v2(default_symbol_state() | v)
+        for k, v in symbols.items()
+        if isinstance(v, dict)
+    }
+
+
 _MIGRATIONS: dict[int, MigrationFn] = {
     0: _migrate_v0_to_v1,
+    1: _migrate_v1_to_v2,
 }
 
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -95,6 +107,7 @@ def default_symbol_state() -> dict[str, Any]:
         "daily_orders_date": None,
         "daily_orders_count": 0,
         "position_cycle_id": None,
+        "close_plan": None,
         "startup_inferred_day": None,
     }
 

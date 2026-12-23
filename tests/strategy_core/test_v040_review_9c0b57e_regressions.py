@@ -224,7 +224,7 @@ class V040Review9c0b57eRegressionTests(unittest.TestCase):
         self._step(T + timedelta(seconds=4))
         self.assertEqual([i.quantity for i in self.b.submitted_intents], [14])
 
-    def test_03b_genuine_residual_on_next_independent_snapshot_still_converges(self) -> None:
+    def test_03b_stale_residual_repeat_without_new_evidence_stays_held(self) -> None:
         self._start(14)
         self._step(T, _quote(T))
         old = self.b.get_positions()[0]
@@ -232,11 +232,29 @@ class V040Review9c0b57eRegressionTests(unittest.TestCase):
         residual = replace(old, total_qty=3, today_qty=3, available_qty=3, today_available_qty=3)
         bad = replace(self.b.get_account(), positions=[residual])
         with patch.object(self.b, "get_account", return_value=bad):
-            self._step(T + timedelta(seconds=2), _quote(T + timedelta(seconds=2)))
+            reasons1 = self._step(T + timedelta(seconds=2), _quote(T + timedelta(seconds=2)))
+        self.assertEqual(reasons1, ["HOLD_CLOSE_RESIDUAL_CONFLICT"])
         self.assertEqual([i.quantity for i in self.b.submitted_intents], [14])
-        # Next independent snapshot (no conflicting terminal close event) still shows 3 lots -> converges.
-        clean_excess = replace(self.b.get_account(), positions=[residual])
-        with patch.object(self.b, "get_account", return_value=clean_excess):
+        # Repeated stale 2410 residual (never aligned to 0, no new open trade) must stay held, not over-close.
+        repeated_stale = replace(self.b.get_account(), positions=[residual])
+        with patch.object(self.b, "get_account", return_value=repeated_stale):
+            reasons2 = self._step(T + timedelta(seconds=8))
+        self.assertEqual(reasons2, ["HOLD_CLOSE_RESIDUAL_CONFLICT"])
+        self.assertEqual([i.quantity for i in self.b.submitted_intents], [14])
+
+    def test_03c_verified_new_position_after_alignment_converges_net_excess(self) -> None:
+        self._start(14)
+        self._step(T, _quote(T))
+        old = self.b.get_positions()[0]
+        self.b.fill_order(self.b.get_orders()[0].order_id, fill_price="20085")
+        residual = replace(old, total_qty=3, today_qty=3, available_qty=3, today_available_qty=3)
+        # First observe alignment to 0 (full close confirmed reflected on 2410), then a genuine new 3-lot position appears.
+        aligned_empty = replace(self.b.get_account(), positions=[])
+        with patch.object(self.b, "get_account", return_value=aligned_empty):
+            self._step(T + timedelta(seconds=2))
+        self.assertIsNone(self.s.get("close_plan"))
+        genuine_new = replace(self.b.get_account(), positions=[residual])
+        with patch.object(self.b, "get_account", return_value=genuine_new):
             reasons = self._step(T + timedelta(seconds=8))
         self.assertEqual(reasons, ["CONVERGE_EXCESS_POS"])
         self.assertEqual([i.quantity for i in self.b.submitted_intents], [14, 3])

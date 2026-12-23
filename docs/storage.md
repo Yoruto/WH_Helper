@@ -48,7 +48,7 @@
 ## 4. `StateStore` 单写者原子持久化与单实例锁
 
 - `strategy_core` 是策略状态的唯一写入者，通过带 `fsync` 的临时文件 + 滚动 `.bak`（最多 3 份）+ 原子 `replace` 更新 `state.json`，并内置进程内路径级写入串行锁。
-- 状态文件采用带 `schema_version`（当前版本 `1`）与 `updated_at` 的信封格式，自动兼容并幂等迁移旧版 v0 裸 dict 格式；遇 JSON 损坏或高于当前支持版本时抛出 `StateStoreError`（fail-closed，附带可用 `.bak` 提示），**严禁静默返回空 dict 或自动覆写主文件**。
+- 状态文件采用带 `schema_version`（当前版本 `2`，在 `v1` 基础上新增持久化 `close_plan` 减仓计划与子单进度）与 `updated_at` 的信封格式，自动兼容并幂等迁移旧版 `v0` / `v1` 格式（若旧状态缺失原始减仓基准且存在历史减仓痕迹，自动标为 `RECONCILING` 优先只读核对，绝不盲猜基准或重发）；遇 JSON 损坏或高于当前支持版本时抛出 `StateStoreError`（fail-closed，附带可用 `.bak` 提示），**严禁静默返回空 dict 或自动覆写主文件**。
 - `InstanceLock`（Windows 命名互斥体 `CreateMutexW`，锚定 `app_root + state_file`）防止双开争抢同一 WH6 终端或状态文件，同时允许隔离的 `mock` 与 `wh6` 并行诊断；`--ctp-worker`、`--verify-runtime`、`--smoke-test` 与 `--init-config` 不受该锁阻塞。
 - `resolve_bridge_state_path()` 强制将 `mock` 模式的默认 WH6 路径隔离到 `.local/mock-bridge/state.json`，防止离线测试或诊断污染真实模拟盘状态。
 - 正常使用与故障恢复**禁止要求用户手动编辑 `state.json`**；历史 `pending_order` 由启动和运行期的自动协调逻辑处理。

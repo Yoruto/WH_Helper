@@ -89,8 +89,16 @@ from strategy_core.state import (
     apply_order_fill_to_state,
     apply_startup_trade_inference,
     default_symbol_state,
+    ensure_or_tighten_close_plan,
+    evaluate_close_decision,
+    evaluate_excess_convergence,
+    get_active_close_plan,
+    plan_effective_remaining,
+    plan_matches_position,
     reconcile_symbol_state,
+    record_close_child_progress,
     record_fill_from_order,
+    record_verified_new_open_evidence,
 )
 from strategy_core.state.reconcile import (
     active_close_reserved_qty,
@@ -786,13 +794,53 @@ def run_once(
                         int(raw_filled) if raw_filled is not None else 0,
                         pre_cancel_acct_filled,
                     )
+                    orig_qty = int(pending.get("original_qty") or pending.get("quantity") or pending.get("qty") or 0)
                     if res.status == OrderStatus.FILLED and partial_qty <= 0:
-                        partial_qty = int(
-                            pending.get("original_qty") or pending.get("quantity") or pending.get("qty") or 0
+                        partial_qty = orig_qty
+                    p_eff = str(pending.get("effect") or "OPEN").upper()
+                    p_dir = str(pending.get("direction") or "LONG").upper()
+                    p_cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip() or None
+                    if p_eff == "REDUCE":
+                        if get_active_close_plan(state) is None:
+                            cur_pos_boot = state.get("position")
+                            if (
+                                isinstance(cur_pos_boot, dict)
+                                and str(cur_pos_boot.get("direction") or "").upper() == p_dir
+                                and cur_pos_boot.get("exit_target") is not None
+                            ):
+                                boot_base = pending.get("base_position_qty")
+                                if boot_base is None:
+                                    boot_base = position_actual_qty(cur_pos_boot)
+                                ensure_or_tighten_close_plan(
+                                    state,
+                                    direction=p_dir,
+                                    target_qty=int(cur_pos_boot["exit_target"]),
+                                    reason="EXIT_RETRY",
+                                    observed_pos_qty=int(boot_base) if boot_base is not None else None,
+                                    cycle_id=state.get("position_cycle_id"),
+                                )
+                        filled_known_cancel = (
+                            raw_filled is not None
+                            or (acct_order is not None and bool(getattr(acct_order, "filled_quantity_known", True)))
+                            or res.status == OrderStatus.FILLED
+                            or partial_qty > 0
                         )
+                        _delta_c, cp_warns = record_close_child_progress(
+                            state,
+                            direction=p_dir,
+                            child_order_id=p_cid,
+                            order_id=order_id or None,
+                            trading_day=str(pending.get("trading_day") or session.trading_day),
+                            observed_filled=partial_qty,
+                            original_qty=orig_qty,
+                            terminal=True,
+                            terminal_status=res.status.value,
+                            filled_known=filled_known_cancel,
+                            plan_id=pending.get("plan_id"),
+                            dispatch_pos_qty=pending.get("base_position_qty"),
+                        )
+                        reconcile_warnings.extend(cp_warns)
                     if partial_qty > 0:
-                        p_eff = str(pending.get("effect") or "OPEN").upper()
-                        p_dir = str(pending.get("direction") or "LONG").upper()
                         p_side = (
                             ("BUY" if p_dir == "LONG" else "SELL")
                             if p_eff == "OPEN"
@@ -818,25 +866,31 @@ def run_once(
                             is_night=is_night,
                             update_position=open_needs_pos,
                             order_id=order_id or None,
+                            cumulative_filled_qty=partial_qty,
                         )
-                        if not already_recorded and not open_needs_pos:
+                        if p_eff == "OPEN":
+                            record_verified_new_open_evidence(state, direction=p_dir, qty=partial_qty)
+                            if not already_recorded and not open_needs_pos:
+                                cur_pos = state.get("position")
+                                if isinstance(cur_pos, dict):
+                                    normalize_position_quantities(cur_pos)
+                                if cur_pos is not None and cur_pos.get("direction") == p_dir:
+                                    new_actual = max(position_actual_qty(cur_pos), partial_qty)
+                                    cur_pos["actual_qty"] = new_actual
+                                    cur_pos["target_max_qty"] = max(position_target_max_qty(cur_pos), partial_qty)
+                    if p_eff == "REDUCE":
+                        plan_now = get_active_close_plan(state)
+                        if (
+                            plan_now is not None
+                            and plan_matches_position(plan_now, direction=p_dir)
+                            and plan_effective_remaining(plan_now) == 0
+                            and int(plan_now.get("target_qty") or 0) == 0
+                        ):
                             cur_pos = state.get("position")
-                            if isinstance(cur_pos, dict):
-                                normalize_position_quantities(cur_pos)
-                            if p_eff == "OPEN" and cur_pos is not None and cur_pos.get("direction") == p_dir:
-                                new_actual = max(position_actual_qty(cur_pos), partial_qty)
-                                cur_pos["actual_qty"] = new_actual
-                                cur_pos["target_max_qty"] = max(position_target_max_qty(cur_pos), partial_qty)
-                            elif p_eff == "REDUCE" and cur_pos is not None and cur_pos.get("direction") == p_dir:
-                                unapplied_reduce = max(0, partial_qty - pre_cancel_acct_filled)
-                                if unapplied_reduce > 0:
-                                    remaining = position_actual_qty(cur_pos) - unapplied_reduce
-                                    if remaining <= 0:
-                                        state["position"] = None
-                                        state["position_cycle_id"] = None
-                                    else:
-                                        cur_pos["actual_qty"] = remaining
-                                        cur_pos["target_max_qty"] = min(position_target_max_qty(cur_pos), remaining)
+                            if isinstance(cur_pos, dict) and cur_pos.get("direction") == p_dir:
+                                state["position"] = None
+                                state["position_cycle_id"] = None
+                                state["last_open_target"] = None
                     state["pending_order"] = None
                 else:
                     raw_filled = raw_cancel.get("filled_quantity")
@@ -904,9 +958,23 @@ def run_once(
 
     exit_now_ts = wall_dt.timestamp()
     reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
+    suspect_pos_warn = next((w for w in reconcile_warnings if w.startswith("POSITIONS_SUSPECT_")), None)
+
+    def _observed_pos_qty_for_dir(direction: str) -> int | None:
+        if not is_positions_complete(account) or suspect_pos_warn is not None or account.positions is None:
+            return None
+        norm_t = target_contract.strip().upper()
+        exp_d = direction.strip().upper()
+        matched_rows = [
+            p
+            for p in account.positions
+            if p.contract.strip().upper() == norm_t and p.direction.strip().upper() == exp_d
+        ]
+        if len(matched_rows) != 1:
+            return None
+        return max(0, int(matched_rows[0].total_qty))
 
     if state.get("position") is not None:
-        suspect_pos_warn = next((w for w in reconcile_warnings if w.startswith("POSITIONS_SUSPECT_")), None)
         pos_absent_confirming = int(state.get("pos_absent_confirm_count") or 0) > 0
         hold_close_reason: str | None = None
         if suspect_pos_warn is not None:
@@ -936,11 +1004,21 @@ def run_once(
             wall_dt,
             close_before_seconds=close_before,
         ):
+            if not getattr(bridge, "dry_run", False):
+                sched_plan = ensure_or_tighten_close_plan(
+                    state,
+                    direction=prev_pos["direction"],
+                    target_qty=0,
+                    reason="SCHEDULED_CLOSE",
+                    observed_pos_qty=_observed_pos_qty_for_dir(prev_pos["direction"]),
+                    cycle_id=state.get("position_cycle_id"),
+                )
+            else:
+                sched_plan = get_active_close_plan(state)
             if hold_close_reason is not None:
                 if not getattr(bridge, "dry_run", False):
                     prev_pos["exit_target"] = 0
                 return _hold_close_outcome(prev_pos.get("exit_target"))
-            close_lots = position_actual_qty(prev_pos)
             if exit_now_ts < reduce_cd_until:
                 return {
                     "decision": {
@@ -972,12 +1050,40 @@ def run_once(
                         movement = -movement
                     state["net_loss"] = decimal_text(Decimal(str(state.get("net_loss") or "0")) - movement)
                     state["stop_streak"] = int(state.get("stop_streak") or 0) + 1 if movement < 0 else 0
-            if close_lots > 0:
+            if getattr(bridge, "dry_run", False) and sched_plan is None:
+                sched_gross = position_actual_qty(prev_pos)
+                sched_limit = sched_gross
+                sched_obs = _observed_pos_qty_for_dir(prev_pos["direction"])
+                sched_plan_id = None
+                sched_may_dispatch = sched_gross > 0
+                sched_verdict = "READY" if sched_may_dispatch else "TARGET_SATISFIED"
+            else:
+                sched_decision = evaluate_close_decision(
+                    state,
+                    contract_id=target_contract,
+                    direction=prev_pos["direction"],
+                    trading_day=session.trading_day,
+                    account=account,
+                    execution_allowed=True,
+                    now_ts=exit_now_ts,
+                    positions_suspect_reason=suspect_pos_warn,
+                    pos_absent_confirming=pos_absent_confirming,
+                )
+                sched_gross = sched_decision.gross_qty
+                sched_limit = sched_decision.limit_qty
+                sched_obs = sched_decision.observed_pos
+                sched_plan_id = sched_plan.get("plan_id") if isinstance(sched_plan, dict) else None
+                sched_may_dispatch = sched_decision.may_dispatch
+                sched_verdict = sched_decision.reason
+            if sched_may_dispatch and sched_limit > 0:
                 intents, close_res = _dispatch_close(
                     state=state,
                     contract_id=target_contract,
                     direction=prev_pos["direction"],
-                    close_lots=close_lots,
+                    close_lots=sched_gross,
+                    max_new_lots=sched_limit,
+                    plan_id=sched_plan_id,
+                    dispatch_pos_qty=sched_obs,
                     trading_day=session.trading_day,
                     account=account,
                     tick=tick,
@@ -996,6 +1102,25 @@ def run_once(
                     "intents": intents,
                     "warnings": reconcile_warnings,
                 }, close_res
+            if sched_verdict in {
+                "HOLD_CLOSE_CONFLICT",
+                "HOLD_CLOSE_PLAN_UNALIGNED",
+                "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                "HOLD_NO_AVAILABLE_QTY",
+            }:
+                return {
+                    "decision": {
+                        "reason": sched_verdict,
+                        "remaining": 0,
+                        "warnings": reconcile_warnings,
+                    }
+                }, None
+            return {
+                "decision": {"reason": "SCHEDULED_CLOSE", "remaining": 0},
+                "intent": None,
+                "intents": [],
+                "warnings": reconcile_warnings,
+            }, None
 
         if eff_check_execution_allowed is not None:
             allowed, deny_reason = eff_check_execution_allowed()
@@ -1008,14 +1133,23 @@ def run_once(
                     }
                 }, None
 
-        prev_actual_qty = position_actual_qty(prev_pos)
-        prev_target = (
-            prev_actual_qty if prev_pos.get("exit_target") is None else min(prev_actual_qty, prev_pos["exit_target"])
+        cur_plan_for_protect = get_active_close_plan(state)
+        eff_qty_for_protect = (
+            plan_effective_remaining(cur_plan_for_protect)
+            if cur_plan_for_protect is not None
+            and plan_matches_position(cur_plan_for_protect, direction=prev_pos["direction"])
+            else None
         )
         if is_invalid_quote:
             updated_pos, events = prev_pos, []
         else:
-            updated_pos, events = protect(prev_pos, tick, eff_settings, eff_spec)
+            updated_pos, events = protect(
+                prev_pos,
+                tick,
+                eff_settings,
+                eff_spec,
+                effective_qty=eff_qty_for_protect,
+            )
             state["position"] = updated_pos
         selected_exit = _apply_protect_event_side_effects(
             state=state,
@@ -1030,38 +1164,57 @@ def run_once(
             calendar=calendar,
         )
         if selected_exit is not None:
-            remaining = selected_exit["remaining"]
-            close_lots = (
-                position_actual_qty(updated_pos) if remaining == 0 else max(0, int(prev_target) - int(remaining))
+            remaining = int(selected_exit["remaining"])
+            exit_plan = ensure_or_tighten_close_plan(
+                state,
+                direction=updated_pos["direction"],
+                target_qty=remaining,
+                reason=str(selected_exit.get("reason") or "PROTECT_EXIT"),
+                observed_pos_qty=_observed_pos_qty_for_dir(updated_pos["direction"]),
+                cycle_id=state.get("position_cycle_id"),
             )
-            if close_lots > 0:
-                if exit_now_ts < reduce_cd_until:
+            if exit_now_ts < reduce_cd_until:
+                return {
+                    "decision": {
+                        "reason": "EXIT_TTL_COOLDOWN",
+                        "blocked_action": selected_exit.get("reason"),
+                        "remaining": remaining,
+                        "cooldown_until": reduce_cd_until,
+                    },
+                    "warnings": reconcile_warnings,
+                }, None
+            if eff_check_execution_allowed is not None:
+                allowed, deny_reason = eff_check_execution_allowed()
+                if not allowed:
                     return {
                         "decision": {
-                            "reason": "EXIT_TTL_COOLDOWN",
+                            "reason": f"EXECUTION_STOPPED:{deny_reason}",
                             "blocked_action": selected_exit.get("reason"),
-                            "remaining": int(remaining),
-                            "cooldown_until": reduce_cd_until,
-                        },
-                        "warnings": reconcile_warnings,
+                            "warnings": reconcile_warnings,
+                        }
                     }, None
-                if eff_check_execution_allowed is not None:
-                    allowed, deny_reason = eff_check_execution_allowed()
-                    if not allowed:
-                        return {
-                            "decision": {
-                                "reason": f"EXECUTION_STOPPED:{deny_reason}",
-                                "blocked_action": selected_exit.get("reason"),
-                                "warnings": reconcile_warnings,
-                            }
-                        }, None
-                if hold_close_reason is not None:
-                    return _hold_close_outcome(updated_pos.get("exit_target"))
+            if hold_close_reason is not None:
+                return _hold_close_outcome(updated_pos.get("exit_target"))
+            exit_decision = evaluate_close_decision(
+                state,
+                contract_id=target_contract,
+                direction=updated_pos["direction"],
+                trading_day=session.trading_day,
+                account=account,
+                execution_allowed=True,
+                now_ts=exit_now_ts,
+                positions_suspect_reason=suspect_pos_warn,
+                pos_absent_confirming=pos_absent_confirming,
+            )
+            if exit_decision.may_dispatch and exit_decision.limit_qty > 0:
                 intents, close_res = _dispatch_close(
                     state=state,
                     contract_id=target_contract,
                     direction=updated_pos["direction"],
-                    close_lots=close_lots,
+                    close_lots=exit_decision.gross_qty,
+                    max_new_lots=exit_decision.limit_qty,
+                    plan_id=exit_plan.get("plan_id"),
+                    dispatch_pos_qty=exit_decision.observed_pos,
                     trading_day=session.trading_day,
                     account=account,
                     tick=tick,
@@ -1080,180 +1233,188 @@ def run_once(
                     "intents": intents,
                     "warnings": reconcile_warnings,
                 }, close_res
-        elif updated_pos.get("exit_target") is not None and position_actual_qty(updated_pos) > int(
-            updated_pos["exit_target"]
-        ):
-            retry_cooldown = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
-            last_retry = float(state.get("last_exit_retry_at") or 0.0)
-            now_ts = exit_now_ts
-            if now_ts < reduce_cd_until:
+            if exit_decision.reason in {
+                "HOLD_CLOSE_CONFLICT",
+                "HOLD_CLOSE_PLAN_UNALIGNED",
+                "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                "HOLD_NO_AVAILABLE_QTY",
+                "HOLD_ORDERS_UNAVAILABLE",
+                "HOLD_ACCOUNT_STALE",
+            }:
                 return {
                     "decision": {
-                        "reason": "EXIT_RETRY_TTL_COOLDOWN",
-                        "remaining": int(updated_pos["exit_target"]),
-                        "cooldown_until": reduce_cd_until,
-                    },
-                    "warnings": reconcile_warnings,
+                        "reason": exit_decision.reason,
+                        "remaining": remaining,
+                        "diagnostics": exit_decision.diagnostics,
+                        "warnings": reconcile_warnings,
+                    }
                 }, None
-            if retry_cooldown > 0 and (now_ts - last_retry) < retry_cooldown:
-                return {
-                    "decision": {
-                        "reason": "EXIT_RETRY_COOLDOWN",
-                        "remaining": int(updated_pos["exit_target"]),
-                    },
-                    "warnings": reconcile_warnings,
-                }, None
-            if eff_check_execution_allowed is not None:
-                allowed, deny_reason = eff_check_execution_allowed()
-                if not allowed:
+        elif updated_pos.get("exit_target") is not None:
+            retry_target = int(updated_pos["exit_target"])
+            retry_plan = ensure_or_tighten_close_plan(
+                state,
+                direction=updated_pos["direction"],
+                target_qty=retry_target,
+                reason="EXIT_RETRY",
+                observed_pos_qty=_observed_pos_qty_for_dir(updated_pos["direction"]),
+                cycle_id=state.get("position_cycle_id"),
+            )
+            retry_decision = evaluate_close_decision(
+                state,
+                contract_id=target_contract,
+                direction=updated_pos["direction"],
+                trading_day=session.trading_day,
+                account=account,
+                execution_allowed=True,
+                now_ts=exit_now_ts,
+                positions_suspect_reason=suspect_pos_warn,
+                pos_absent_confirming=pos_absent_confirming,
+            )
+            if retry_decision.gross_qty > 0 or retry_decision.reason in {
+                "HOLD_TTL_COOLDOWN",
+                "HOLD_POSITIONS_SUSPECT",
+                "HOLD_POS_ABSENT_CONFIRMING",
+                "HOLD_ACCOUNT_STALE",
+                "HOLD_ORDERS_UNAVAILABLE",
+                "HOLD_CLOSE_CONFLICT",
+            }:
+                retry_cooldown = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
+                last_retry = float(state.get("last_exit_retry_at") or 0.0)
+                now_ts = exit_now_ts
+                if now_ts < reduce_cd_until:
                     return {
                         "decision": {
-                            "reason": f"EXECUTION_STOPPED:{deny_reason}",
-                            "blocked_action": "EXIT_RETRY",
+                            "reason": "EXIT_RETRY_TTL_COOLDOWN",
+                            "remaining": retry_target,
+                            "cooldown_until": reduce_cd_until,
+                        },
+                        "warnings": reconcile_warnings,
+                    }, None
+                if retry_cooldown > 0 and (now_ts - last_retry) < retry_cooldown and retry_decision.gross_qty > 0:
+                    return {
+                        "decision": {
+                            "reason": "EXIT_RETRY_COOLDOWN",
+                            "remaining": retry_target,
+                        },
+                        "warnings": reconcile_warnings,
+                    }, None
+                if eff_check_execution_allowed is not None:
+                    allowed, deny_reason = eff_check_execution_allowed()
+                    if not allowed:
+                        return {
+                            "decision": {
+                                "reason": f"EXECUTION_STOPPED:{deny_reason}",
+                                "blocked_action": "EXIT_RETRY",
+                                "warnings": reconcile_warnings,
+                            }
+                        }, None
+                if hold_close_reason is not None:
+                    return _hold_close_outcome(updated_pos.get("exit_target"))
+                if retry_decision.reason in {"HOLD_CLOSE_CONFLICT", "HOLD_ORDERS_UNAVAILABLE"}:
+                    return {
+                        "decision": {
+                            "reason": retry_decision.reason,
+                            "remaining": retry_target,
+                            "diagnostics": retry_decision.diagnostics,
                             "warnings": reconcile_warnings,
                         }
                     }, None
-            if hold_close_reason is not None:
-                return _hold_close_outcome(updated_pos.get("exit_target"))
-            close_lots = position_actual_qty(updated_pos) - int(updated_pos["exit_target"])
-            intents, close_res = _dispatch_close(
-                state=state,
+                if retry_decision.may_dispatch and retry_decision.limit_qty > 0:
+                    intents, close_res = _dispatch_close(
+                        state=state,
+                        contract_id=target_contract,
+                        direction=updated_pos["direction"],
+                        close_lots=retry_decision.gross_qty,
+                        max_new_lots=retry_decision.limit_qty,
+                        plan_id=retry_plan.get("plan_id"),
+                        dispatch_pos_qty=retry_decision.observed_pos,
+                        trading_day=session.trading_day,
+                        account=account,
+                        tick=tick,
+                        bridge=bridge,
+                        urgent=True,
+                        store=store,
+                        all_states=all_states,
+                        check_execution_allowed=close_exec_check,
+                        now_ts=exit_now_ts,
+                    )
+                    if (intents or close_res is not None) and not getattr(bridge, "dry_run", False):
+                        state["last_exit_retry_at"] = now_ts
+                    if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
+                        reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
+                    return {
+                        "decision": {
+                            "reason": "EXIT_RETRY"
+                            if (intents or close_res is not None)
+                            else "EXIT_RETRY_WAITING_AVAILABLE",
+                            "remaining": retry_target,
+                        },
+                        "intent": intents[-1] if intents else None,
+                        "intents": intents,
+                        "warnings": reconcile_warnings,
+                    }, close_res
+                if retry_decision.gross_qty > 0:
+                    return {
+                        "decision": {
+                            "reason": "EXIT_RETRY_WAITING_AVAILABLE",
+                            "remaining": retry_target,
+                            "diagnostics": retry_decision.diagnostics,
+                        },
+                        "warnings": reconcile_warnings,
+                    }, None
+
+        if allow_convergence and is_positions_complete(account) and is_orders_complete(account):
+            can_converge = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
+            conv_decision = evaluate_excess_convergence(
+                state,
                 contract_id=target_contract,
-                direction=updated_pos["direction"],
-                close_lots=close_lots,
                 trading_day=session.trading_day,
                 account=account,
-                tick=tick,
-                bridge=bridge,
-                urgent=True,
-                store=store,
-                all_states=all_states,
-                check_execution_allowed=close_exec_check,
+                execution_allowed=can_converge,
+                has_active_open_orders=bool(active_open_orders_for_contract(account, target_contract)),
                 now_ts=exit_now_ts,
+                last_converge_retry_at=float(state.get("last_converge_retry_at") or 0.0),
+                retry_cooldown_seconds=float(eff_settings.get("exit_retry_cooldown_seconds", 5.0)),
+                same_dir_confirm_count=int(state.get("same_dir_excess_confirm_count") or 0),
+                positions_suspect_reason=suspect_pos_warn,
             )
-            if (intents or close_res is not None) and not getattr(bridge, "dry_run", False):
-                state["last_exit_retry_at"] = now_ts
-            if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
-                reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
-            return {
-                "decision": {
-                    "reason": "EXIT_RETRY" if (intents or close_res is not None) else "EXIT_RETRY_WAITING_AVAILABLE",
-                    "remaining": int(updated_pos["exit_target"]),
-                },
-                "intent": intents[-1] if intents else None,
-                "intents": intents,
-                "warnings": reconcile_warnings,
-            }, close_res
-        elif allow_convergence and is_positions_complete(account) and is_orders_complete(account):
-            assert account.positions is not None
-            can_converge = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
-            if can_converge:
-                norm_target = target_contract.strip().upper()
-                opp_pos = next(
-                    (
-                        p
-                        for p in account.positions
-                        if p.contract.strip().upper() == norm_target
-                        and int(p.total_qty) > 0
-                        and p.direction != updated_pos["direction"]
-                    ),
-                    None,
+            if conv_decision.may_converge and conv_decision.direction is not None and conv_decision.limit_qty > 0:
+                if not getattr(bridge, "dry_run", False):
+                    state["last_converge_retry_at"] = exit_now_ts
+                    if conv_decision.excess_kind == "SAME_DIR":
+                        state["same_dir_excess_confirm_count"] = 0
+                conv_intents, conv_res = _dispatch_close(
+                    state=state,
+                    contract_id=target_contract,
+                    direction=conv_decision.direction,
+                    close_lots=conv_decision.gross_qty,
+                    max_new_lots=conv_decision.limit_qty,
+                    plan_id=None,
+                    trading_day=session.trading_day,
+                    account=account,
+                    tick=tick,
+                    bridge=bridge,
+                    urgent=True,
+                    store=store,
+                    all_states=all_states,
+                    check_execution_allowed=close_exec_check,
+                    now_ts=exit_now_ts,
                 )
-                if opp_pos is not None:
-                    gross_lots = int(opp_pos.total_qty)
-                    reserved = active_close_reserved_qty(account, target_contract, opp_pos.direction)
-                    uncovered_lots = max(0, gross_lots - reserved)
-                    now_ts = exit_now_ts
-                    last_conv = float(state.get("last_converge_retry_at") or 0.0)
-                    conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
-                    if (
-                        uncovered_lots > 0
-                        and now_ts >= reduce_cd_until
-                        and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd)
-                    ):
-                        if not getattr(bridge, "dry_run", False):
-                            state["last_converge_retry_at"] = now_ts
-                        conv_intents, conv_res = _dispatch_close(
-                            state=state,
-                            contract_id=target_contract,
-                            direction=opp_pos.direction,
-                            close_lots=gross_lots,
-                            trading_day=session.trading_day,
-                            account=account,
-                            tick=tick,
-                            bridge=bridge,
-                            urgent=True,
-                            store=store,
-                            all_states=all_states,
-                            check_execution_allowed=close_exec_check,
-                            now_ts=exit_now_ts,
-                        )
-                        if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
-                            reconcile_warnings.append(
-                                f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}"
-                            )
-                        return {
-                            "decision": {
-                                "reason": "CONVERGE_EXCESS_POS",
-                                "direction": opp_pos.direction,
-                                "lots": uncovered_lots,
-                            },
-                            "intent": conv_intents[-1] if conv_intents else None,
-                            "intents": conv_intents,
-                            "warnings": reconcile_warnings,
-                        }, conv_res
-                # M3: Automated same-direction excess convergence (requires NO active OPEN order
-                # and 2 consecutive complete snapshots confirming actual_qty > target_max_qty).
-                excess_same_dir = max(0, position_actual_qty(updated_pos) - position_target_max_qty(updated_pos))
-                confirm_count = int(state.get("same_dir_excess_confirm_count") or 0)
-                if (
-                    excess_same_dir > 0
-                    and confirm_count >= 2
-                    and not active_open_orders_for_contract(account, target_contract)
-                ):
-                    reserved_same = active_close_reserved_qty(account, target_contract, updated_pos["direction"])
-                    uncovered_same = max(0, excess_same_dir - reserved_same)
-                    now_ts = exit_now_ts
-                    last_conv = float(state.get("last_converge_retry_at") or 0.0)
-                    conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
-                    if (
-                        uncovered_same > 0
-                        and now_ts >= reduce_cd_until
-                        and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd)
-                    ):
-                        if not getattr(bridge, "dry_run", False):
-                            state["last_converge_retry_at"] = now_ts
-                            state["same_dir_excess_confirm_count"] = 0
-                        conv_intents, conv_res = _dispatch_close(
-                            state=state,
-                            contract_id=target_contract,
-                            direction=updated_pos["direction"],
-                            close_lots=excess_same_dir,
-                            trading_day=session.trading_day,
-                            account=account,
-                            tick=tick,
-                            bridge=bridge,
-                            urgent=True,
-                            store=store,
-                            all_states=all_states,
-                            check_execution_allowed=close_exec_check,
-                            now_ts=exit_now_ts,
-                        )
-                        if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
-                            reconcile_warnings.append(
-                                f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}"
-                            )
-                        return {
-                            "decision": {
-                                "reason": "CONVERGE_EXCESS_POS",
-                                "direction": updated_pos["direction"],
-                                "lots": uncovered_same,
-                                "excess_kind": "SAME_DIR",
-                            },
-                            "intent": conv_intents[-1] if conv_intents else None,
-                            "intents": conv_intents,
-                            "warnings": reconcile_warnings,
-                        }, conv_res
+                if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
+                    reconcile_warnings.append(f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}")
+                dec_payload: dict[str, Any] = {
+                    "reason": "CONVERGE_EXCESS_POS",
+                    "direction": conv_decision.direction,
+                    "lots": conv_decision.limit_qty,
+                }
+                if conv_decision.excess_kind == "SAME_DIR":
+                    dec_payload["excess_kind"] = "SAME_DIR"
+                return {
+                    "decision": dec_payload,
+                    "intent": conv_intents[-1] if conv_intents else None,
+                    "intents": conv_intents,
+                    "warnings": reconcile_warnings,
+                }, conv_res
         if hold_close_reason in {"HOLD_POSITIONS_SUSPECT", "HOLD_POS_ABSENT_CONFIRMING"}:
             return _hold_close_outcome(updated_pos.get("exit_target"))
         return {
@@ -1265,79 +1426,73 @@ def run_once(
         }, None
 
     if allow_convergence and is_positions_complete(account) and is_orders_complete(account):
-        if any(w.startswith("CLOSE_RESIDUAL_POS_CONFLICT:") for w in reconcile_warnings):
+        can_converge = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
+        last_drift_mono = state.get("last_drift_no_pos_mono")
+        post_drift_elapsed = (time.monotonic() - float(last_drift_mono)) if last_drift_mono is not None else None
+        conv_flat = evaluate_excess_convergence(
+            state,
+            contract_id=target_contract,
+            trading_day=session.trading_day,
+            account=account,
+            execution_allowed=can_converge,
+            now_ts=exit_now_ts,
+            last_converge_retry_at=float(state.get("last_converge_retry_at") or 0.0),
+            retry_cooldown_seconds=float(eff_settings.get("exit_retry_cooldown_seconds", 5.0)),
+            post_drift_elapsed_seconds=post_drift_elapsed,
+            post_drift_confirm_count=int(state.get("post_drift_untracked_confirm_count") or 0),
+            positions_suspect_reason=suspect_pos_warn,
+        )
+        if conv_flat.reason in {"HOLD_CLOSE_RESIDUAL_CONFLICT", "HOLD_CLOSE_CONFLICT"} or any(
+            w.startswith("CLOSE_RESIDUAL_POS_CONFLICT:") for w in reconcile_warnings
+        ):
             return {
                 "decision": {
-                    "reason": "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                    "reason": "HOLD_CLOSE_RESIDUAL_CONFLICT"
+                    if conv_flat.reason != "HOLD_CLOSE_CONFLICT"
+                    else "HOLD_CLOSE_CONFLICT",
                     "warnings": reconcile_warnings,
                 }
             }, None
-        assert account.positions is not None
-        can_converge = eff_check_execution_allowed is None or eff_check_execution_allowed()[0]
-        if can_converge:
-            norm_target = target_contract.strip().upper()
-            expected_dir = state["position"]["direction"] if state.get("position") is not None else None
-            excess_pos = next(
-                (
-                    p
-                    for p in account.positions
-                    if p.contract.strip().upper() == norm_target
-                    and int(p.total_qty) > 0
-                    and (expected_dir is None or p.direction != expected_dir)
-                ),
-                None,
+        if conv_flat.reason == "HOLD_POST_DRIFT_UNTRACKED_CONFIRMING":
+            return {
+                "decision": {
+                    "reason": "HOLD_POST_DRIFT_UNTRACKED_CONFIRMING",
+                    "confirm_count": int(state.get("post_drift_untracked_confirm_count") or 0),
+                    "warnings": reconcile_warnings,
+                }
+            }, None
+        if conv_flat.may_converge and conv_flat.direction is not None and conv_flat.limit_qty > 0:
+            if not getattr(bridge, "dry_run", False):
+                state["last_converge_retry_at"] = exit_now_ts
+            conv_intents, conv_res = _dispatch_close(
+                state=state,
+                contract_id=target_contract,
+                direction=conv_flat.direction,
+                close_lots=conv_flat.gross_qty,
+                max_new_lots=conv_flat.limit_qty,
+                plan_id=None,
+                trading_day=session.trading_day,
+                account=account,
+                tick=tick,
+                bridge=bridge,
+                urgent=True,
+                store=store,
+                all_states=all_states,
+                check_execution_allowed=close_exec_check,
+                now_ts=exit_now_ts,
             )
-            if excess_pos is not None:
-                last_drift_mono = state.get("last_drift_no_pos_mono")
-                if last_drift_mono is not None and (time.monotonic() - float(last_drift_mono)) < 60.0:
-                    if int(state.get("post_drift_untracked_confirm_count") or 0) < 2:
-                        return {
-                            "decision": {
-                                "reason": "HOLD_POST_DRIFT_UNTRACKED_CONFIRMING",
-                                "confirm_count": int(state.get("post_drift_untracked_confirm_count") or 0),
-                                "warnings": reconcile_warnings,
-                            }
-                        }, None
-                gross_lots = int(excess_pos.total_qty)
-                reserved = active_close_reserved_qty(account, target_contract, excess_pos.direction)
-                uncovered_lots = max(0, gross_lots - reserved)
-                now_ts = exit_now_ts
-                last_conv = float(state.get("last_converge_retry_at") or 0.0)
-                conv_retry_cd = float(eff_settings.get("exit_retry_cooldown_seconds", 5.0))
-                if (
-                    uncovered_lots > 0
-                    and now_ts >= reduce_cd_until
-                    and (conv_retry_cd <= 0 or (now_ts - last_conv) >= conv_retry_cd)
-                ):
-                    if not getattr(bridge, "dry_run", False):
-                        state["last_converge_retry_at"] = now_ts
-                    conv_intents, conv_res = _dispatch_close(
-                        state=state,
-                        contract_id=target_contract,
-                        direction=excess_pos.direction,
-                        close_lots=gross_lots,
-                        trading_day=session.trading_day,
-                        account=account,
-                        tick=tick,
-                        bridge=bridge,
-                        urgent=True,
-                        store=store,
-                        all_states=all_states,
-                        check_execution_allowed=close_exec_check,
-                        now_ts=exit_now_ts,
-                    )
-                    if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
-                        reconcile_warnings.append(f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}")
-                    return {
-                        "decision": {
-                            "reason": "CONVERGE_EXCESS_POS",
-                            "direction": excess_pos.direction,
-                            "lots": uncovered_lots,
-                        },
-                        "intent": conv_intents[-1] if conv_intents else None,
-                        "intents": conv_intents,
-                        "warnings": reconcile_warnings,
-                    }, conv_res
+            if conv_res is not None and (conv_res.raw_details or {}).get("persist_save_error"):
+                reconcile_warnings.append(f"STATE_PERSIST_FAILED:{conv_res.raw_details['persist_save_error']}")
+            return {
+                "decision": {
+                    "reason": "CONVERGE_EXCESS_POS",
+                    "direction": conv_flat.direction,
+                    "lots": conv_flat.limit_qty,
+                },
+                "intent": conv_intents[-1] if conv_intents else None,
+                "intents": conv_intents,
+                "warnings": reconcile_warnings,
+            }, conv_res
 
     if not allow_entry:
         return {
@@ -2391,6 +2546,18 @@ class MultiSymbolRunner:
             if pending is not None:
                 if (time.time() - float(pending.get("submitted_at", time.time()))) >= ttl_sec or pending_reconcile_due:
                     due_contracts.append(cid)
+                    continue
+            cp = st.get("close_plan")
+            if isinstance(cp, dict) and (
+                cp.get("status") == "RECONCILING"
+                or cp.get("residual_conflict") is not None
+                or (cp.get("status") == "SATISFIED" and not cp.get("aligned_after_satisfied"))
+            ):
+                if pending_reconcile_due:
+                    due_contracts.append(cid)
+                    continue
+            if int(st.get("pos_absent_confirm_count") or 0) > 0 and pending_reconcile_due:
+                due_contracts.append(cid)
 
         # M6: Account sync is decoupled from fresh ticks via _pending_reconcile_interval.
         if not snapped_contracts and not urgent_close_contracts and not due_contracts and not pending_reconcile_due:
@@ -2456,11 +2623,19 @@ class MultiSymbolRunner:
                 ):
                     continue
                 has_excess_progress = int(st.get("same_dir_excess_confirm_count") or 0) > 0
+                has_pos_absent_progress = int(st.get("pos_absent_confirm_count") or 0) > 0
                 pending_cur = st.get("pending_order")
-                has_absent_progress = (
-                    isinstance(pending_cur, dict) and int(pending_cur.get("ttl_absent_confirm_count") or 0) > 0
+                has_absent_progress = isinstance(pending_cur, dict) and (
+                    int(pending_cur.get("ttl_absent_confirm_count") or 0) > 0
+                    or bool(pending_cur.get("identity_conflict"))
                 )
-                if has_excess_progress or has_absent_progress:
+                cp_cur = st.get("close_plan")
+                has_plan_reconciling = isinstance(cp_cur, dict) and (
+                    cp_cur.get("status") == "RECONCILING"
+                    or cp_cur.get("residual_conflict") is not None
+                    or (cp_cur.get("status") == "SATISFIED" and not cp_cur.get("aligned_after_satisfied"))
+                )
+                if has_excess_progress or has_pos_absent_progress or has_absent_progress or has_plan_reconciling:
                     due_contracts.append(cid)
         if not snapped_contracts and not urgent_close_contracts and not due_contracts:
             return []
@@ -2579,7 +2754,11 @@ class MultiSymbolRunner:
             if exec_res is not None:
                 account_dirty = True
             decision_obj = outcome.get("decision") if isinstance(outcome, dict) else None
-            if isinstance(decision_obj, dict) and decision_obj.get("reason") == "HOLD_CLOSE_RESIDUAL_CONFLICT":
+            if isinstance(decision_obj, dict) and decision_obj.get("reason") in {
+                "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                "HOLD_CLOSE_PLAN_UNALIGNED",
+                "HOLD_CLOSE_CONFLICT",
+            }:
                 account_dirty = True
                 self._last_pending_reconcile_mono = 0.0
             events.append(
@@ -2704,7 +2883,11 @@ class MultiSymbolRunner:
             if exec_res is not None:
                 account_dirty = True
             decision_obj = outcome.get("decision") if isinstance(outcome, dict) else None
-            if isinstance(decision_obj, dict) and decision_obj.get("reason") == "HOLD_CLOSE_RESIDUAL_CONFLICT":
+            if isinstance(decision_obj, dict) and decision_obj.get("reason") in {
+                "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                "HOLD_CLOSE_PLAN_UNALIGNED",
+                "HOLD_CLOSE_CONFLICT",
+            }:
                 account_dirty = True
                 self._last_pending_reconcile_mono = 0.0
             events.append(

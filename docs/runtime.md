@@ -76,9 +76,12 @@
 | 已绑定真实 `order_id` 但暂未查到 / 查询不完整 / 多候选歧义 | 保留 `pending_order` / `UNKNOWN`，持续自动查询；**不得 TTL 释放** |
 | 归档后出现迟到委托或成交 | 立即撤销 `local_ttl_expiry` 并重绑（`PENDING_LATE_REBOUND`），按增量成交幂等更新；对迟到 `OPEN` 置 `day_stop=True`（禁追开，保留止损/止盈/强平保护） |
 
-- **目标持仓 vs 事实持仓分离收敛（`CONVERGE_EXCESS_POS`）**：策略持仓显式分离 `target_max_qty`（策略允许持有上限，人工平仓后自动缩减且绝不自动补仓）与 `actual_qty`（账户事实持仓，绝不放大 `target_max_qty`；`StateStore` 加载旧状态时自动将 `owned` 迁移为 `target_max_qty` + `actual_qty`）。在策略运行（允许执行、非休盘）且持仓/委托表完整时：
-  - 反向/孤立持仓扣除活动平仓预留后自动收敛；
-  - 同方向超额持仓（`actual_qty > target_max_qty`）须无在途 `OPEN` 委托且连续 2 次完整快照确认后自动收敛（策略停止时零发单）。
+- **目标持仓 vs 事实持仓分离收敛与持久化减仓计划（`close_plan` / `CONVERGE_EXCESS_POS`）**：
+  - 涉及源码：[close_plan.py](../src/strategy_core/state/close_plan.py)、[reconcile.py](../src/strategy_core/state/reconcile.py)、[order_dispatch.py](../src/strategy_core/runtime/order_dispatch.py)、[runner.py](../src/strategy_core/runtime/runner.py)。
+  - **三表职责彻底解耦**：`2410` 持仓观察仅更新 `position.actual_qty`（严禁在任何 `REDUCE` 成交、撤单或终态分支中二次扣减 `actual_qty`）；`2411`/`2412`/同步全成/撤单回报/迟到重绑全部通过 `record_close_child_progress()` 单调推进 `close_plan.child_orders` 与 `fills`；策略退出目标通过同周期持久化 `close_plan`（固定基准 `B`、单调收紧目标 `T`、跨子单去重累计成交 `F`、核实外部缩量 `X` 及子单派发仓量上界 `E_ceil`）统一仲裁。
+  - **唯一平仓数量公式**：`E = min(max(0, B - F - X), E_ceil)`、`G = max(0, min(E, P) - T)`、`N = min(A, max(0, G - R))`（`R` 按单子单 `orig - max(prev_filled, 2411_filled, 2412_filled)` 跨本地 `pending_order`/`2411`/`expired_pending_orders` 去重）。尾盘强平、保护退出、`EXIT_RETRY` 与异常仓收敛全部经 `evaluate_close_decision()` / `evaluate_excess_convergence()` 授权；路由层传入毛需求 `G` 并硬校验 `sum(routes) <= N`（含 `close_routes` 回退路径与 WH6 `S06` 读回预检）。
+  - **全平残仓冲突与旧值回显边界**：全平刚确认（`T == 0, E == 0`）且 `2410` 从未观察到对齐（`0`）时，连续回显旧残仓保持 `HOLD_CLOSE_RESIDUAL_CONFLICT` 只读追查而不盲平；仅在独立新开仓成交或观察到对齐后再出现净增量时触发 `CONVERGE_EXCESS_POS`。
+  - **常规异常收敛**：策略持仓显式分离 `target_max_qty`（策略允许持有上限，人工平仓后自动缩减且绝不自动补仓）与 `actual_qty`（账户事实持仓，绝不放大 `target_max_qty`）。在策略运行（允许执行、非休盘）且持仓/委托表完整、无未对齐减仓冲突时，反向/孤立持仓与连续 2 次完整快照确认的同方向超额持仓（无在途 `OPEN`）扣除活动平仓预留后自动收敛（策略停止时零发单）。
 - **独立活动委托与成交同步（`ebbe2a2`）**：
   - 账户级所有活动 `OPEN` 委托（含无本地归属 `pending_order`）均计入占用与风险预留，新开仓前发现同合约活动 `OPEN` 直接阻断（`ACTIVE_OPEN_ORDER_EXISTS`）；策略运行时对受管理合约的无归属活动 `OPEN` 委托按写盘边界与次数上限自动撤单（停止或 `STATE_PERSIST_DIRTY` 时严格返回 `EXECUTION_STOPPED:*`）。
   - 部分成交 `OPEN` 在持有实际仓位时仍实时评估尾盘强平与 `protect()`；触发退出立即先撤剩余活动 `OPEN`（`PENDING_EXIT_CANCEL_OPEN`），确认终态后立即平仓。

@@ -1439,8 +1439,23 @@ class WH6Executor:
                         diagnostic_events=tuple(ctx.events),
                     )
 
-                # Capture tight S06 baseline and atomically persist SEND_POSSIBLE via Core callback
+                # Capture tight S06 baseline (plus freshly read 2410 close qty projection)
+                # and atomically persist SEND_POSSIBLE via Core callback without re-locking UI.
                 baseline = build_order_baseline(pre_submit_snap.orders)
+                if intent.action in {"SELL_CLOSE", "BUY_CLOSE"}:
+                    s06_dir = "多" if intent.action == "SELL_CLOSE" else "空"
+                    s06_rows = [
+                        r
+                        for r in pre_submit_snap.positions
+                        if (r.get("合约") or "").upper() == intent.contract.upper() and r.get("方向") == s06_dir
+                    ]
+                    if len(s06_rows) == 1:
+                        s06_total = parse_wh6_nonneg_int(s06_rows[0].get("总仓"))
+                        s06_avail = parse_wh6_nonneg_int(s06_rows[0].get("可用"))
+                        if s06_total is not None:
+                            baseline["s06_pos_total_qty"] = s06_total
+                        if s06_avail is not None:
+                            baseline["s06_pos_available_qty"] = s06_avail
                 ctx.baseline = baseline
                 if before_send_boundary is not None:
                     before_send_boundary(baseline)

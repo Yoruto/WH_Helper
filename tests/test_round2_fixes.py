@@ -727,7 +727,13 @@ class Fix01CancelFillAndProtectionTests(unittest.TestCase):
         )
         self.assertIsNone(st["pending_order"])
         self.assertIsNotNone(st["position"])
-        self.assertEqual(st["position"]["actual_qty"], 1)
+        # New contract: actual_qty reflects latest 2410 observation (still 2 on stale snapshot),
+        # while close_plan & target_max_qty record the 1-lot cancel fill so remaining E == 1.
+        self.assertEqual(st["position"]["actual_qty"], 2)
+        self.assertEqual(st["position"]["target_max_qty"], 1)
+        from strategy_core.state import plan_effective_remaining
+
+        self.assertEqual(plan_effective_remaining(st.get("close_plan")), 1)
         self.assertEqual(st["position"]["exit_target"], 0)
         self.assertTrue(any(f["effect"] == "REDUCE" and f["quantity"] == 1 for f in st["fills"]))
 

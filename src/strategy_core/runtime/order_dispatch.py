@@ -36,6 +36,16 @@ from strategy_core.runtime.context_helpers import (
 )
 from strategy_core.scheduling import TradingCalendar
 from strategy_core.state import StateStore, apply_order_fill_to_state
+from strategy_core.state.close_plan import (
+    collect_deduplicated_close_reservations,
+    get_active_close_plan,
+    plan_effective_remaining,
+    plan_matches_position,
+    record_close_child_progress,
+    record_verified_new_open_evidence,
+    register_close_child_order,
+    rollback_unsubmitted_close_child,
+)
 from strategy_core.state.reconcile import (
     is_positions_complete,
     order_remaining_qty,
@@ -179,6 +189,7 @@ def _build_pending_payload(
     baseline_unassigned_counts: dict[str, int] | None = None,
     baseline_empty_order_count: int | None = None,
     base_position_qty: int | None = None,
+    plan_id: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "child_order_id": intent.client_order_id,
@@ -219,6 +230,8 @@ def _build_pending_payload(
         payload["baseline_empty_order_count"] = max(0, int(baseline_empty_order_count))
     if base_position_qty is not None and intent.offset != "OPEN":
         payload["base_position_qty"] = max(0, int(base_position_qty))
+    if plan_id and intent.offset != "OPEN":
+        payload["plan_id"] = str(plan_id)
     if target_meta is not None:
         meta = dict(target_meta)
         if entry_kind:
@@ -244,6 +257,7 @@ def _record_order_outcome(
     entry_kind: str | None = None,
     is_night: bool = False,
     disposition: DispatchDisposition | None = None,
+    plan_id: str | None = None,
 ) -> None:
     raw = res.raw_details or {}
     err_code = str(raw.get("error_code") or "")
@@ -252,9 +266,16 @@ def _record_order_outcome(
     same_staged_pending = (
         isinstance(existing_pending, dict) and existing_pending.get("client_order_id") == intent.client_order_id
     )
+    eff_plan_id = plan_id or (
+        str(existing_pending.get("plan_id"))
+        if same_staged_pending and isinstance(existing_pending, dict) and existing_pending.get("plan_id")
+        else None
+    )
     if eff_disp == DispatchDisposition.DRY_RUN:
         if same_staged_pending:
             state["pending_order"] = None
+        if intent.offset != "OPEN":
+            rollback_unsubmitted_close_child(state, intent.client_order_id)
         return
 
     baseline_ids: list[str] | None = None
@@ -316,19 +337,65 @@ def _record_order_outcome(
             if entry_kind:
                 meta["entry_kind"] = entry_kind
             state["last_open_target"] = meta
-        apply_order_fill_to_state(
-            state,
-            contract_id=intent.contract,
-            side=intent.side,
-            offset=intent.offset,
-            filled_qty=intent.quantity,
-            trading_day=trading_day,
-            trade_key=f"ord-{res.order_id or intent.client_order_id}",
-            target_meta=target_meta,
-            entry_kind=entry_kind,
-            is_night=is_night,
-            order_id=res.order_id,
-        )
+        if intent.offset == "OPEN":
+            apply_order_fill_to_state(
+                state,
+                contract_id=intent.contract,
+                side=intent.side,
+                offset=intent.offset,
+                filled_qty=intent.quantity,
+                trading_day=trading_day,
+                trade_key=f"ord-{res.order_id or intent.client_order_id}",
+                target_meta=target_meta,
+                entry_kind=entry_kind,
+                is_night=is_night,
+                update_position=True,
+                order_id=res.order_id,
+            )
+            open_dir = "LONG" if intent.side == "BUY" else "SHORT"
+            record_verified_new_open_evidence(state, direction=open_dir, qty=intent.quantity)
+        else:
+            pos_dir = "LONG" if intent.side == "SELL" else "SHORT"
+            record_close_child_progress(
+                state,
+                direction=pos_dir,
+                child_order_id=intent.client_order_id,
+                order_id=res.order_id or None,
+                trading_day=trading_day,
+                observed_filled=intent.quantity,
+                original_qty=intent.quantity,
+                terminal=True,
+                terminal_status=OrderStatus.FILLED.value,
+                filled_known=True,
+                plan_id=eff_plan_id,
+                dispatch_pos_qty=base_pos_qty,
+            )
+            apply_order_fill_to_state(
+                state,
+                contract_id=intent.contract,
+                side=intent.side,
+                offset=intent.offset,
+                filled_qty=intent.quantity,
+                trading_day=trading_day,
+                trade_key=f"ord-{res.order_id or intent.client_order_id}",
+                target_meta=target_meta,
+                entry_kind=entry_kind,
+                is_night=is_night,
+                update_position=False,
+                order_id=res.order_id,
+            )
+            plan_now = get_active_close_plan(state)
+            if (
+                plan_now is not None
+                and plan_matches_position(plan_now, direction=pos_dir)
+                and plan_effective_remaining(plan_now) == 0
+                and int(plan_now.get("target_qty") or 0) == 0
+            ):
+                cur_pos = state.get("position")
+                if isinstance(cur_pos, dict) and cur_pos.get("direction") == pos_dir:
+                    state["position"] = None
+                    state["position_cycle_id"] = None
+                    state["last_open_target"] = None
         return
 
     # Always preserve pending_order for UNKNOWN (even when res.ok is False) and non-terminal active orders.
@@ -352,18 +419,51 @@ def _record_order_outcome(
             baseline_unassigned_counts=baseline_unassigned,
             baseline_empty_order_count=baseline_empty_count,
             base_position_qty=base_pos_qty,
+            plan_id=eff_plan_id,
         )
         if target_meta is not None and intent.offset == "OPEN":
             meta = dict(target_meta)
             if entry_kind:
                 meta["entry_kind"] = entry_kind
             state["last_open_target"] = meta
+        if intent.offset != "OPEN":
+            pos_dir = "LONG" if intent.side == "SELL" else "SHORT"
+            register_close_child_order(
+                state,
+                child_order_id=intent.client_order_id,
+                direction=pos_dir,
+                original_qty=intent.quantity,
+                trading_day=trading_day,
+                dispatch_pos_qty=base_pos_qty,
+                order_id=None if is_unknown_outcome else resolved_oid,
+                unconfirmed_send=is_unknown_outcome,
+                plan_id=eff_plan_id,
+            )
         state["pending_order"] = pending_payload
         return
 
     # Confirmed terminal rejection/cancellation (or definitely-not-sent local failure)
     if same_staged_pending:
         state["pending_order"] = None
+    if intent.offset != "OPEN":
+        if _is_pre_send_disposition(eff_disp):
+            rollback_unsubmitted_close_child(state, intent.client_order_id)
+        else:
+            pos_dir = "LONG" if intent.side == "SELL" else "SHORT"
+            record_close_child_progress(
+                state,
+                direction=pos_dir,
+                child_order_id=intent.client_order_id,
+                order_id=res.order_id or None,
+                trading_day=trading_day,
+                observed_filled=0,
+                original_qty=intent.quantity,
+                terminal=True,
+                terminal_status=res.status.value,
+                filled_known=True,
+                plan_id=eff_plan_id,
+                dispatch_pos_qty=base_pos_qty,
+            )
     if (
         eff_disp == DispatchDisposition.BROKER_TERMINAL_FAIL
         and intent.offset == "OPEN"
@@ -413,10 +513,23 @@ def _submit_order_with_boundary(
     all_states: dict[str, dict[str, Any]] | None = None,
     check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     on_pre_send_abort: Callable[[], None] | None = None,
+    plan_id: str | None = None,
+    dispatch_pos_qty: int | None = None,
 ) -> ExecutionResult:
     """Persist SEND_POSSIBLE before crossing S07 boundary, dispatch order, and classify failures safely."""
     account_baseline_ids = sorted({o.order_id.strip() for o in (account.orders or []) if (o.order_id or "").strip()})
     boundary_crossed = False
+    intent_pos_dir = (
+        ("LONG" if intent.side == "BUY" else "SHORT")
+        if intent.offset == "OPEN"
+        else ("LONG" if intent.side == "SELL" else "SHORT")
+    )
+    active_plan = get_active_close_plan(state) if intent.offset != "OPEN" else None
+    eff_plan_id = plan_id or (
+        str(active_plan.get("plan_id"))
+        if active_plan is not None and plan_matches_position(active_plan, direction=intent_pos_dir)
+        else None
+    )
 
     def _persist_before_send(baseline: dict[str, Any] | None = None) -> None:
         nonlocal boundary_crossed
@@ -449,10 +562,50 @@ def _submit_order_with_boundary(
                 )
                 and (intent.quantity <= 0 or int(o.quantity or 0) <= 0 or int(o.quantity) == intent.quantity)
             )
+        # S06 live readback re-verification (without recursive UI lock acquisition):
+        # if freshly read 2410 total/available dropped so intent.quantity exceeds close_plan limit, abort pre-send.
+        s06_pos_total: int | None = None
+        if isinstance(baseline, dict) and baseline.get("s06_pos_total_qty") is not None:
+            try:
+                s06_pos_total = max(0, int(baseline["s06_pos_total_qty"]))
+            except (TypeError, ValueError):
+                s06_pos_total = None
+        s06_pos_avail: int | None = None
+        if isinstance(baseline, dict) and baseline.get("s06_pos_available_qty") is not None:
+            try:
+                s06_pos_avail = max(0, int(baseline["s06_pos_available_qty"]))
+            except (TypeError, ValueError):
+                s06_pos_avail = None
+
+        if intent.offset != "OPEN" and (s06_pos_total is not None or s06_pos_avail is not None):
+            cur_plan = get_active_close_plan(state)
+            if cur_plan is not None and plan_matches_position(cur_plan, direction=intent_pos_dir):
+                eff_rem = plan_effective_remaining(cur_plan)
+                target_q = cur_plan.get("target_qty")
+                if eff_rem is not None and target_q is not None:
+                    p_now = s06_pos_total if s06_pos_total is not None else eff_rem
+                    a_now = s06_pos_avail if s06_pos_avail is not None else p_now
+                    s06_gross = max(0, min(eff_rem, p_now) - int(target_q))
+                    s06_limit = min(a_now, s06_gross)
+                    if intent.quantity > s06_limit:
+                        raise BridgeError(
+                            f"S06 读回复核平仓额度变化 (需要={intent.quantity}, 允许上限={s06_limit})，已中止发单重算",
+                            code="E_WH6_PRE_SEND",
+                            send_possible=False,
+                        )
+
         base_pos_qty = (
-            position_actual_qty(state.get("position"))
-            if intent.offset != "OPEN" and isinstance(state.get("position"), dict)
-            else None
+            s06_pos_total
+            if s06_pos_total is not None
+            else (
+                dispatch_pos_qty
+                if dispatch_pos_qty is not None
+                else (
+                    position_actual_qty(state.get("position"))
+                    if intent.offset != "OPEN" and isinstance(state.get("position"), dict)
+                    else None
+                )
+            )
         )
         staged = _build_pending_payload(
             intent,
@@ -467,14 +620,29 @@ def _submit_order_with_boundary(
             baseline_unassigned_counts=unassigned,
             baseline_empty_order_count=empty_count,
             base_position_qty=base_pos_qty,
+            plan_id=eff_plan_id,
         )
         prev_pending = state.get("pending_order")
         state["pending_order"] = staged
+        if intent.offset != "OPEN" and eff_plan_id:
+            register_close_child_order(
+                state,
+                child_order_id=intent.client_order_id,
+                direction=intent_pos_dir,
+                original_qty=intent.quantity,
+                trading_day=trading_day,
+                dispatch_pos_qty=base_pos_qty,
+                order_id=None,
+                unconfirmed_send=True,
+                plan_id=eff_plan_id,
+            )
         if store is not None and all_states is not None:
             try:
                 _save_state_with_short_retry(store, all_states)
             except Exception as exc:
                 state["pending_order"] = prev_pending
+                if intent.offset != "OPEN" and eff_plan_id:
+                    rollback_unsubmitted_close_child(state, intent.client_order_id)
                 raise BridgeError(
                     f"发送前状态落盘失败，已中止发单: {exc}",
                     code="E_STATE_PERSIST_FAILED",
@@ -560,6 +728,7 @@ def _submit_order_with_boundary(
         entry_kind=entry_kind,
         is_night=is_night,
         disposition=disposition,
+        plan_id=eff_plan_id,
     )
     if on_pre_send_abort is not None and disposition in {
         DispatchDisposition.DRY_RUN,
@@ -659,8 +828,14 @@ def _plan_close_offsets(
     trading_day: str,
     account: AccountSnapshot,
     close_lots: int,
+    max_new_lots: int | None = None,
 ) -> list[tuple[Offset, int]]:
-    """Compute exact close offsets via close_routes deducting active close reservations."""
+    """Compute exact close offsets via close_routes deducting deduplicated active close reservations.
+
+    ``close_lots`` is the gross reduction demand ``G`` before deducting active reservations ``R``.
+    ``max_new_lots`` (when provided) is the authoritative upper bound ``N = min(A, max(0, G - R))``
+    enforced across BOTH primary ``close_routes()`` output and fallback allocation.
+    """
     if not is_positions_complete(account):
         return []
     pos_rec = next(
@@ -675,14 +850,19 @@ def _plan_close_offsets(
         return []
 
     cycle_id = state.get("position_cycle_id")
-    active_close_orders, reserved_total, reserved_today, _reserved_hist = _collect_active_close_orders(
-        account=account,
-        contract_id=contract_id,
-        direction=direction,
-        trading_day=trading_day,
-        cycle_id=cycle_id,
+    active_close_orders, reserved_total, reserved_today, _reserved_hist, res_unknown, _res_warns = (
+        collect_deduplicated_close_reservations(
+            state,
+            contract_id=contract_id,
+            direction=direction,
+            trading_day=trading_day,
+            account=account,
+            cycle_id=cycle_id,
+        )
     )
-    # close_lots is the gross reduction request (A - T) before deducting active reservations R.
+    if res_unknown:
+        return []
+    # close_lots is the gross reduction request (G) before deducting active reservations R.
     # Broker available_qty already reflects broker-frozen active close orders, so apply it as
     # an independent cap without double-subtracting reserved_total.
     uncovered_lots = max(0, int(close_lots) - reserved_total)
@@ -694,8 +874,24 @@ def _plan_close_offsets(
     effective_close_lots = min(uncovered_lots, available_total)
     if broker_available is not None:
         effective_close_lots = min(effective_close_lots, broker_available)
+    if max_new_lots is not None:
+        effective_close_lots = min(effective_close_lots, max(0, int(max_new_lots)))
     if effective_close_lots <= 0:
         return []
+
+    def _verify_upper_bound(candidate: list[tuple[Offset, int]]) -> list[tuple[Offset, int]]:
+        if not candidate:
+            return []
+        total_out = sum(q for _, q in candidate if q > 0)
+        if total_out <= 0 or total_out > effective_close_lots:
+            return []
+        if broker_available is not None and total_out > broker_available:
+            return []
+        if broker_today_available is not None:
+            today_out = sum(q for off, q in candidate if off == "CLOSE_TODAY" and q > 0)
+            if today_out > broker_today_available:
+                return []
+        return [(off, q) for off, q in candidate if q > 0]
 
     def _fallback_routes() -> list[tuple[Offset, int]]:
         if contract_id.split(".")[0].upper() in {"SHFE", "INE"} and pos_rec.today_qty > 0:
@@ -708,8 +904,8 @@ def _plan_close_offsets(
                 routes.append(("CLOSE_TODAY", take_today))
             if effective_close_lots > take_today:
                 routes.append(("CLOSE", effective_close_lots - take_today))
-            return routes
-        return [("CLOSE", effective_close_lots)]
+            return _verify_upper_bound(routes)
+        return _verify_upper_bound([("CLOSE", effective_close_lots)])
 
     native = {
         "today": pos_rec.today_qty,
@@ -744,7 +940,9 @@ def _plan_close_offsets(
             off: Offset = "CLOSE_TODAY" if r["native_offset"] == "CLOSETODAY" else "CLOSE"
             mapped.append((off, int(r["quantity"])))
         if mapped:
-            return mapped
+            verified = _verify_upper_bound(mapped)
+            # Never silently relax when primary close_routes exceeds N; reject and trigger refresh.
+            return verified
         reasons = set(plan.get("routing_reasons") or [])
         if reasons & {
             "TARGET_COVERED_BY_PENDING",
@@ -785,6 +983,9 @@ def _dispatch_close(
     all_states: dict[str, dict[str, Any]] | None = None,
     check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     now_ts: float | None = None,
+    max_new_lots: int | None = None,
+    plan_id: str | None = None,
+    dispatch_pos_qty: int | None = None,
 ) -> tuple[list[OrderIntent], ExecutionResult | None]:
     eff_now = time.time() if now_ts is None else float(now_ts)
     reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
@@ -798,11 +999,14 @@ def _dispatch_close(
         trading_day=trading_day,
         account=account,
         close_lots=close_lots,
+        max_new_lots=max_new_lots,
     )
     # Bridges without explicit CLOSE_TODAY/CLOSE_YESTERDAY UI controls (e.g. WH6 single 3520 button)
     # should not click the same terminal-default close button twice for split today/yesterday legs.
     if not getattr(bridge, "supports_explicit_close_offset", True) and len(routes) > 1:
         total_close = sum(q for _, q in routes if q > 0)
+        if max_new_lots is not None:
+            total_close = min(total_close, max(0, int(max_new_lots)))
         routes = [("CLOSE", total_close)] if total_close > 0 else []
 
     if urgent:
@@ -814,9 +1018,25 @@ def _dispatch_close(
         price_type = "LIMIT" if price_prop.get("allowed") else "OPPONENT"
         price = price_prop.get("price") if price_type == "LIMIT" else None
 
+    pos_rec_disp = next(
+        (
+            p
+            for p in (account.positions or [])
+            if p.contract.upper() == contract_id.upper() and p.direction == direction
+        ),
+        None,
+    )
+    eff_dispatch_pos = (
+        dispatch_pos_qty
+        if dispatch_pos_qty is not None
+        else (int(pos_rec_disp.total_qty) if pos_rec_disp is not None else None)
+    )
+
     intents: list[OrderIntent] = []
     last_res: ExecutionResult | None = None
+    remaining_budget = max_new_lots if max_new_lots is not None else sum(q for _, q in routes if q > 0)
     for offset, qty in routes:
+        qty = min(qty, max(0, int(remaining_budget)))
         if qty <= 0:
             continue
         # FIX-R03: Re-check execution permission before every close leg (including split legs)
@@ -846,7 +1066,10 @@ def _dispatch_close(
             store=store,
             all_states=all_states,
             check_execution_allowed=check_execution_allowed,
+            plan_id=plan_id,
+            dispatch_pos_qty=eff_dispatch_pos,
         )
+        remaining_budget = max(0, int(remaining_budget) - qty)
         if not last_res.ok or not is_terminal_order_status(last_res.status):
             break
     return intents, last_res
