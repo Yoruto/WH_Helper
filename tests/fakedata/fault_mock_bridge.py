@@ -31,6 +31,40 @@ class FaultMockBridge(MockBridge):
         self.delayed_trades: list[tuple[int, Trade]] = []
         self.partial_fill_qty: int | None = None
         self.poll_count = 0
+        # Independent 2410/2411/2412 snapshot lag queues to simulate WH6 async UIA table refresh.
+        self._pos_lag_remaining = 0
+        self._pos_lag_snapshot: list[Any] | None = None
+        self._ord_lag_remaining = 0
+        self._ord_lag_snapshot: list[Order] | None = None
+        self._trd_lag_remaining = 0
+        self._trd_lag_snapshot: list[Trade] | None = None
+
+    def freeze_positions_for_polls(self, polls: int, positions_override: list[Any] | None = None) -> None:
+        """Keep account.positions stuck on the current (or overridden) snapshot for ``polls`` reads."""
+        self._pos_lag_remaining = max(0, int(polls))
+        base = super().get_positions() if positions_override is None else list(positions_override)
+        self._pos_lag_snapshot = base
+
+    def freeze_orders_for_polls(self, polls: int, orders_override: list[Order] | None = None) -> None:
+        """Keep account.orders stuck on the current (or overridden) snapshot for ``polls`` reads."""
+        self._ord_lag_remaining = max(0, int(polls))
+        base = super().get_orders() if orders_override is None else list(orders_override)
+        self._ord_lag_snapshot = base
+
+    def freeze_trades_for_polls(self, polls: int, trades_override: list[Trade] | None = None) -> None:
+        """Keep account.trades stuck on the current (or overridden) snapshot for ``polls`` reads."""
+        self._trd_lag_remaining = max(0, int(polls))
+        base = super().get_trades() if trades_override is None else list(trades_override)
+        self._trd_lag_snapshot = base
+
+    def clear_table_freezes(self) -> None:
+        """Release all simulated 2410/2411/2412 refresh lags immediately."""
+        self._pos_lag_remaining = 0
+        self._pos_lag_snapshot = None
+        self._ord_lag_remaining = 0
+        self._ord_lag_snapshot = None
+        self._trd_lag_remaining = 0
+        self._trd_lag_snapshot = None
 
     def inject_read_timeouts(self, count: int) -> None:
         self.read_timeout_remaining += max(0, count)
@@ -88,7 +122,42 @@ class FaultMockBridge(MockBridge):
                 send_possible=False,
             )
         self._flush_delayed()
-        return super().get_account()
+        snap = super().get_account()
+        positions = snap.positions
+        orders = snap.orders
+        trades = snap.trades
+        if self._pos_lag_remaining > 0 and self._pos_lag_snapshot is not None:
+            positions = list(self._pos_lag_snapshot)
+            self._pos_lag_remaining -= 1
+            if self._pos_lag_remaining == 0:
+                self._pos_lag_snapshot = None
+        if self._ord_lag_remaining > 0 and self._ord_lag_snapshot is not None:
+            orders = list(self._ord_lag_snapshot)
+            self._ord_lag_remaining -= 1
+            if self._ord_lag_remaining == 0:
+                self._ord_lag_snapshot = None
+        if self._trd_lag_remaining > 0 and self._trd_lag_snapshot is not None:
+            trades = list(self._trd_lag_snapshot)
+            self._trd_lag_remaining -= 1
+            if self._trd_lag_remaining == 0:
+                self._trd_lag_snapshot = None
+        if positions is not snap.positions or orders is not snap.orders or trades is not snap.trades:
+            extra = dict(snap.extra) if isinstance(snap.extra, dict) else {}
+            extra["simulated_table_lag"] = True
+            return AccountSnapshot(
+                captured_at=snap.captured_at,
+                equity=snap.equity,
+                available=snap.available,
+                risk_ratio=snap.risk_ratio,
+                margin=snap.margin,
+                frozen_margin=snap.frozen_margin,
+                current_contract=snap.current_contract,
+                positions=positions,
+                orders=orders,
+                trades=trades,
+                extra=extra,
+            )
+        return snap
 
     def submit_order(self, intent: OrderIntent) -> ExecutionResult:
         if self.pre_send_fail_remaining > 0:
