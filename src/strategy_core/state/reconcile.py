@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from enum import Enum
 import logging
 import re
 import time
@@ -467,6 +469,76 @@ def build_trade_key(account_id: str | None, trading_day: str, trade_id: str) -> 
 _MAX_SEEN_TRADE_KEYS = 200
 
 
+class QuantityOutcome(str, Enum):
+    OK = "OK"
+    LOWER_BOUND_RECHECK = "LOWER_BOUND_RECHECK"
+    NEEDS_RECHECK = "NEEDS_RECHECK"
+    CONFLICT = "CONFLICT"
+
+
+@dataclass(frozen=True)
+class FillQuantityFact:
+    status: OrderStatus
+    original: int | None
+    previous: int | None
+    reported: int | None
+    trades: int | None
+    applied: int | None
+    unique_match: bool = True
+    identity_consistent: bool = True
+
+
+@dataclass(frozen=True)
+class FillQuantityResult:
+    outcome: QuantityOutcome
+    cumulative: int = 0
+    delta: int = 0
+    source_discrepancy: bool = False
+
+
+def resolve_order_fill_quantity(fact: FillQuantityFact) -> FillQuantityResult:
+    """Single authoritative fill-quantity resolver shared across reconcile, cancel-fill, and late-rebind."""
+    if not fact.unique_match or not fact.identity_consistent:
+        return FillQuantityResult(QuantityOutcome.NEEDS_RECHECK)
+    if fact.original is None or fact.original <= 0 or fact.applied is None:
+        return FillQuantityResult(QuantityOutcome.NEEDS_RECHECK)
+    known = [v for v in (fact.previous, fact.reported, fact.trades) if v is not None]
+    if any(v < 0 or v > fact.original for v in known + [fact.applied]):
+        return FillQuantityResult(QuantityOutcome.CONFLICT)
+
+    if fact.status == OrderStatus.FILLED:
+        cumulative = fact.original
+        discrepancy = fact.reported is not None and fact.reported < fact.original
+        if cumulative < fact.applied:
+            return FillQuantityResult(QuantityOutcome.CONFLICT)
+        return FillQuantityResult(
+            QuantityOutcome.OK,
+            cumulative=cumulative,
+            delta=cumulative - fact.applied,
+            source_discrepancy=discrepancy,
+        )
+
+    if not known:
+        return FillQuantityResult(QuantityOutcome.NEEDS_RECHECK)
+
+    cumulative = max(known)
+    if cumulative < fact.applied:
+        return FillQuantityResult(QuantityOutcome.CONFLICT)
+
+    if fact.status in {OrderStatus.CANCELED, OrderStatus.REJECTED} and fact.reported is None:
+        return FillQuantityResult(
+            QuantityOutcome.LOWER_BOUND_RECHECK,
+            cumulative=cumulative,
+            delta=cumulative - fact.applied,
+        )
+
+    return FillQuantityResult(
+        QuantityOutcome.OK,
+        cumulative=cumulative,
+        delta=cumulative - fact.applied,
+    )
+
+
 def _order_fill_qty_in_fills(
     fills: list[dict[str, Any]],
     *,
@@ -478,14 +550,18 @@ def _order_fill_qty_in_fills(
     oid = order_id.strip()
     if not oid:
         return 0
+    exp_eff = effect.strip().upper()
     synth_prefix = f"ord-{oid}"
     total = 0
     for f in fills:
-        if f.get("effect") != effect:
+        if not isinstance(f, dict):
+            continue
+        if str(f.get("effect") or "").strip().upper() != exp_eff:
             continue
         tk = str(f.get("trade_key") or "")
-        is_real = tk.startswith("trd:") and str(f.get("order_id") or "").strip() == oid
-        is_synth = tk == synth_prefix or tk.startswith(f"{synth_prefix}-")
+        f_oid = str(f.get("order_id") or "").strip()
+        is_synth = (tk == synth_prefix or tk.startswith(f"{synth_prefix}-")) and (not f_oid or f_oid == oid)
+        is_real = (f_oid == oid) and not tk.startswith("ord-")
         if real_only and not is_real:
             continue
         if synthetic_only and not is_synth:
@@ -494,6 +570,9 @@ def _order_fill_qty_in_fills(
             continue
         total += int(f.get("quantity") or 0)
     return total
+
+
+order_applied_fill_qty = _order_fill_qty_in_fills
 
 
 def _sum_order_trade_filled(
@@ -1307,9 +1386,6 @@ def _reconcile_late_expired_orders(
             target=target,
             trading_day=entry_day,
         )
-        observed_filled = max(int(entry.get("filled_qty") or 0), int(order.filled_quantity or 0), trade_filled)
-        if order.status == OrderStatus.FILLED and observed_filled <= 0:
-            observed_filled = _pending_original_qty(entry)
         entry_eff = "OPEN" if order.offset == "OPEN" else "REDUCE"
         if order.order_id:
             _mark_order_fills_managed(
@@ -1318,8 +1394,33 @@ def _reconcile_late_expired_orders(
                 effect=entry_eff,
                 owner_client_order_id=cid,
             )
-        fills_applied = _order_fill_qty_in_fills(fills, order_id=order.order_id, effect=entry_eff)
+        fills_applied = _order_fill_qty_in_fills(fills, order_id=order.order_id or cid, effect=entry_eff)
         already_applied = max(int(entry.get("applied_fill_qty") or 0), fills_applied)
+        order_filled_known = bool(getattr(order, "filled_quantity_known", True))
+        orig_qty = _pending_original_qty(entry)
+        qty_res = resolve_order_fill_quantity(
+            FillQuantityFact(
+                status=order.status,
+                original=orig_qty if orig_qty > 0 else None,
+                previous=int(entry.get("filled_qty") or 0),
+                reported=int(order.filled_quantity) if order_filled_known else None,
+                trades=trade_filled if (trade_filled > 0 or is_trades_complete(account)) else None,
+                applied=already_applied,
+            )
+        )
+        if qty_res.outcome == QuantityOutcome.CONFLICT:
+            warnings.append(f"ORDER_FILL_QTY_CONFLICT:{order.order_id}")
+            remaining.append(entry)
+            continue
+        if qty_res.source_discrepancy:
+            warnings.append(
+                f"ORDER_FILLED_QTY_DISCREPANCY:{order.order_id}:reported={order.filled_quantity}:original={orig_qty}"
+            )
+        observed_filled = (
+            qty_res.cumulative
+            if qty_res.outcome in {QuantityOutcome.OK, QuantityOutcome.LOWER_BOUND_RECHECK}
+            else max(int(entry.get("filled_qty") or 0), int(order.filled_quantity or 0), trade_filled)
+        )
         delta_fill = max(0, observed_filled - already_applied)
         if delta_fill > 0 and trading_day:
             cur_pos = symbol_state.get("position")
@@ -1950,97 +2051,129 @@ def reconcile_symbol_state(
                 else ("LONG" if order.side == "SELL" else "SHORT")
             )
             if is_terminal_order_status(order.status):
-                pending["terminal_confirmed"] = True
-                effective_filled = observed_filled
-                if order.status == OrderStatus.FILLED and effective_filled <= 0:
-                    effective_filled = _pending_original_qty(pending)
-                already_applied = int(pending.get("applied_fill_qty") or 0)
-                delta_to_apply = max(0, effective_filled - already_applied)
-                if order.offset != "OPEN":
-                    _d, cp_warns = record_close_child_progress(
-                        symbol_state,
-                        direction=order_pos_dir,
-                        child_order_id=cid or None,
-                        order_id=order.order_id or None,
-                        trading_day=pending_day or trading_day,
-                        observed_filled=effective_filled,
-                        original_qty=_pending_original_qty(pending),
-                        terminal=True,
-                        terminal_status=order.status.value,
-                        filled_known=order_filled_known,
-                        plan_id=pending.get("plan_id"),
-                        dispatch_pos_qty=pending.get("base_position_qty"),
+                orig_qty_term = _pending_original_qty(pending)
+                pending_eff_term = "OPEN" if order.offset == "OPEN" else "REDUCE"
+                fills_applied_term = _order_fill_qty_in_fills(
+                    symbol_state.get("fills") or [],
+                    order_id=order.order_id or cid,
+                    effect=pending_eff_term,
+                )
+                already_applied = max(int(pending.get("applied_fill_qty") or 0), fills_applied_term)
+                qty_res = resolve_order_fill_quantity(
+                    FillQuantityFact(
+                        status=order.status,
+                        original=orig_qty_term if orig_qty_term > 0 else None,
+                        previous=prev_filled,
+                        reported=int(order.filled_quantity) if order_filled_known else None,
+                        trades=trade_filled if (trade_filled > 0 or is_trades_complete(account)) else None,
+                        applied=already_applied,
                     )
-                    warnings.extend(cp_warns)
-                if order.offset == "OPEN" and effective_filled > 0:
-                    _record_confirmed_open_fill(pending, order_pos_dir, effective_filled)
-                if delta_to_apply > 0 and trading_day:
-                    cur_pos = symbol_state.get("position")
-                    will_create_open = (
-                        order.offset == "OPEN" and cur_pos is None and not (positions_usable and matching_pos)
+                )
+                if qty_res.outcome == QuantityOutcome.CONFLICT:
+                    warnings.append(f"ORDER_FILL_QTY_CONFLICT:{order.order_id}")
+                    pending["terminal_conflict"] = True
+                else:
+                    if qty_res.source_discrepancy:
+                        warnings.append(
+                            f"ORDER_FILLED_QTY_DISCREPANCY:{order.order_id}:"
+                            f"reported={order.filled_quantity}:original={orig_qty_term}"
+                        )
+                    pending["terminal_confirmed"] = True
+                    effective_filled = (
+                        qty_res.cumulative
+                        if qty_res.outcome in {QuantityOutcome.OK, QuantityOutcome.LOWER_BOUND_RECHECK}
+                        else observed_filled
                     )
-                    apply_order_fill_to_state(
-                        symbol_state,
-                        contract_id=contract_id,
-                        side=order.side,
-                        offset=order.offset,
-                        filled_qty=delta_to_apply,
-                        trading_day=trading_day,
-                        trade_key=f"ord-{order.order_id or cid}"
-                        if already_applied == 0
-                        else f"ord-{order.order_id or cid}-final-{effective_filled}",
-                        target_meta=pending.get("target"),
-                        update_position=will_create_open,
-                        order_id=order.order_id or None,
-                        cumulative_filled_qty=effective_filled,
-                        now_ts=eff_now,
-                    )
-                    if will_create_open and symbol_state.get("position") is not None:
-                        open_just_created_pos = True
-                    if order.offset == "OPEN":
-                        _sync_open_target_max_from_order_fill(
+                    pending["filled_qty"] = effective_filled
+                    pending["reported_fill_qty"] = effective_filled
+                    delta_to_apply = max(0, effective_filled - already_applied)
+                    if order.offset != "OPEN":
+                        _d, cp_warns = record_close_child_progress(
                             symbol_state,
-                            pending=pending,
-                            order_side=order.side,
-                            confirmed_filled=effective_filled,
-                            warnings=warnings,
+                            direction=order_pos_dir,
+                            child_order_id=cid or None,
+                            order_id=order.order_id or None,
+                            trading_day=pending_day or trading_day,
+                            observed_filled=effective_filled,
+                            original_qty=_pending_original_qty(pending),
+                            terminal=True,
+                            terminal_status=order.status.value,
+                            filled_known=order_filled_known,
+                            plan_id=pending.get("plan_id"),
+                            dispatch_pos_qty=pending.get("base_position_qty"),
+                        )
+                        warnings.extend(cp_warns)
+                    if order.offset == "OPEN" and effective_filled > 0:
+                        _record_confirmed_open_fill(pending, order_pos_dir, effective_filled)
+                    if delta_to_apply > 0 and trading_day:
+                        cur_pos = symbol_state.get("position")
+                        will_create_open = (
+                            order.offset == "OPEN" and cur_pos is None and not (positions_usable and matching_pos)
+                        )
+                        apply_order_fill_to_state(
+                            symbol_state,
+                            contract_id=contract_id,
+                            side=order.side,
+                            offset=order.offset,
+                            filled_qty=delta_to_apply,
+                            trading_day=trading_day,
+                            trade_key=f"ord-{order.order_id or cid}"
+                            if already_applied == 0
+                            else f"ord-{order.order_id or cid}-final-{effective_filled}",
+                            target_meta=pending.get("target"),
+                            update_position=will_create_open,
+                            order_id=order.order_id or None,
+                            cumulative_filled_qty=effective_filled,
                             now_ts=eff_now,
                         )
-                        record_verified_new_open_evidence(symbol_state, direction=order_pos_dir, qty=effective_filled)
-                    pending["applied_fill_qty"] = effective_filled
-                elif (
-                    not order_filled_known
-                    and effective_filled == 0
-                    and str(pending.get("effect") or "").upper() == "OPEN"
-                    and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
-                ):
-                    warnings.append(f"PENDING_TERMINAL_FILL_UNKNOWN:{order.order_id}")
-                elif (
-                    order_filled_known
-                    and effective_filled == 0
-                    and str(pending.get("effect") or "").upper() == "OPEN"
-                    and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
-                ):
-                    cancel_st = str(pending.get("cancel_status") or "").strip().upper()
-                    strategy_initiated_cancel = order.status == OrderStatus.CANCELED and cancel_st in {
-                        CancelStatus.SEND_POSSIBLE.value,
-                        CancelStatus.CALL_RETURNED.value,
-                        CancelStatus.UNKNOWN.value,
-                    }
-                    if not strategy_initiated_cancel:
-                        record_open_reject(symbol_state)
-                if order.offset != "OPEN":
-                    reduce_terminated_this_step = True
-                    _finalize_reduce_full_close_if_confirmed(
-                        order_pos_dir=order_pos_dir,
-                        pending_rec=pending,
-                        effective_filled=effective_filled,
-                        prev_filled_before=prev_filled,
-                        already_applied_before=already_applied,
-                        order_is_filled=(order.status == OrderStatus.FILLED),
-                    )
-                symbol_state["pending_order"] = None
-                warnings.append(f"PENDING_TERMINAL:{order.order_id}:{order.status.value}")
+                        if will_create_open and symbol_state.get("position") is not None:
+                            open_just_created_pos = True
+                        if order.offset == "OPEN":
+                            _sync_open_target_max_from_order_fill(
+                                symbol_state,
+                                pending=pending,
+                                order_side=order.side,
+                                confirmed_filled=effective_filled,
+                                warnings=warnings,
+                                now_ts=eff_now,
+                            )
+                            record_verified_new_open_evidence(
+                                symbol_state, direction=order_pos_dir, qty=effective_filled
+                            )
+                        pending["applied_fill_qty"] = effective_filled
+                    elif (
+                        not order_filled_known
+                        and effective_filled == 0
+                        and str(pending.get("effect") or "").upper() == "OPEN"
+                        and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
+                    ):
+                        warnings.append(f"PENDING_TERMINAL_FILL_UNKNOWN:{order.order_id}")
+                    elif (
+                        order_filled_known
+                        and effective_filled == 0
+                        and str(pending.get("effect") or "").upper() == "OPEN"
+                        and order.status in {OrderStatus.REJECTED, OrderStatus.CANCELED}
+                    ):
+                        cancel_st = str(pending.get("cancel_status") or "").strip().upper()
+                        strategy_initiated_cancel = order.status == OrderStatus.CANCELED and cancel_st in {
+                            CancelStatus.SEND_POSSIBLE.value,
+                            CancelStatus.CALL_RETURNED.value,
+                            CancelStatus.UNKNOWN.value,
+                        }
+                        if not strategy_initiated_cancel:
+                            record_open_reject(symbol_state)
+                    if order.offset != "OPEN":
+                        reduce_terminated_this_step = True
+                        _finalize_reduce_full_close_if_confirmed(
+                            order_pos_dir=order_pos_dir,
+                            pending_rec=pending,
+                            effective_filled=effective_filled,
+                            prev_filled_before=prev_filled,
+                            already_applied_before=already_applied,
+                            order_is_filled=(order.status == OrderStatus.FILLED),
+                        )
+                    symbol_state["pending_order"] = None
+                    warnings.append(f"PENDING_TERMINAL:{order.order_id}:{order.status.value}")
             elif order.status == OrderStatus.UNKNOWN:
                 warnings.append(f"PENDING_UNKNOWN:{order.order_id}")
             else:

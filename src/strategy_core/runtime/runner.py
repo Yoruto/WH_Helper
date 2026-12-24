@@ -110,6 +110,8 @@ from strategy_core.state import (
     record_verified_new_open_evidence,
 )
 from strategy_core.state.reconcile import (
+    FillQuantityFact,
+    QuantityOutcome,
     active_close_reserved_qty,
     active_open_orders_for_contract,
     evaluate_untracked_position_adoption,
@@ -120,10 +122,12 @@ from strategy_core.state.reconcile import (
     is_trades_complete,
     mark_position_open_unaligned,
     normalize_position_quantities,
+    order_applied_fill_qty,
     order_remaining_qty,
     position_actual_qty,
     position_target_max_qty,
     record_open_reject,
+    resolve_order_fill_quantity,
     unmatched_active_open_orders,
 )
 from strategy_core.state.startup_inference import select_startup_trades
@@ -903,18 +907,56 @@ def run_once(
                 if (res.ok and res.status == OrderStatus.CANCELED) or res.status == OrderStatus.FILLED:
                     acct_order = next((o for o in (account.orders or []) if o.order_id == order_id), None)
                     raw_filled = raw_cancel.get("filled_quantity")
-                    pre_cancel_acct_filled = int(acct_order.filled_quantity) if acct_order is not None else 0
-                    partial_qty = max(
-                        int(pending.get("filled_qty") or 0),
-                        int(raw_filled) if raw_filled is not None else 0,
-                        pre_cancel_acct_filled,
-                    )
-                    orig_qty = int(pending.get("original_qty") or pending.get("quantity") or pending.get("qty") or 0)
-                    if res.status == OrderStatus.FILLED and partial_qty <= 0:
-                        partial_qty = orig_qty
                     p_eff = str(pending.get("effect") or "OPEN").upper()
                     p_dir = str(pending.get("direction") or "LONG").upper()
                     p_cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip() or None
+                    oid_key = str(order_id or pending.get("client_order_id") or "").strip()
+                    fills_applied = order_applied_fill_qty(
+                        state.get("fills", []),
+                        order_id=oid_key,
+                        effect=p_eff,
+                    )
+                    already_applied = max(int(pending.get("applied_fill_qty") or 0), fills_applied)
+                    orig_qty = int(pending.get("original_qty") or pending.get("quantity") or pending.get("qty") or 0)
+                    reported_cancel_qty: int | None = None
+                    if raw_filled is not None:
+                        reported_cancel_qty = int(raw_filled)
+                    elif acct_order is not None and bool(getattr(acct_order, "filled_quantity_known", True)):
+                        reported_cancel_qty = int(acct_order.filled_quantity)
+                    qty_res = resolve_order_fill_quantity(
+                        FillQuantityFact(
+                            status=res.status,
+                            original=orig_qty if orig_qty > 0 else None,
+                            previous=int(pending.get("filled_qty") or 0),
+                            reported=reported_cancel_qty,
+                            trades=None,
+                            applied=already_applied,
+                        )
+                    )
+                    if qty_res.outcome == QuantityOutcome.CONFLICT:
+                        reconcile_warnings.append(f"ORDER_FILL_QTY_CONFLICT:{oid_key}")
+                        pending["terminal_conflict"] = True
+                        return {
+                            "decision": {
+                                "reason": "PENDING_ORDER_ACTIVE",
+                                "send_uncertain": True,
+                                "warnings": reconcile_warnings,
+                            }
+                        }, res
+                    if qty_res.source_discrepancy:
+                        reconcile_warnings.append(
+                            f"ORDER_FILLED_QTY_DISCREPANCY:{oid_key}:reported={reported_cancel_qty}:original={orig_qty}"
+                        )
+                    pre_cancel_acct_filled = int(acct_order.filled_quantity) if acct_order is not None else 0
+                    partial_qty = (
+                        qty_res.cumulative
+                        if qty_res.outcome in {QuantityOutcome.OK, QuantityOutcome.LOWER_BOUND_RECHECK}
+                        else max(
+                            int(pending.get("filled_qty") or 0),
+                            int(raw_filled) if raw_filled is not None else 0,
+                            pre_cancel_acct_filled,
+                        )
+                    )
                     if p_eff == "REDUCE":
                         if get_active_close_plan(state) is None:
                             cur_pos_boot = state.get("position")
@@ -966,17 +1008,6 @@ def run_once(
                             if p_eff == "OPEN"
                             else ("CLOSE_TODAY" if pending.get("native_offset") == "CLOSETODAY" else "CLOSE")
                         )
-                        oid_key = str(order_id or pending.get("client_order_id") or "").strip()
-                        fills_applied = sum(
-                            int(f.get("quantity") or 0)
-                            for f in state.get("fills", [])
-                            if isinstance(f, dict)
-                            and (
-                                (order_id and str(f.get("order_id") or "").strip() == str(order_id).strip())
-                                or (oid_key and str(f.get("trade_key") or "").startswith(f"ord-{oid_key}"))
-                            )
-                        )
-                        already_applied = max(int(pending.get("applied_fill_qty") or 0), fills_applied)
                         delta_qty = max(0, partial_qty - already_applied)
                         trade_key = f"ord-{oid_key}" if already_applied <= 0 else f"ord-{oid_key}-final-{partial_qty}"
                         open_needs_pos = p_eff == "OPEN" and state.get("position") is None
@@ -996,6 +1027,7 @@ def run_once(
                                 cumulative_filled_qty=partial_qty,
                                 now_ts=wall_dt.timestamp(),
                             )
+                        pending["applied_fill_qty"] = partial_qty
                         if p_eff == "OPEN":
                             record_verified_new_open_evidence(state, direction=p_dir, qty=partial_qty)
                             if not open_needs_pos:
@@ -1323,12 +1355,16 @@ def run_once(
                 }, None
 
         cur_plan_for_protect = get_active_close_plan(state)
-        eff_qty_for_protect = (
-            plan_effective_remaining(cur_plan_for_protect)
-            if cur_plan_for_protect is not None
-            and plan_matches_position(cur_plan_for_protect, direction=prev_pos["direction"])
-            else None
-        )
+        if cur_plan_for_protect is not None and plan_matches_position(
+            cur_plan_for_protect, direction=prev_pos["direction"]
+        ):
+            eff_qty_for_protect = plan_effective_remaining(cur_plan_for_protect)
+        elif not bool(prev_pos.get("open_aligned_in_2410", True)):
+            # 2410 position table is lagging behind verified cycle fills: size stage-1 half-close
+            # against the confirmed cycle target rather than the transient lagging 2410 row.
+            eff_qty_for_protect = max(position_actual_qty(prev_pos), position_target_max_qty(prev_pos))
+        else:
+            eff_qty_for_protect = None
         if is_invalid_quote:
             updated_pos, events = prev_pos, []
         else:

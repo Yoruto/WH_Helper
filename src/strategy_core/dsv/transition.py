@@ -627,7 +627,7 @@ def protect(position, tick, settings, spec, *, effective_qty: int | None = None)
         if "actual_qty" in position and position["actual_qty"] is not None
         else int(position.get("owned") or position.get("target_max_qty") or 0)
     )
-    if owned <= 0 and effective_qty is not None and int(effective_qty) > 0:
+    if effective_qty is not None and int(effective_qty) > 0:
         owned = int(effective_qty)
     if not owned or position["exit_target"] == 0 or price_value(tick.get("last")) is None:
         return position, []
