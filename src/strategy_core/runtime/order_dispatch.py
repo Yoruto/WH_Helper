@@ -48,7 +48,6 @@ from strategy_core.state.close_plan import (
 )
 from strategy_core.state.reconcile import (
     is_positions_complete,
-    order_remaining_qty,
     position_actual_qty,
     record_open_reject,
 )
@@ -772,62 +771,6 @@ def _submit_order_with_boundary(
                 raw_details=raw_copy,
             )
     return res
-
-
-def _collect_active_close_orders(
-    *,
-    account: AccountSnapshot,
-    contract_id: str,
-    direction: str,
-    trading_day: str,
-    cycle_id: str | None,
-) -> tuple[list[dict[str, Any]], int, int, int]:
-    """Collect active close order reservations for (contract_id, position direction).
-
-    Returns ``(close_route_orders, reserved_total, reserved_today, reserved_historical)``.
-    """
-    norm_target = contract_id.strip().upper()
-    exp_dir = direction.strip().upper()
-    orders: list[dict[str, Any]] = []
-    reserved_total = 0
-    reserved_today = 0
-    reserved_hist = 0
-    for o in account.orders or []:
-        if o.contract.strip().upper() != norm_target:
-            continue
-        if o.offset == "OPEN":
-            continue
-        if is_terminal_order_status(o.status):
-            continue
-        pos_dir = "LONG" if o.side == "SELL" else "SHORT"
-        if pos_dir != exp_dir:
-            continue
-        orig_qty = int(o.quantity or 0)
-        remaining = order_remaining_qty(o)
-        if remaining <= 0:
-            continue
-        effective_filled_for_routes = max(0, orig_qty - remaining)
-        is_today = o.offset == "CLOSE_TODAY"
-        reserved_total += remaining
-        if is_today:
-            reserved_today += remaining
-        else:
-            reserved_hist += remaining
-        row: dict[str, Any] = {
-            "contract_id": contract_id,
-            "direction": direction,
-            "original_qty": orig_qty,
-            "filled_qty": effective_filled_for_routes,
-            "reported_fill_qty": effective_filled_for_routes,
-            "terminal_confirmed": False,
-            "send_state": SendState.UNKNOWN.value if o.status == OrderStatus.UNKNOWN else SendState.NATIVE_SEEN.value,
-            "trading_day": trading_day,
-            "native_offset": "CLOSETODAY" if is_today else "CLOSE",
-        }
-        if cycle_id is not None:
-            row["position_cycle_id"] = cycle_id
-        orders.append(row)
-    return orders, reserved_total, reserved_today, reserved_hist
 
 
 def _plan_close_offsets(

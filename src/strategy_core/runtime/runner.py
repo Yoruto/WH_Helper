@@ -2170,35 +2170,6 @@ class MultiSymbolRunner:
         }
 
     @staticmethod
-    def _has_unconfirmed_open_occupancy(
-        state_by_symbol: dict[str, dict[str, Any]],
-        account: AccountSnapshot,
-    ) -> bool:
-        """Return True when any symbol holds an unconfirmed OPEN pending order not yet reflected in account."""
-        seen_order_ids = {(o.order_id or "").strip() for o in (account.orders or []) if (o.order_id or "").strip()}
-        seen_client_ids = {
-            (o.client_order_id or "").strip() for o in (account.orders or []) if (o.client_order_id or "").strip()
-        }
-        for st in state_by_symbol.values():
-            pending = st.get("pending_order")
-            if not isinstance(pending, dict):
-                continue
-            if str(pending.get("effect") or "").upper() != "OPEN":
-                continue
-            risk = order_risk(pending)
-            if risk.execution_resolved:
-                continue
-            if risk.send_uncertain:
-                return True
-            oid = str(pending.get("order_id") or pending.get("native_id") or "").strip()
-            cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
-            if not oid and (not cid or cid not in seen_client_ids):
-                return True
-            if oid and oid not in seen_order_ids and (not cid or cid not in seen_client_ids):
-                return True
-        return False
-
-    @staticmethod
     def _compute_unconfirmed_open_occupancy(
         state_by_symbol: dict[str, dict[str, Any]],
         account: AccountSnapshot,

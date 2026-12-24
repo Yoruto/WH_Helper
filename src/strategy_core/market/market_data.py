@@ -1,29 +1,19 @@
-"""Normalized immutable market-quote contract and forward-compatible feed config.
+"""Normalized immutable market-quote contract and read-only CTP feed config.
 
-Zero Qt or trading SDK dependencies. Designed so ``market_data`` configuration
-can start as an optional standalone ``market-data.json`` file and later embed
-directly into ``runtime.json`` without changing the section parser or schema.
+Zero Qt or trading SDK dependencies.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-import json
 import math
-from pathlib import Path
 import re
 from typing import Any, Mapping
 
 
 MARKET_QUOTE_SCHEMA = "MARKET_QUOTE/1"
-MARKET_DATA_CONFIG_SCHEMA = "ONLINE_TRADER_MARKET_DATA/1"
-MARKET_DATA_CONFIG_FILENAME = "market-data.json"
-_MAX_CONFIG_BYTES = 131_072
-
-FEED_MODES = frozenset({"TQ_ONLY", "DUAL_OBSERVE"})
-CTP_ISOLATION_MODES = frozenset({"SUBPROCESS"})
 CTP_SENTINEL_THRESHOLD = 1e100
 _BEIJING_TZ = timezone(timedelta(hours=8))
 _CTP_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
@@ -183,256 +173,6 @@ class CtpFeedConfig:
 
 
 @dataclass(frozen=True)
-class DualFeedRecordingConfig:
-    """Optional bounded local raw-comparison recording config (disabled by default)."""
-
-    enabled: bool = False
-    directory: str | None = None
-    max_file_bytes: int = 8 * 1024 * 1024
-    max_total_bytes: int = 64 * 1024 * 1024
-    max_files: int = 8
-    max_duration_seconds: int = 14_400
-    max_buffer_items: int = 2_048
-
-
-@dataclass(frozen=True)
-class MarketDataConfig:
-    """Normalized dual market-feed settings decoupled from file placement."""
-
-    mode: str = "TQ_ONLY"
-    compare_tolerance_ms: int = 500
-    summary_interval_seconds: int = 10
-    ctp: CtpFeedConfig = field(default_factory=CtpFeedConfig)
-    recording: DualFeedRecordingConfig = field(default_factory=DualFeedRecordingConfig)
-
-    @property
-    def effective_mode(self) -> str:
-        """Return the active feed mode while keeping TQ authoritative."""
-        if self.mode == "TQ_ONLY" or not self.ctp.enabled:
-            return "TQ_ONLY"
-        return "DUAL_OBSERVE"
-
-
-def _parse_ctp_section(raw: Mapping[str, Any] | None) -> CtpFeedConfig:
-    if raw is None:
-        return CtpFeedConfig()
-    if not isinstance(raw, Mapping):
-        raise ValueError("market_data.ctp must be an object")
-    allowed = {
-        "enabled",
-        "front_profile_id",
-        "front_url",
-        "broker_id",
-        "credential_reference",
-        "isolation_mode",
-        "reconnect_backoff_seconds",
-        "max_queue_size",
-    }
-    unknown = set(raw.keys()) - allowed
-    if unknown:
-        raise ValueError(f"Unsupported market_data.ctp fields: {sorted(unknown)}")
-    enabled = raw.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("market_data.ctp.enabled must be boolean")
-    isolation = raw.get("isolation_mode", "SUBPROCESS")
-    if isolation == "IN_PROCESS_EXPERIMENTAL":
-        isolation = "SUBPROCESS"
-    if isolation not in CTP_ISOLATION_MODES:
-        raise ValueError(f"Unsupported isolation_mode: {isolation!r}")
-    raw_backoff = raw.get("reconnect_backoff_seconds", (1, 2, 5, 10, 30))
-    if not isinstance(raw_backoff, (list, tuple)) or not raw_backoff:
-        raise ValueError("reconnect_backoff_seconds must be a non-empty integer list")
-    backoff: list[int] = []
-    for item in raw_backoff:
-        if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 300):
-            raise ValueError("reconnect_backoff_seconds entries must be integers in [1, 300]")
-        backoff.append(item)
-    max_queue = raw.get("max_queue_size", 512)
-    if isinstance(max_queue, bool) or not isinstance(max_queue, int) or not (16 <= max_queue <= 16_384):
-        raise ValueError("max_queue_size must be an integer in [16, 16384]")
-
-    def _opt_str(key: str) -> str | None:
-        val = raw.get(key)
-        if val is None:
-            return None
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"market_data.ctp.{key} must be a non-empty string or null")
-        return val.strip()
-
-    front_url = _opt_str("front_url")
-    if front_url is not None and not (front_url.startswith("tcp://") or front_url.startswith("ssl://")):
-        raise ValueError("market_data.ctp.front_url must start with tcp:// or ssl://")
-
-    return CtpFeedConfig(
-        enabled=enabled,
-        front_profile_id=_opt_str("front_profile_id"),
-        front_url=front_url,
-        broker_id=_opt_str("broker_id"),
-        credential_reference=_opt_str("credential_reference"),
-        isolation_mode=isolation,
-        reconnect_backoff_seconds=tuple(backoff),
-        max_queue_size=max_queue,
-    )
-
-
-def _parse_recording_section(raw: Mapping[str, Any] | None) -> DualFeedRecordingConfig:
-    if raw is None:
-        return DualFeedRecordingConfig()
-    if not isinstance(raw, Mapping):
-        raise ValueError("market_data.recording must be an object")
-    allowed = {
-        "enabled",
-        "directory",
-        "max_file_bytes",
-        "max_total_bytes",
-        "max_files",
-        "max_duration_seconds",
-        "max_buffer_items",
-    }
-    unknown = set(raw.keys()) - allowed
-    if unknown:
-        raise ValueError(f"Unsupported market_data.recording fields: {sorted(unknown)}")
-    enabled = raw.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("market_data.recording.enabled must be boolean")
-    directory = raw.get("directory")
-    if directory is not None and (not isinstance(directory, str) or not directory.strip()):
-        raise ValueError("market_data.recording.directory must be a non-empty string or null")
-
-    def _int_bound(key: str, default: int, lo: int, hi: int) -> int:
-        val = raw.get(key, default)
-        if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
-            raise ValueError(f"market_data.recording.{key} must be an integer in [{lo}, {hi}]")
-        return val
-
-    max_file = _int_bound("max_file_bytes", 8 * 1024 * 1024, 65_536, 128 * 1024 * 1024)
-    max_total = _int_bound("max_total_bytes", 64 * 1024 * 1024, max_file, 1024 * 1024 * 1024)
-    return DualFeedRecordingConfig(
-        enabled=enabled,
-        directory=None if directory is None else directory.strip(),
-        max_file_bytes=max_file,
-        max_total_bytes=max_total,
-        max_files=_int_bound("max_files", 8, 1, 64),
-        max_duration_seconds=_int_bound("max_duration_seconds", 14_400, 60, 86_400),
-        max_buffer_items=_int_bound("max_buffer_items", 2_048, 64, 32_768),
-    )
-
-
-def parse_market_data_section(raw: Mapping[str, Any] | None) -> MarketDataConfig:
-    """Parse a ``market_data`` dict from either a standalone or unified config."""
-    if raw is None:
-        return MarketDataConfig()
-    if not isinstance(raw, Mapping):
-        raise ValueError("market_data section must be an object")
-    allowed = {
-        "mode",
-        "preferred_source",
-        "auto_failover_enabled",
-        "compare_tolerance_ms",
-        "summary_interval_seconds",
-        "ctp",
-        "recording",
-    }
-    unknown = set(raw.keys()) - allowed
-    if unknown:
-        raise ValueError(f"Unsupported market_data fields: {sorted(unknown)}")
-    mode = raw.get("mode", "TQ_ONLY")
-    if mode not in FEED_MODES | {"DUAL_SELECTED"}:
-        raise ValueError(f"Unsupported market_data.mode: {mode!r}")
-    tol = raw.get("compare_tolerance_ms", 500)
-    if isinstance(tol, bool) or not isinstance(tol, int) or not (0 <= tol <= 5_000):
-        raise ValueError("compare_tolerance_ms must be an integer in [0, 5000]")
-    summary_sec = raw.get("summary_interval_seconds", 10)
-    if isinstance(summary_sec, bool) or not isinstance(summary_sec, int) or not (1 <= summary_sec <= 300):
-        raise ValueError("summary_interval_seconds must be an integer in [1, 300]")
-    ctp = _parse_ctp_section(raw.get("ctp"))
-    if mode == "DUAL_SELECTED":
-        mode = "DUAL_OBSERVE" if ctp.enabled else "TQ_ONLY"
-    if mode not in FEED_MODES:
-        raise ValueError(f"Unsupported market_data.mode: {mode!r}")
-    recording = _parse_recording_section(raw.get("recording"))
-    return MarketDataConfig(
-        mode=mode,
-        compare_tolerance_ms=tol,
-        summary_interval_seconds=summary_sec,
-        ctp=ctp,
-        recording=recording,
-    )
-
-
-def load_market_data_config(
-    runtime_root: Path | str | None = None,
-    *,
-    embedded_section: Mapping[str, Any] | None = None,
-) -> tuple[MarketDataConfig, dict[str, Any]]:
-    """Load optional dual market-feed settings with fail-safe TQ_ONLY fallback.
-
-    Precedence (for future main-config integration):
-    1. ``embedded_section`` (e.g. ``runtime.json["market_data"]``)
-    2. Optional standalone ``<runtime_root>/market-data.json``
-    3. Default ``TQ_ONLY``
-    """
-    if embedded_section is not None:
-        try:
-            cfg = parse_market_data_section(embedded_section)
-            return cfg, {"source": "EMBEDDED", "status": "LOADED", "reason_code": "OK"}
-        except (ValueError, TypeError) as exc:
-            return MarketDataConfig(), {
-                "source": "EMBEDDED",
-                "status": "INVALID_FALLBACK_TQ_ONLY",
-                "reason_code": "MARKET_DATA_CONFIG_INVALID",
-                "detail": str(exc),
-            }
-    if runtime_root is None:
-        return MarketDataConfig(), {"source": "DEFAULT", "status": "TQ_ONLY", "reason_code": "NO_CONFIG"}
-    root = Path(runtime_root).resolve()
-    candidate = (root / MARKET_DATA_CONFIG_FILENAME).resolve()
-    if not candidate.is_relative_to(root):
-        return MarketDataConfig(), {
-            "source": "STANDALONE_FILE",
-            "status": "INVALID_FALLBACK_TQ_ONLY",
-            "reason_code": "MARKET_DATA_CONFIG_PATH_INVALID",
-        }
-    if not candidate.is_file():
-        return MarketDataConfig(), {
-            "source": "DEFAULT",
-            "status": "TQ_ONLY",
-            "reason_code": "MARKET_DATA_CONFIG_ABSENT",
-        }
-    try:
-        raw_bytes = candidate.read_bytes()
-        if len(raw_bytes) > _MAX_CONFIG_BYTES:
-            raise ValueError("Config file exceeds size limit")
-        payload = json.loads(raw_bytes.decode("utf-8-sig"))
-        if not isinstance(payload, Mapping):
-            raise ValueError("Root JSON must be an object")
-        schema = payload.get("schema_version")
-        if schema is not None and schema != MARKET_DATA_CONFIG_SCHEMA:
-            raise ValueError(f"Unsupported schema_version: {schema!r}")
-        section = (
-            payload.get("market_data")
-            if "market_data" in payload
-            else {k: v for k, v in payload.items() if k != "schema_version"}
-        )
-        cfg = parse_market_data_section(section)
-        meta: dict[str, Any] = {
-            "source": "STANDALONE_FILE",
-            "path": str(candidate),
-            "status": "LOADED",
-            "reason_code": "OK",
-        }
-        return cfg, meta
-    except (OSError, ValueError, TypeError) as exc:
-        return MarketDataConfig(), {
-            "source": "STANDALONE_FILE",
-            "path": str(candidate),
-            "status": "INVALID_FALLBACK_TQ_ONLY",
-            "reason_code": "MARKET_DATA_CONFIG_INVALID",
-            "detail": str(exc),
-        }
-
-
-@dataclass(frozen=True)
 class MarketQuoteSnapshot:
     """Immutable internal snapshot (MARKET_QUOTE/1) from one market data source.
 
@@ -443,7 +183,7 @@ class MarketQuoteSnapshot:
     """
 
     contract_id: str
-    source: str  # 'TQ' | 'CTP'
+    source: str  # e.g. 'CTP'
     source_instance: str
     source_epoch: int
     recv_seq: int
@@ -496,61 +236,6 @@ class MarketQuoteSnapshot:
             "quality": self.quality,
             "reject_reason": self.reject_reason,
         }
-
-
-def normalize_tq_tick(
-    contract_id: str,
-    tick: Mapping[str, Any],
-    *,
-    observation: Mapping[str, Any] | None,
-    source_epoch: int,
-    recv_seq: int,
-    received_mono_ns: int,
-    received_utc_ns: int | None = None,
-    owner_consumed_mono_ns: int | None = None,
-    trading_day: str | None = None,
-    session_id: str | None = None,
-    volume: int | None = None,
-    open_interest: int | None = None,
-    bid_volume1: int | None = None,
-    ask_volume1: int | None = None,
-    meta_revision: str | None = None,
-) -> MarketQuoteSnapshot:
-    """Losslessly wrap an existing TqSdk adapter tick into ``MarketQuoteSnapshot``."""
-    obs = observation or {}
-    return MarketQuoteSnapshot(
-        contract_id=contract_id,
-        source="TQ",
-        source_instance="tqsdk",
-        source_epoch=int(source_epoch),
-        recv_seq=int(recv_seq),
-        trading_day=trading_day,
-        session_id=session_id or obs.get("quote_session"),
-        source_time_raw=obs.get("source_time_raw") or tick.get("native_quote_stamp"),
-        source_time_utc=normalize_utc_z(obs.get("source_time_utc") or tick.get("native_time")),
-        source_precision_ns=1_000_000,
-        received_mono_ns=int(received_mono_ns),
-        received_utc_ns=received_utc_ns,
-        last=clean_decimal_price(tick.get("last")),
-        day_high=clean_decimal_price(tick.get("day_high")),
-        day_low=clean_decimal_price(tick.get("day_low")),
-        bid1=clean_decimal_price(tick.get("bid1")),
-        ask1=clean_decimal_price(tick.get("ask1")),
-        tick_size=clean_decimal_price(tick.get("tick_size")),
-        lower_limit=clean_decimal_price(tick.get("lower_limit")),
-        upper_limit=clean_decimal_price(tick.get("upper_limit")),
-        bid_volume1=clean_nonneg_int(bid_volume1),
-        ask_volume1=clean_nonneg_int(ask_volume1),
-        volume=clean_nonneg_int(volume),
-        open_interest=clean_nonneg_int(open_interest),
-        open=clean_decimal_price(tick.get("open")),
-        candle_id=tick.get("candle_id"),
-        native_candle_ns=tick.get("native_candle_ns"),
-        quality=str(obs.get("age_quality") or "VALID"),
-        reject_reason=obs.get("reason"),
-        meta_revision=meta_revision,
-        owner_consumed_mono_ns=owner_consumed_mono_ns,
-    )
 
 
 def normalize_ctp_depth(

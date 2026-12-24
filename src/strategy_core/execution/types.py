@@ -8,7 +8,7 @@ real temporary Journal / native-fact payloads.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, TypedDict
 
 
 class SendState(StrEnum):
@@ -43,13 +43,6 @@ class BrokerOrderState(StrEnum):
     REJECTED = "REJECTED"
 
 
-class CloseBucket(StrEnum):
-    TODAY = "today"
-    HISTORICAL = "historical"
-    COMBINED = "combined"
-    UNKNOWN = "unknown"
-
-
 class ChildOrderRecord(TypedDict, total=False):
     """Minimal consumer contract for persisted child-order dicts read by risk, budget, and native-fact helpers."""
 
@@ -80,81 +73,3 @@ class ChildOrderRecord(TypedDict, total=False):
     last_cancel_dispatch: dict[str, Any] | None
     local_ttl_expiry: dict[str, Any] | None
     cross_day_local_expiry: dict[str, Any] | None
-
-
-class LocalOrderFactRecord(TypedDict):
-    """Typed view of an unacknowledged local-session ``LOCAL_ORDER`` fact dict."""
-
-    kind: Literal["LOCAL_ORDER"]
-    account_key: str
-    provider: str
-    contract_id: str
-    direction: str
-    native_offset: str
-    child_order_id: str
-    native_order_id: str
-    trading_day: str
-
-
-class BrokerOrderFactRecord(TypedDict):
-    """Typed view of a verified native ``ORDER`` fact dict."""
-
-    kind: Literal["ORDER"]
-    account_key: str
-    provider: str
-    contract_id: str
-    direction: str
-    native_offset: str
-    child_order_id: str
-    native_order_id: str
-    trading_day: str
-    status: BrokerOrderState | str
-    filled_qty: int
-    source_time_ns: NotRequired[str]
-    native_message: NotRequired[str]
-    rejection_category: NotRequired[str]
-    rejection_detail: NotRequired[str]
-
-
-class BrokerTradeFactRecord(TypedDict):
-    """Typed view of a normalized native ``TRADE`` fact dict."""
-
-    kind: Literal["TRADE"]
-    account_key: str
-    provider: str
-    contract_id: str
-    direction: str
-    native_offset: str
-    child_order_id: str
-    native_order_id: str
-    trading_day: str
-    native_trade_id: str
-    quantity: int
-    price: str
-    fill_day: str
-    source_time_ns: str
-
-
-class PreparedEffectRecord(TypedDict):
-    """Typed view of an execution effect committed to ``Journal.prepare`` before dispatch."""
-
-    id: str
-    kind: Literal["SEND", "CANCEL"]
-    child_order_id: str
-    contract_id: str
-    account_key: str
-    provider: str
-    trading_day: str
-    quantity: NotRequired[int]
-    limit_price: NotRequired[str]
-    native_offset: NotRequired[str]
-    direction: NotRequired[str]
-    price_intent: NotRequired[str]
-    order_source: NotRequired[str]
-    native_order_id: NotRequired[str]
-    reason: NotRequired[str]
-    cancel_attempt: NotRequired[int]
-    cancel_seq: NotRequired[int]
-    external_order: NotRequired[bool]
-    throttle_mono_s: NotRequired[str]
-    requested_wall_time: NotRequired[str]

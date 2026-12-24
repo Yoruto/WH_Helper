@@ -46,7 +46,7 @@
 
 ## 3. 所有减仓共用一次防重与数量检查
 
-**入口**　[runner.py](../../src/strategy_core/runtime/runner.py) 各退出分支，[order_dispatch.py](../../src/strategy_core/runtime/order_dispatch.py) 的 `_dispatch_close`、`_plan_close_offsets`、`_collect_active_close_orders`，[close_routes.py](../../src/strategy_core/execution/close_routes.py) 和 [executor.py](../../src/bridges/wh6/executor.py) 的 S06。验收 R04、R16、R17。
+**入口**　[runner.py](../../src/strategy_core/runtime/runner.py) 各退出分支，[order_dispatch.py](../../src/strategy_core/runtime/order_dispatch.py) 的 `_dispatch_close`、`_plan_close_offsets`、`_collect_active_close_orders`（注：该旧收集函数已于 v0.5.0 S01 清理，现行去重预留实现见 [close_plan.py](../../src/strategy_core/state/close_plan.py) 的 `collect_deduplicated_close_reservations`），[close_routes.py](../../src/strategy_core/execution/close_routes.py) 和 [executor.py](../../src/bridges/wh6/executor.py) 的 S06。验收 R04、R16、R17。
 
 继续复用 `actual_qty`、`target_max_qty`、`exit_target` 和 `pending_order`。止损、止盈、移动保护、半仓、尾盘、重试和超额收敛各自计算退出目标。统一由现有派发入口检查能否发出本次减仓。`urgent` 只改变优先级与退出价格，不能跳过授权、数量或防重条件。
 

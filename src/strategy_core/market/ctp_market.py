@@ -4,7 +4,7 @@ Architecture boundary (approved read-only exception):
 - Only MdApi market-data subscription is permitted; never creates TraderApi,
   never touches the temporary execution Journal, and has no trading control
   pipe access.
-- ``TQ_ONLY`` never imports any CTP DLL or starts a worker subprocess.
+- When disabled, never imports any CTP DLL or starts a worker subprocess.
 - Default isolation runs the native CTP MdApi receiver in a dedicated read-only
   child process communicating over bounded newline-delimited JSON IPC.
 """

@@ -70,17 +70,6 @@ def execution_resolved(order: Mapping[str, Any]) -> bool:
     return terminal(order) or locally_ttl_expired(order) or locally_cross_day_expired(order)
 
 
-def is_unconfirmed_local_order(order: Mapping[str, Any]) -> bool:
-    """Unified predicate for orders still waiting for broker acceptance without resolution."""
-    return (
-        order.get("send_state") in {"SEND_POSSIBLE", "CALL_RETURNED", "UNKNOWN"}
-        and order.get("native_id") is None
-        and order.get("broker_state") in {None, "NOT_SEEN"}
-        and not order.get("filled_qty")
-        and not execution_resolved(order)
-    )
-
-
 @dataclass(frozen=True)
 class OrderRisk:
     child_order_id: str
