@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 from contracts import (
     AccountConnectionReport,
@@ -19,7 +18,6 @@ from contracts import (
 )
 from workbench.error_catalog import translate_exception, translate_order_status
 from workbench.reasons import format_account_state_label
-from workbench.factory import create_bridge
 from workbench.services.models import (
     AccountRefreshOutcome,
     ActionLevel,
@@ -221,31 +219,6 @@ class AccountService:
     def __init__(self, bridge: TradingBridge, *, custom_bridge: bool = False) -> None:
         self.bridge = bridge
         self.custom_bridge = custom_bridge
-
-    def switch_bridge(
-        self,
-        bridge_name: str,
-        config: Mapping[str, Any],
-        *,
-        pid: int | None = None,
-        base_dir: Path | None = None,
-    ) -> TradingBridge:
-        if self.custom_bridge:
-            return self.bridge
-        if self.bridge.disconnect() is False:
-            raise BridgeError(
-                "旧 Bridge 尚未完成安全断开（后台线程/锁仍占用），已拒绝切换 Bridge",
-                code="E_BRIDGE_SWITCH_BLOCKED",
-            )
-        self.bridge = create_bridge(
-            bridge_name,
-            dict(config),
-            pid=pid,
-            dry_run=False,
-            base_dir=base_dir,
-            auto_relaunch_enabled=False,
-        )
-        return self.bridge
 
     def fetch_snapshot(self, *, timeout: float = 0.05, attempt_connect: bool = True) -> AccountRefreshOutcome:
         """Fetch AccountSnapshot (optionally attaching when disconnected) and evaluate connection."""

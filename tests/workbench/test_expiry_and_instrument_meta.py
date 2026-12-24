@@ -147,10 +147,10 @@ class TestExpiryAndInstrumentMetadata(unittest.TestCase):
         self.assertEqual(parsed_csv[0]["expiry_date"], "2027-05-19")
 
         with tempfile.TemporaryDirectory() as tmp:
-            xlsx_path = Path(tmp) / "symbols.xlsx"
-            save_symbols_file(sample, xlsx_path)
-            parsed_xlsx = load_symbols_file(xlsx_path, [], mode="replace", today=ref)
-            self.assertEqual(parsed_xlsx[0]["expiry_date"], "2027-05-19")
+            csv_path = Path(tmp) / "symbols.csv"
+            save_symbols_file(sample, csv_path)
+            parsed_file = load_symbols_file(csv_path, [], mode="replace", today=ref)
+            self.assertEqual(parsed_file[0]["expiry_date"], "2027-05-19")
 
         # Legacy CSV without expiry_date auto-fills standard expiry date
         legacy_csv = "品种名,合约代码,开仓偏移,止损偏移,止盈偏移\r\n白银,ag2702,182,50,164\r\n"

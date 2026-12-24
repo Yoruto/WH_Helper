@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -27,7 +26,6 @@ from workbench.widgets import ElidedLabel
 class WorkbenchHeaderBar(QWidget):
     """Pure-rendering header bar + funds strip emitting user intent signals."""
 
-    bridge_changed = Signal(str)
     launch_requested = Signal()
     start_requested = Signal()
     stop_requested = Signal()
@@ -44,6 +42,7 @@ class WorkbenchHeaderBar(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._bridge_name = default_bridge.strip().lower()
         self._custom_bridge = custom_bridge
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -70,20 +69,23 @@ class WorkbenchHeaderBar(QWidget):
 
         top_row.addStretch(1)
 
-        top_row.addWidget(QLabel("Bridge:"))
-        self.bridge_combo = QComboBox()
-        self.bridge_combo.addItem("文华6 (wh6)", "wh6")
-        self.bridge_combo.addItem("离线模拟 (mock)", "mock")
-        idx = self.bridge_combo.findData(default_bridge.lower())
-        if idx >= 0:
-            self.bridge_combo.setCurrentIndex(idx)
-        if custom_bridge:
-            self.bridge_combo.setEnabled(False)
+        if self._bridge_name == "wh6":
+            env_text = "文华6模拟"
+            env_tip = "当前交易通道：文华财经 6 模拟终端（离线模拟通道仅可通过命令行 --bridge mock 启用）"
+            is_mock = False
+        elif self._bridge_name == "mock":
+            env_text = "离线模拟 (MOCK)"
+            env_tip = "当前为命令行/测试离线模拟通道（--bridge mock），状态文件与文华6完全隔离"
+            is_mock = True
         else:
-            self.bridge_combo.currentIndexChanged.connect(
-                lambda _i=0: self.bridge_changed.emit(str(self.bridge_combo.currentData()))
-            )
-        top_row.addWidget(self.bridge_combo)
+            env_text = f"通道: {default_bridge}"
+            env_tip = f"当前交易通道：{default_bridge}"
+            is_mock = True
+        self.bridge_env_badge = QLabel(env_text)
+        self.bridge_env_badge.setObjectName("homeModeBadge")
+        self.bridge_env_badge.setProperty("live", is_mock)
+        self.bridge_env_badge.setToolTip(env_tip)
+        top_row.addWidget(self.bridge_env_badge)
 
         self.launch_btn = QPushButton("一键启动终端")
         self.launch_btn.clicked.connect(lambda _checked=False: self.launch_requested.emit())
@@ -228,12 +230,5 @@ class WorkbenchHeaderBar(QWidget):
         self.strategy_summary_label.setText(text)
 
     def set_running_state(self, running: bool) -> None:
-        if running:
-            self.bridge_combo.setEnabled(False)
-            self.start_btn.setEnabled(False)
-            self.stop_btn.setEnabled(True)
-        else:
-            if not self._custom_bridge:
-                self.bridge_combo.setEnabled(True)
-            self.start_btn.setEnabled(True)
-            self.stop_btn.setEnabled(False)
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)

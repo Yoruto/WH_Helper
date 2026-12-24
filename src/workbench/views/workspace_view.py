@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Sequence
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -26,7 +26,7 @@ from workbench.views.common import (
     repolish,
     selected_table_contract_id,
 )
-from workbench.widgets import ElidedLabel, MinuteCandles, StatusBadge, make_card
+from workbench.widgets import ElidedLabel, StatusBadge, make_card
 
 
 class WorkspaceSectionView(QTabWidget):
@@ -60,7 +60,7 @@ class WorkspaceSectionView(QTabWidget):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(8)
 
-        market_card = make_card("监控合约 (DSV 策略实时状态)", left_layout, stretch=3)
+        market_card = make_card("监控合约 (DSV 策略实时状态)", left_layout, stretch=1)
         self.sym_table = QTableWidget(0, 6)
         self.sym_table.setObjectName("dashboardGrid")
         self.sym_table.setHorizontalHeaderLabels(
@@ -94,19 +94,6 @@ class WorkspaceSectionView(QTabWidget):
         quick_row.addWidget(self.sync_watchlist_btn)
         market_card.addLayout(quick_row)
 
-        candle_card = make_card("分钟线与策略触发位", left_layout, stretch=2)
-        candle_hdr = QHBoxLayout()
-        self.candle_title_label = ElidedLabel("未选择合约", min_width=100)
-        self.candle_title_label.setObjectName("chartTitle")
-        self.candle_sub_label = ElidedLabel("1m OHLC · 虚线为实时多/空触发线与止损/止盈位", min_width=80)
-        self.candle_sub_label.setObjectName("chartSource")
-        self.candle_sub_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        candle_hdr.addWidget(self.candle_title_label, 1)
-        candle_hdr.addWidget(self.candle_sub_label, 1)
-        candle_card.addLayout(candle_hdr)
-        self.candles_widget = MinuteCandles()
-        candle_card.addWidget(self.candles_widget, 1)
-
         right_split = QSplitter(Qt.Orientation.Vertical)
         right_split.setChildrenCollapsible(False)
         right_split.setHandleWidth(8)
@@ -126,6 +113,7 @@ class WorkspaceSectionView(QTabWidget):
             "日内振幅 / 几何上限",
             "持仓 / 止损 / 止盈",
             "最后报价 (买一/卖一)",
+            "行情时间",
         ):
             band = QFrame()
             band.setObjectName("decisionField")
@@ -253,17 +241,12 @@ class WorkspaceSectionView(QTabWidget):
                 item.setText(text)
 
     def render_explanation(self, exp: SelectedExplanationView) -> None:
-        self.candle_title_label.setText(exp.candle_title)
-        self.candles_widget.select(exp.contract_id)
         self.decision_status.setText(exp.status_text)
         self.decision_status.setProperty("tone", exp.status_tone)
         repolish(self.decision_status)
         for field_name, value_text in exp.fields.items():
             self.decision_fields[field_name].setText(value_text)
         self.decision_reason.setText(exp.reason_text)
-
-    def update_candles(self, contract_id: str, bars: Sequence[Any], chart_lines: dict[str, str]) -> None:
-        self.candles_widget.update_contract_bars(contract_id, list(bars), chart_lines)
 
     def render_strategy_states(self, rows: Sequence[Sequence[str]]) -> None:
         fill_table_rows(self.strategy_state_table, rows)

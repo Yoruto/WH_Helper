@@ -66,7 +66,6 @@ from workbench.services.symbol_io import SymbolIoError, load_symbols_file, save_
 from workbench.styles import STYLE
 from workbench.view_state import (
     DISCONNECTED_FUNDS_STRIP,
-    compute_chart_lines,
     compute_symbol_metrics,
     derive_account_banner,
     derive_alert_banner,
@@ -206,14 +205,15 @@ class StrategyWorkbench(QMainWindow):
         self._deferred_close_dialog_open: bool = False
         self._checking_account: bool = False
         self._resuming_pause: bool = False
-        self._base_window_title = f"WH_Helper 策略工作台 (DSV {ver_tag})"
-        self.setWindowTitle(self._base_window_title)
         resolved_bridge_name = (
             self._bridge.get_status().bridge_name
             if self._custom_bridge
             else (bridge_name or self.config.get("bridge", "wh6"))
         )
         self._config_service.active_bridge_name = str(resolved_bridge_name).strip().lower()
+        title_suffix = " [离线模拟 MOCK]" if self._config_service.active_bridge_name == "mock" else ""
+        self._base_window_title = f"WH_Helper 策略工作台 (DSV {ver_tag}){title_suffix}"
+        self.setWindowTitle(self._base_window_title)
         auto_wh6_path: Path | None = None
         if not self._custom_bridge and self._config_service.active_bridge_name == "wh6":
             try:
@@ -307,8 +307,8 @@ class StrategyWorkbench(QMainWindow):
 
     # --- Compatibility proxies to child View widgets ---
     @property
-    def bridge_combo(self):
-        return self._header_bar.bridge_combo
+    def bridge_env_badge(self):
+        return self._header_bar.bridge_env_badge
 
     @property
     def start_btn(self):
@@ -363,10 +363,6 @@ class StrategyWorkbench(QMainWindow):
         return self._workspace_view.decision_reason
 
     @property
-    def candles_widget(self):
-        return self._workspace_view.candles_widget
-
-    @property
     def ord_table(self):
         return self._orders_view.ord_table
 
@@ -416,7 +412,6 @@ class StrategyWorkbench(QMainWindow):
             custom_bridge=self._custom_bridge,
             parent=panel,
         )
-        self._header_bar.bridge_changed.connect(self._on_bridge_changed)
         self._header_bar.launch_requested.connect(self.launch_terminal)
         self._header_bar.start_requested.connect(lambda: self.start_engine(interactive=True))
         self._header_bar.stop_requested.connect(self.stop_engine)
@@ -943,7 +938,7 @@ class StrategyWorkbench(QMainWindow):
             self,
             title,
             "",
-            "合约清单 (*.xlsx *.csv);;Excel (*.xlsx);;CSV (*.csv)",
+            "CSV 合约清单 (*.csv)",
         )
         if not path:
             return
@@ -979,10 +974,11 @@ class StrategyWorkbench(QMainWindow):
         self._refresh_session_table()
         QMessageBox.information(self, res.title or "导入成功", res.message)
 
-    def _prompt_export_symbols(self, fmt: str) -> None:
-        default_name = "WH_Helper_symbols.xlsx" if fmt == "xlsx" else "WH_Helper_symbols.csv"
-        filt = "Excel (*.xlsx)" if fmt == "xlsx" else "CSV (*.csv)"
-        path, _ = QFileDialog.getSaveFileName(self, "导出合约清单", default_name, filt)
+    def _prompt_export_symbols(self, fmt: str = "csv") -> None:
+        del fmt
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 CSV 合约清单", "WH_Helper_symbols.csv", "CSV 合约清单 (*.csv)"
+        )
         if not path:
             return
         try:
@@ -1068,104 +1064,6 @@ class StrategyWorkbench(QMainWindow):
         QMessageBox.information(self, res.title or "换月完成", res.message)
 
     # --- Bridge, account & engine orchestration ---
-    def _restore_bridge_combo(self, bridge_name: str) -> None:
-        self.bridge_combo.blockSignals(True)
-        try:
-            idx = self.bridge_combo.findData(bridge_name.strip().lower())
-            if idx < 0:
-                idx = self.bridge_combo.findText(bridge_name)
-            if idx >= 0:
-                self.bridge_combo.setCurrentIndex(idx)
-        finally:
-            self.bridge_combo.blockSignals(False)
-
-    def _on_bridge_changed(self, bridge_name: str) -> None:
-        if self._custom_bridge:
-            return
-        prev_bridge_name = self._config_service.active_bridge_name
-        if (
-            self._engine_ctrl.has_active_threads()
-            or self._engine_ctrl.desired_running
-            or self._engine_ctrl.closing_pending
-        ):
-            self._restore_bridge_combo(prev_bridge_name)
-            self.append_log("[WARN] 策略引擎或后台刷新线程尚未退出，禁止切换 Bridge")
-            if self._is_interactive_ui(None):
-                QMessageBox.warning(self, "禁止切换", "请先等待策略与后台线程完全退出后再切换 Bridge。")
-            return
-        target_bridge_name = bridge_name.strip().lower()
-        target_state_file = self._config_service.state_file_path(bridge_name=target_bridge_name)
-        acquired_state_lock: InstanceLock | None = None
-        if self._instance_lock is not None and self._instance_lock.is_acquired:
-            candidate_state_lock = InstanceLock(target_state_file, app_root_dir=self._config_service.base_dir)
-            if candidate_state_lock.identity.key != self._instance_lock.identity.key:
-                try:
-                    candidate_state_lock.acquire()
-                    acquired_state_lock = candidate_state_lock
-                except InstanceAlreadyRunningError as exc:
-                    self._restore_bridge_combo(prev_bridge_name)
-                    self.append_log(f"[ERROR] 切换至 {bridge_name} 失败（状态文件已被占用）: {exc}")
-                    if self._is_interactive_ui(None):
-                        QMessageBox.warning(self, "状态文件已被占用", str(exc))
-                    return
-
-        acquired_temp_lock: InstanceLock | None = None
-        if target_bridge_name == "wh6" and (self._wh6_terminal_lock is None or not self._wh6_terminal_lock.is_acquired):
-            temp_lock = InstanceLock(
-                target_state_file,
-                identity=build_wh6_terminal_lock_identity(),
-            )
-            try:
-                temp_lock.acquire()
-                acquired_temp_lock = temp_lock
-            except InstanceAlreadyRunningError as exc:
-                if acquired_state_lock is not None:
-                    acquired_state_lock.release()
-                self._restore_bridge_combo(prev_bridge_name)
-                self.append_log(f"[ERROR] 切换至 WH6 失败: {exc}")
-                if self._is_interactive_ui(None):
-                    QMessageBox.warning(self, "WH6 终端已被占用", str(exc))
-                return
-        try:
-            self._account_service.switch_bridge(
-                bridge_name,
-                self.config,
-                pid=self.pid,
-                base_dir=self._config_service.base_dir,
-            )
-        except Exception as exc:
-            if acquired_temp_lock is not None:
-                acquired_temp_lock.release()
-            if acquired_state_lock is not None:
-                acquired_state_lock.release()
-            self._restore_bridge_combo(prev_bridge_name)
-            self.append_log(f"[ERROR] 切换交易通道失败: {translate_exception(exc)}")
-            return
-        if acquired_state_lock is not None:
-            old_state_lock = self._instance_lock
-            self._instance_lock = acquired_state_lock
-            if old_state_lock is not None:
-                old_state_lock.release()
-        if acquired_temp_lock is not None:
-            self._wh6_terminal_lock = acquired_temp_lock
-        elif target_bridge_name != "wh6" and self._wh6_terminal_lock is not None:
-            self._wh6_terminal_lock.release()
-            self._wh6_terminal_lock = None
-        self._config_service.active_bridge_name = target_bridge_name
-        self._latest_snapshot = None
-        self._latest_account_report = None
-        self._last_account_state = None
-        self._latest_events.clear()
-        self._latest_warnings.clear()
-        self._last_logged_warnings.clear()
-        self._last_logged_reason.clear()
-        self._last_day_stop_state.clear()
-        self.append_log(f"切换 Bridge -> {bridge_name} (实单执行 | 状态文件: {self._config_service.state_file_path()})")
-        self._load_saved_states()
-        self._populate_symbols_table()
-        self.refresh_account_snapshot()
-        self._refresh_diagnostics()
-
     def sync_watchlist_to_bridge(self) -> WatchlistSyncResult | None:
         contracts = self._config_service.active_watchlist_contracts(self._latest_snapshot)
         res = self._account_service.sync_watchlist(contracts)
@@ -1608,14 +1506,9 @@ class StrategyWorkbench(QMainWindow):
             spec = self._config_service.find_symbol(cid) or {}
             reason = ev["outcome"]["decision"].get("reason", "")
             st = ev.get("strategy_state") or {}
-            pos = st.get("position")
-            triggers = ev.get("trigger_prices") or {}
 
             if row is not None:
                 self._workspace_view.update_symbol_row(row, *derive_symbol_row_update(spec, ev, engine_running=running))
-                bars = ev.get("bars") or []
-                if bars:
-                    self._workspace_view.update_candles(cid, bars, compute_chart_lines(triggers, pos))
 
             exec_res = ev.get("exec_result")
             if exec_res is not None:

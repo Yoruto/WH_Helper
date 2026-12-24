@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
 from typing import Any, Mapping, Sequence
@@ -29,6 +29,8 @@ from workbench.reasons import (
     format_warning_text,
     status_badge_for_decision,
 )
+
+_BEIJING = timezone(timedelta(hours=8))
 
 ACCOUNT_STATE_LABELS: dict[AccountConnectionState, str] = {
     AccountConnectionState.CONNECTED: "已连接 (CONNECTED)",
@@ -98,26 +100,35 @@ def fmt_focus(last_val: Any, triggers: Mapping[str, str], spec: Mapping[str, Any
     return f"多 {fmt_price(long_line)} / 空 {fmt_price(short_line)}"
 
 
-def compute_chart_lines(
-    triggers: Mapping[str, str] | None,
-    position: Mapping[str, Any] | None,
-) -> dict[str, str]:
-    """Compute trigger + stop/profit horizontal overlay lines for the minute candles chart."""
-    chart_lines: dict[str, str] = dict(triggers or {})
-    if position:
-        try:
-            theory_d = Decimal(str(position["theory"]))
-            stop_d = Decimal(str(position["stop"]))
-            profit_d = Decimal(str(position["profit"]))
-            if position.get("direction") == "LONG":
-                chart_lines["STOP"] = format((theory_d - stop_d).normalize(), "f")
-                chart_lines["PROFIT"] = format((theory_d + profit_d).normalize(), "f")
-            else:
-                chart_lines["STOP"] = format((theory_d + stop_d).normalize(), "f")
-                chart_lines["PROFIT"] = format((theory_d - profit_d).normalize(), "f")
-        except (InvalidOperation, ValueError, KeyError):
-            pass
-    return chart_lines
+def _format_quote_time(raw: Any) -> str:
+    """Format ISO UTC quote timestamp into Beijing wall clock, or '未知' if absent/invalid."""
+    text = str(raw or "").strip()
+    if not text:
+        return "未知"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(_BEIJING)
+        return dt.strftime("%H:%M:%S")
+    except ValueError:
+        return text
+
+
+def _compute_position_levels(position: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Compute theoretical stop-loss and take-profit price levels for an open position."""
+    try:
+        theory_d = Decimal(str(position["theory"]))
+        stop_d = Decimal(str(position["stop"]))
+        profit_d = Decimal(str(position["profit"]))
+        if position.get("direction") == "LONG":
+            stop_px = fmt_price(theory_d - stop_d)
+            profit_px = fmt_price(theory_d + profit_d)
+        else:
+            stop_px = fmt_price(theory_d + stop_d)
+            profit_px = fmt_price(theory_d - profit_d)
+        return stop_px, profit_px
+    except (InvalidOperation, ValueError, KeyError):
+        return None, None
 
 
 @dataclass(frozen=True)
@@ -649,7 +660,6 @@ def derive_symbols_tables(
 @dataclass(frozen=True)
 class SelectedExplanationView:
     contract_id: str
-    candle_title: str
     status_text: str
     status_tone: str
     fields: dict[str, str]
@@ -701,15 +711,20 @@ def derive_selected_explanation(
 
     if pos:
         side_cn = "多" if pos.get("direction") == "LONG" else "空"
-        pos_field = (
-            f"{side_cn}{_format_pos_qty(pos)}手 @ {fmt_price(pos.get('theory'))} | "
-            f"止{pos.get('stop')} / 盈{pos.get('profit')}"
-        )
+        stop_px, profit_px = _compute_position_levels(pos)
+        if stop_px is not None and profit_px is not None:
+            pos_field = f"{side_cn}{_format_pos_qty(pos)}手 @ {fmt_price(pos.get('theory'))} | 止损 {stop_px} / 止盈 {profit_px}"
+        else:
+            pos_field = (
+                f"{side_cn}{_format_pos_qty(pos)}手 @ {fmt_price(pos.get('theory'))} | "
+                f"止{pos.get('stop')} / 盈{pos.get('profit')}"
+            )
     else:
         pos_field = "无持仓"
 
     bid1 = fmt_price(ev.get("bid1")) if ev else "--"
     ask1 = fmt_price(ev.get("ask1")) if ev else "--"
+    quote_time_text = _format_quote_time(ev.get("quote_time") if ev else None)
 
     fields = {
         "多头触发": fmt_price(long_line),
@@ -718,6 +733,7 @@ def derive_selected_explanation(
         "日内振幅 / 几何上限": f"{fmt_price(amp)} / {fmt_price(geom)}",
         "持仓 / 止损 / 止盈": pos_field,
         "最后报价 (买一/卖一)": f"{fmt_price(last_val)} ({bid1} / {ask1})",
+        "行情时间": quote_time_text,
     }
 
     lines: list[str] = [format_reason_text(reason)]
@@ -736,7 +752,6 @@ def derive_selected_explanation(
 
     return SelectedExplanationView(
         contract_id=cid,
-        candle_title=f"{cid}  {spec.get('name', '')}",
         status_text=f"{cid} · {badge_text}",
         status_tone=tone,
         fields=fields,

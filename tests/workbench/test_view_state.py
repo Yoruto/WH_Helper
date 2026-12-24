@@ -23,7 +23,6 @@ from contracts import (
 )
 from workbench.view_state import (
     DISCONNECTED_FUNDS_STRIP,
-    compute_chart_lines,
     compute_symbol_metrics,
     derive_account_banner,
     derive_alert_banner,
@@ -58,12 +57,21 @@ class ViewStateZeroQtTests(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     self.assertFalse(node.module.startswith("PySide6"), f"{rel} imports {node.module}")
 
-    def test_fmt_price_focus_and_chart_lines(self) -> None:
+    def test_fmt_price_focus_and_selected_explanation_levels(self) -> None:
         self.assertEqual(fmt_price(None), "--")
         self.assertEqual(fmt_price("0.00"), "0")
         self.assertEqual(fmt_price("4010.500"), "4010.5")
 
-        spec = {"open_offset": "20", "stop_offset": "10", "profit_offset": "30", "multiplier": "10", "order_volume": 2}
+        spec = {
+            "contract_id": "CFFEX.IF2701",
+            "name": "沪深300",
+            "enabled": True,
+            "open_offset": "20",
+            "stop_offset": "10",
+            "profit_offset": "30",
+            "multiplier": "10",
+            "order_volume": 2,
+        }
         self.assertEqual(fmt_focus(None, {}, spec), "开±20 / 止10 / 盈30")
         self.assertIn("多 4015", fmt_focus("4010", {"LONG": "4015", "SHORT": "3975"}, spec))
         self.assertIn("空 3975", fmt_focus("3980", {"LONG": "4015", "SHORT": "3975"}, spec))
@@ -72,19 +80,42 @@ class ViewStateZeroQtTests(unittest.TestCase):
         self.assertEqual(geom, "30")
         self.assertIn("单次止损=200.0元", summary)
 
-        lines_long = compute_chart_lines(
-            {"LONG": "4015"},
-            {"direction": "LONG", "theory": "4015", "stop": "10", "profit": "30"},
+        exp_long = derive_selected_explanation(
+            spec,
+            {
+                "last": "4018",
+                "bid1": "4017.8",
+                "ask1": "4018.2",
+                "quote_time": "2026-12-21T01:30:05+00:00",
+                "trigger_prices": {"LONG": "4015", "SHORT": "3975"},
+                "outcome": {"decision": {"reason": "HOLDING"}},
+                "strategy_state": {
+                    "position": {"direction": "LONG", "qty": 2, "theory": "4015", "stop": "10", "profit": "30"}
+                },
+            },
+            None,
+            engine_running=True,
         )
-        self.assertEqual(lines_long["STOP"], "4005")
-        self.assertEqual(lines_long["PROFIT"], "4045")
+        self.assertIn("止损 4005", exp_long.fields["持仓 / 止损 / 止盈"])
+        self.assertIn("止盈 4045", exp_long.fields["持仓 / 止损 / 止盈"])
+        self.assertEqual(exp_long.fields["行情时间"], "09:30:05")
 
-        lines_short = compute_chart_lines(
-            {"SHORT": "3975"},
-            {"direction": "SHORT", "theory": "3975", "stop": "10", "profit": "30"},
+        exp_short = derive_selected_explanation(
+            spec,
+            {
+                "last": "3970",
+                "trigger_prices": {"LONG": "4015", "SHORT": "3975"},
+                "outcome": {"decision": {"reason": "HOLDING"}},
+                "strategy_state": {
+                    "position": {"direction": "SHORT", "qty": 1, "theory": "3975", "stop": "10", "profit": "30"}
+                },
+            },
+            None,
+            engine_running=True,
         )
-        self.assertEqual(lines_short["STOP"], "3985")
-        self.assertEqual(lines_short["PROFIT"], "3945")
+        self.assertIn("止损 3985", exp_short.fields["持仓 / 止损 / 止盈"])
+        self.assertIn("止盈 3945", exp_short.fields["持仓 / 止损 / 止盈"])
+        self.assertEqual(exp_short.fields["行情时间"], "未知")
 
     def test_derive_account_bridge_feed_and_funds_banners(self) -> None:
         rep_ok = AccountConnectionReport(

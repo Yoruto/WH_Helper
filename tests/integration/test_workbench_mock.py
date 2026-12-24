@@ -258,8 +258,9 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 self.assertEqual(win.sym_table.item(0, 1).text(), "4010")
                 self.assertIn("4015", win.decision_fields["多头触发"].text())
                 self.assertIn("3975", win.decision_fields["空头触发"].text())
+                self.assertEqual(win.decision_fields["行情时间"].text(), "未知")
                 self.assertIn("价格尚未到达多/空触发线", win.decision_reason.text())
-                self.assertEqual(win.candles_widget._code, first_cid)
+                self.assertFalse(hasattr(win, "candles_widget"))
             finally:
                 win.close()
                 app.processEvents()
@@ -613,8 +614,11 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 win._bridge.seed_position("CFFEX.IF2701", "LONG", today_qty=1, avg_price="4000")  # type: ignore[attr-defined]
                 self.assertTrue(win.start_engine(interactive=False))
                 app.processEvents()
-                # Switching bridge while engine running is blocked
-                win._on_bridge_changed("wh6")
+                # Mock bridge is CLI-only (W4): no runtime UI bridge dropdown/switcher, prominent env badge shown
+                self.assertFalse(hasattr(win, "bridge_combo"))
+                self.assertFalse(hasattr(win, "_on_bridge_changed"))
+                self.assertIn("MOCK", win.bridge_env_badge.text())
+                self.assertIn("MOCK", win.windowTitle())
                 self.assertEqual(win._config_service.active_bridge_name, "mock")
 
                 win.stop_engine()

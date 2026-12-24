@@ -40,7 +40,6 @@ from workbench.services.main_contract_service import (
 from workbench.services.symbol_io import (
     SymbolIoError,
     export_symbols_csv_bytes,
-    export_symbols_xlsx_bytes,
     load_symbols_file,
     parse_symbols_csv_text,
     save_symbols_file,
@@ -196,12 +195,24 @@ class TestSymbolCsvAndXlsxIo(unittest.TestCase):
         self.assertEqual(parsed_csv[1]["order_volume"], 0)
 
         with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "symbols.csv"
+            save_symbols_file(sample, csv_path)
+            parsed_file = load_symbols_file(csv_path, [], mode="replace", today=ref)
+            self.assertEqual(len(parsed_file), 2)
+            self.assertEqual(parsed_file[0]["tick_size"], "2")
+            self.assertEqual(parsed_file[1]["multiplier"], "200")
+
+            # Legacy .xlsx path is explicitly rejected with clear CSV guidance (W3)
             xlsx_path = Path(tmp) / "symbols.xlsx"
-            save_symbols_file(sample, xlsx_path)
-            parsed_xlsx = load_symbols_file(xlsx_path, [], mode="replace", today=ref)
-            self.assertEqual(len(parsed_xlsx), 2)
-            self.assertEqual(parsed_xlsx[0]["tick_size"], "2")
-            self.assertEqual(parsed_xlsx[1]["multiplier"], "200")
+            with self.assertRaises(SymbolIoError) as save_ctx:
+                save_symbols_file(sample, xlsx_path)
+            self.assertIn("CSV", save_ctx.exception.message)
+            self.assertFalse(xlsx_path.exists())
+
+            xlsx_path.write_bytes(b"PK\x03\x04dummy")
+            with self.assertRaises(SymbolIoError) as load_ctx:
+                load_symbols_file(xlsx_path, [], mode="replace", today=ref)
+            self.assertIn("CSV", load_ctx.exception.message)
 
         # OnlineTrader minimal CSV format (no tick_size/multiplier/wh6_code)
         ot_csv = "品种名,合约代码,开仓偏移,止损偏移,止盈偏移,下单手数,半仓比例\r\n菜油,OI2705,70,15,63,自动,40%\r\n"

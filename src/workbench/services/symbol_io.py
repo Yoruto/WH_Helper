@@ -1,16 +1,14 @@
-"""Batch CSV and XLSX import/export for WH_Helper symbol lists (pure stdlib, zero Qt)."""
+"""Batch CSV import/export for WH_Helper symbol lists (pure stdlib, zero Qt)."""
 
 from __future__ import annotations
 
 import csv
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
-from xml.etree import ElementTree as ET
-from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from strategy_core.runtime import default_symbol_spec, resolve_contract_id
 from workbench.instrument_identity import (
@@ -23,9 +21,6 @@ from workbench.instrument_identity import (
 )
 
 MAX_CSV_BYTES = 262_144
-MAX_WORKBOOK_BYTES = 2_097_152
-MAX_PART_BYTES = 4_194_304
-MAX_COLUMNS = 32
 MAX_IMPORT_SYMBOLS = 60
 
 EXPORT_FIELDS = (
@@ -86,17 +81,9 @@ _HEADER_ALIASES: dict[str, str] = {
 _REQUIRED_FIELDS = frozenset({"contract_id", "open_offset", "stop_offset", "profit_offset"})
 _NUMBER_RE = re.compile(r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?\Z")
 
-_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-_MAIN = "{" + _MAIN_NS + "}"
-_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-_OFFICE_REL = "{" + _REL_NS + "}"
-_PKG_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
-ET.register_namespace("", _MAIN_NS)
-ET.register_namespace("r", _REL_NS)
-
 
 class SymbolIoError(ValueError):
-    """Structured error raised during CSV/XLSX symbol import or export."""
+    """Structured error raised during CSV symbol import or export."""
 
     def __init__(self, message: str, *, line: int | None = None, field: str | None = None) -> None:
         super().__init__(message)
@@ -374,193 +361,6 @@ def export_symbols_csv_bytes(symbols: Sequence[Mapping[str, Any]]) -> bytes:
     return stream.getvalue().encode("utf-8-sig")
 
 
-# --- Minimal stdlib XLSX reader & writer ---
-
-
-def _xlsx_part(archive: ZipFile, path: str) -> ET.Element:
-    part = archive.getinfo(path)
-    if part.file_size > MAX_PART_BYTES:
-        raise ValueError("工作表体积超出限制")
-    text = archive.read(part).decode("utf-8-sig")
-    if "<!DOCTYPE" in text or "<!ENTITY" in text:
-        raise ValueError("工作表包含不支持的 XML 实体")
-    return ET.fromstring(text)
-
-
-def _xlsx_inline_text(parent: ET.Element) -> str:
-    return "".join(node.text or "" for node in parent.iter(_MAIN + "t"))
-
-
-def _xlsx_cell_text(cell: ET.Element, strings: list[str]) -> str:
-    if cell.find(_MAIN + "f") is not None:
-        raise ValueError("请使用纯数值/文本单元格（不支持公式）")
-    kind = cell.get("t", "n")
-    if kind == "inlineStr":
-        return _xlsx_inline_text(cell)
-    text = cell.findtext(_MAIN + "v", "")
-    if not text or kind == "str":
-        return text
-    if kind == "s" and re.fullmatch(r"0|[1-9][0-9]{0,8}", text):
-        return strings[int(text)]
-    if kind == "b":
-        return "true" if text == "1" else "false"
-    if kind != "n" or len(text) > 48:
-        raise ValueError("存在不支持的单元格类型")
-    val = Decimal(text)
-    if not val.is_finite():
-        raise ValueError("数值单元格无效")
-    return _decimal_text(val)
-
-
-def _read_xlsx_rows(archive: ZipFile) -> list[tuple[int, list[str]]]:
-    names = archive.namelist()
-    if len(names) > 128 or len(names) != len(set(names)):
-        raise ValueError("工作簿结构异常")
-    workbook = _xlsx_part(archive, "xl/workbook.xml")
-    sheet = workbook.find(f"{_MAIN}sheets/{_MAIN}sheet")
-    if sheet is None:
-        raise ValueError("工作簿中未找到工作表")
-    relations = _xlsx_part(archive, "xl/_rels/workbook.xml.rels")
-    relation = next((item for item in relations if item.get("Id") == sheet.get(_OFFICE_REL + "id")), None)
-    if relation is None:
-        raise ValueError("工作表关系缺失")
-    target = relation.get("Target", "")
-    if (
-        relation.get("TargetMode") == "External"
-        or not relation.get("Type", "").endswith("/worksheet")
-        or not re.fullmatch(r"(?:/xl/)?worksheets/[A-Za-z0-9_.-]+\.xml", target)
-    ):
-        raise ValueError("工作表路径不合法")
-    sheet_path = target.lstrip("/") if target.startswith("/") else "xl/" + target
-    strings: list[str] = []
-    if "xl/sharedStrings.xml" in names:
-        strings = [
-            _xlsx_inline_text(item) for item in _xlsx_part(archive, "xl/sharedStrings.xml").findall(_MAIN + "si")
-        ]
-    data = _xlsx_part(archive, sheet_path).find(_MAIN + "sheetData")
-    if data is None:
-        return []
-    rows: list[tuple[int, list[str]]] = []
-    previous_row = 0
-    for row in data.findall(_MAIN + "row"):
-        row_number = int(row.get("r", "0"))
-        if not previous_row < row_number <= MAX_IMPORT_SYMBOLS + 2:
-            raise ValueError("工作表行号超出支持范围")
-        previous_row = row_number
-        cells: dict[int, str] = {}
-        for cell in row.findall(_MAIN + "c"):
-            ref = re.fullmatch(r"([A-Z]{1,2})([1-9][0-9]{0,4})", cell.get("r", ""))
-            if ref is None or int(ref[2]) != row_number:
-                raise ValueError("工作表单元格地址无效")
-            col = 0
-            for ch in ref[1]:
-                col = 26 * col + ord(ch) - 64
-            if col > MAX_COLUMNS or col in cells:
-                raise ValueError("工作表列索引异常")
-            cells[col] = _xlsx_cell_text(cell, strings)
-        if any(cells.values()):
-            rows.append((row_number, [cells.get(c, "") for c in range(1, max(cells) + 1)]))
-    return rows
-
-
-def _col_letter(index: int) -> str:
-    result = ""
-    while index:
-        index, rem = divmod(index - 1, 26)
-        result = chr(65 + rem) + result
-    return result
-
-
-def _xml_bytes(element: ET.Element) -> bytes:
-    return ET.tostring(element, encoding="utf-8", xml_declaration=True)
-
-
-def export_symbols_xlsx_bytes(symbols: Sequence[Mapping[str, Any]]) -> bytes:
-    """Build a minimal valid XLSX workbook containing the configured symbol list."""
-    rows: list[list[str]] = [list(EXPORT_HEADERS)]
-    for sym in symbols:
-        cid = resolve_contract_id(dict(sym))
-        vol = int(sym.get("order_volume", 1) or 0)
-        rows.append(
-            [
-                str(sym.get("name", "")),
-                cid,
-                str(sym.get("open_offset", "0")),
-                str(sym.get("stop_offset", "0")),
-                str(sym.get("profit_offset", "0")),
-                "自动" if vol == 0 else str(vol),
-                str(sym.get("half_close_ratio", "0.4")),
-                str(sym.get("hysteresis_points", "0")),
-                str(sym.get("code_new", "")),
-                str(sym.get("tick_size", "1")),
-                str(sym.get("multiplier", "10")),
-                str(sym.get("wh6_code") or cid.split(".", 1)[-1]),
-                "启用" if bool(sym.get("enabled", True)) else "停用",
-                str(sym.get("expiry_date") or ""),
-            ]
-        )
-
-    widths = [16, 16, 11, 11, 11, 11, 11, 10, 14, 12, 10, 12, 10, 13]
-    sheet = ET.Element(_MAIN + "worksheet")
-    cols_count = len(EXPORT_HEADERS)
-    ET.SubElement(sheet, _MAIN + "dimension", {"ref": f"A1:{_col_letter(cols_count)}{max(1, len(rows))}"})
-    views = ET.SubElement(sheet, _MAIN + "sheetViews")
-    view = ET.SubElement(views, _MAIN + "sheetView", {"workbookViewId": "0"})
-    ET.SubElement(
-        view, _MAIN + "pane", {"ySplit": "1", "topLeftCell": "A2", "activePane": "bottomLeft", "state": "frozen"}
-    )
-    cols_el = ET.SubElement(sheet, _MAIN + "cols")
-    for idx, w in enumerate(widths, 1):
-        ET.SubElement(cols_el, _MAIN + "col", {"min": str(idx), "max": str(idx), "width": str(w), "customWidth": "1"})
-    data_el = ET.SubElement(sheet, _MAIN + "sheetData")
-    for r_idx, row_vals in enumerate(rows, 1):
-        row_el = ET.SubElement(data_el, _MAIN + "row", {"r": str(r_idx)})
-        for c_idx, val in enumerate(row_vals, 1):
-            cell_el = ET.SubElement(row_el, _MAIN + "c", {"r": f"{_col_letter(c_idx)}{r_idx}", "t": "inlineStr"})
-            is_el = ET.SubElement(cell_el, _MAIN + "is")
-            t_el = ET.SubElement(is_el, _MAIN + "t", {"{http://www.w3.org/XML/1998/namespace}space": "preserve"})
-            t_el.text = val
-    ET.SubElement(sheet, _MAIN + "autoFilter", {"ref": f"A1:{_col_letter(cols_count)}{max(1, len(rows))}"})
-
-    content_types = (
-        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        b'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        b'<Default Extension="xml" ContentType="application/xml"/>'
-        b'<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-        b'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-        b"</Types>"
-    )
-    root_rels = (
-        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
-        b"</Relationships>"
-    )
-    workbook_xml = (
-        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-        b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        b'<sheets><sheet name="\xe5\x93\x81\xe7\xa7\x8d\xe5\x88\x97\xe8\xa1\xa8" sheetId="1" r:id="rId1"/></sheets>'
-        b"</workbook>"
-    )
-    wb_rels = (
-        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
-        b"</Relationships>"
-    )
-
-    buf = BytesIO()
-    with ZipFile(buf, "w", compression=ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types)
-        zf.writestr("_rels/.rels", root_rels)
-        zf.writestr("xl/workbook.xml", workbook_xml)
-        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
-        zf.writestr("xl/worksheets/sheet1.xml", _xml_bytes(sheet))
-    return buf.getvalue()
-
-
 def load_symbols_file(
     path: str | Path,
     existing_symbols: Sequence[Mapping[str, Any]],
@@ -568,46 +368,13 @@ def load_symbols_file(
     mode: str = "replace",
     today: date | None = None,
 ) -> list[dict[str, Any]]:
-    """Load and validate a symbol list from either .csv or .xlsx."""
+    """Load and validate a symbol list from a UTF-8 CSV file."""
     target = Path(path)
     suffix = target.suffix.lower()
-    if suffix == ".xlsx":
-        try:
-            with target.open("rb") as fh:
-                if fh.seek(0, 2) > MAX_WORKBOOK_BYTES:
-                    raise ValueError("XLSX 文件超过 2 MB 上限")
-                fh.seek(0)
-                with ZipFile(fh) as archive:
-                    rows = _read_xlsx_rows(archive)
-            if not rows or rows[0][0] != 1:
-                raise ValueError("工作表首行必须为表头")
-            width = len(rows[0][1])
-            stream = StringIO(newline="")
-            writer = csv.writer(stream)
-            prev_row = 0
-            for row_num, cells in rows:
-                writer.writerows([[]] * (row_num - prev_row - 1))
-                writer.writerow(cells + [""] * (width - len(cells)))
-                prev_row = row_num
-        except (
-            OSError,
-            BadZipFile,
-            ET.ParseError,
-            UnicodeError,
-            InvalidOperation,
-            ValueError,
-            KeyError,
-            IndexError,
-        ) as exc:
-            raise SymbolIoError(f"无法读取 XLSX 品种表：{exc}") from exc
-        return parse_symbols_csv_text(
-            stream.getvalue(),
-            existing_symbols,
-            mode=mode,
-            escaped_names=False,
-            today=today,
+    if suffix in {".xlsx", ".xls"}:
+        raise SymbolIoError(
+            "当前仅支持 CSV (.csv) 合约清单；请先在 Excel 或 WPS 中将该文件另存为 CSV (UTF-8) 后再导入。"
         )
-
     try:
         with target.open("rb") as fh:
             raw = fh.read(MAX_CSV_BYTES + 1)
@@ -617,9 +384,11 @@ def load_symbols_file(
 
 
 def save_symbols_file(symbols: Sequence[Mapping[str, Any]], path: str | Path) -> Path:
-    """Export symbols to .xlsx or .csv based on file extension."""
+    """Export symbols to a UTF-8-BOM CSV file."""
     target = Path(path)
-    data = export_symbols_xlsx_bytes(symbols) if target.suffix.lower() == ".xlsx" else export_symbols_csv_bytes(symbols)
+    if target.suffix.lower() in {".xlsx", ".xls"}:
+        raise SymbolIoError("当前仅支持导出 CSV (.csv) 合约清单，请使用 .csv 文件名。")
+    data = export_symbols_csv_bytes(symbols)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     return target

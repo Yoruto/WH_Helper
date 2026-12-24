@@ -31,7 +31,7 @@ class StrategySectionView(QTabWidget):
     toggle_symbol_requested = Signal(str)
     remove_symbol_requested = Signal()
     import_symbols_requested = Signal(str)  # "replace" | "merge"
-    export_symbols_requested = Signal(str)  # "xlsx" | "csv"
+    export_symbols_requested = Signal(str)  # "csv"
     clear_symbols_requested = Signal()
     rollover_symbol_requested = Signal()
     cfg_symbol_selected = Signal(int)
@@ -81,17 +81,14 @@ class StrategySectionView(QTabWidget):
         self.toggle_symbol_btn = QPushButton("启用/停用")
         self.remove_symbol_btn = QPushButton("删除选中")
 
-        self.import_symbols_btn = QPushButton("导入合约清单")
+        self.import_symbols_btn = QPushButton("导入 CSV 清单")
         import_menu = QMenu(self.import_symbols_btn)
-        import_menu.addAction("替换清单 (CSV/Excel)…", lambda: self.import_symbols_requested.emit("replace"))
-        import_menu.addAction("合并到清单 (CSV/Excel)…", lambda: self.import_symbols_requested.emit("merge"))
+        import_menu.addAction("替换清单 (CSV)…", lambda: self.import_symbols_requested.emit("replace"))
+        import_menu.addAction("合并到清单 (CSV)…", lambda: self.import_symbols_requested.emit("merge"))
         self.import_symbols_btn.setMenu(import_menu)
 
-        self.export_symbols_btn = QPushButton("导出清单")
-        export_menu = QMenu(self.export_symbols_btn)
-        export_menu.addAction("导出为 Excel (.xlsx)…", lambda: self.export_symbols_requested.emit("xlsx"))
-        export_menu.addAction("导出为 CSV (.csv)…", lambda: self.export_symbols_requested.emit("csv"))
-        self.export_symbols_btn.setMenu(export_menu)
+        self.export_symbols_btn = QPushButton("导出 CSV 清单")
+        self.export_symbols_btn.clicked.connect(lambda _c=False: self.export_symbols_requested.emit("csv"))
 
         self.clear_symbols_btn = QPushButton("清空列表")
         self.rollover_symbol_btn = QPushButton("换月预览")

@@ -352,11 +352,7 @@ QLabel#decisionReason {
     padding: 8px 10px;
     color: #2a4363;
 }
-QLabel#chartTitle {
-    font-size: 14px;
-    font-weight: 700;
-}
-QLabel#chartSource, QLabel#workspaceNote {
+QLabel#workspaceNote {
     color: #5b6d84;
     font-size: 12px;
 }
