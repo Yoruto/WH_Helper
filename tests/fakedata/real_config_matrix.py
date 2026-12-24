@@ -608,7 +608,28 @@ def _sample_full_session_batches(
     return [(datetime.fromtimestamp(sec, tz=timezone.utc), quotes) for sec, quotes in sorted(batches_map.items())]
 
 
-def rv04_full_night_to_day_fixture_replay(fixture_path: Path | None) -> ValidationResult:
+_INVALID_QUOTE_DECISION_REASONS = frozenset(
+    {
+        "QUOTE_INVALID",
+        "QUOTE_UNAVAILABLE",
+        "QUOTE_SOURCE_TIME_MISSING",
+        "QUOTE_TRADING_DAY_MISMATCH",
+        "QUOTE_FUTURE_TIME",
+        "QUOTE_AGE",
+    }
+)
+
+
+def _session_bucket_for_bj_time(bj_dt: datetime) -> str:
+    return "NIGHT" if (bj_dt.hour >= 20 or bj_dt.hour < 4) else "DAY"
+
+
+def rv04_full_night_to_day_fixture_replay(
+    fixture_path: Path | None,
+    *,
+    required_sessions: tuple[str, ...] = ("NIGHT", "DAY"),
+    min_orders: int = 0,
+) -> ValidationResult:
     """Replay full night (21:00) -> day (09:00..15:00) session under REAL ``config/trade.json``."""
     if fixture_path is None or not fixture_path.is_file():
         return ValidationResult(
@@ -651,6 +672,11 @@ def rv04_full_night_to_day_fixture_replay(fixture_path: Path | None) -> Validati
     bridge.connect()
     feed = _ManualFeed()
     reason_counts: dict[str, dict[str, int]] = {m[0]: {} for m in mapping}
+    quotes_injected = 0
+    quotes_consumed = 0
+    valid_quotes_consumed = 0
+    decided_symbols: set[str] = set()
+    sessions_covered: set[str] = set()
     with tempfile.TemporaryDirectory() as tmp:
         runner = MultiSymbolRunner(
             symbols=specs,
@@ -661,13 +687,21 @@ def rv04_full_night_to_day_fixture_replay(fixture_path: Path | None) -> Validati
         )
         for utc_dt, quotes in batches:
             bj_dt = utc_dt.astimezone(_BJ)
+            quotes_injected += len(quotes)
             # Only step during real session-relevant minutes (skip long closed gap cleanly).
             evs = _step_runner(runner, feed, bj_dt, quotes)
             for e in evs:
-                cid = e["contract_id"]
-                r = str(e["outcome"]["decision"].get("reason") or "UNKNOWN")
+                cid = str(e.get("contract_id") or "")
+                r = str((e.get("outcome") or {}).get("decision", {}).get("reason") or "UNKNOWN")
                 bucket = reason_counts.setdefault(cid, {})
                 bucket[r] = bucket.get(r, 0) + 1
+                if e.get("last") is not None:
+                    quotes_consumed += 1
+                    if r not in _INVALID_QUOTE_DECISION_REASONS:
+                        valid_quotes_consumed += 1
+                        if cid:
+                            decided_symbols.add(cid)
+                        sessions_covered.add(_session_bucket_for_bj_time(bj_dt))
 
         sym_summary = {}
         jump_stopped: list[str] = []
@@ -686,23 +720,44 @@ def rv04_full_night_to_day_fixture_replay(fixture_path: Path | None) -> Validati
                 "top_reasons": dict(sorted(reason_counts.get(fix_cid, {}).items(), key=lambda x: -x[1])[:6]),
             }
 
-        ok = not jump_stopped
+        expected_cids = [m[0] for m in mapping]
+        missing_symbols = [cid for cid in expected_cids if cid not in decided_symbols]
+        missing_sessions = [s for s in required_sessions if s not in sessions_covered]
+        orders_submitted = len(bridge.submitted_intents)
+        trades_recorded = len(bridge.get_trades())
+
+        failure_reasons: list[str] = []
+        if jump_stopped:
+            failure_reasons.append(f"以下合约被 FIRST_MINUTE_JUMP_DAY_STOP 锁死: {', '.join(jump_stopped)}")
+        if quotes_consumed <= 0 or valid_quotes_consumed <= 0:
+            failure_reasons.append(
+                f"回放未实际消费有效行情 (injected={quotes_injected}, consumed={quotes_consumed}, valid={valid_quotes_consumed})"
+            )
+        if missing_symbols:
+            failure_reasons.append(f"以下映射合约未执行有效行情决策: {', '.join(missing_symbols)}")
+        if missing_sessions:
+            failure_reasons.append(f"未覆盖约定交易时段: {', '.join(missing_sessions)}")
+        if min_orders > 0 and orders_submitted < min_orders:
+            failure_reasons.append(f"委托数不足: actual={orders_submitted} < min_orders={min_orders}")
+
+        ok = not failure_reasons
         return ValidationResult(
             case_id="RV-04",
             title="全时段夜盘→日盘回放（真实 config/trade.json + 混合手数）",
             status="PASS" if ok else "FAIL",
             details={
-                "fixture": str(fixture_path),
+                "fixture": fixture_path.name,
                 "batches_replayed": len(batches),
-                "orders_submitted": len(bridge.submitted_intents),
-                "trades_recorded": len(bridge.get_trades()),
+                "quotes_injected": quotes_injected,
+                "quotes_consumed": quotes_consumed,
+                "valid_quotes_consumed": valid_quotes_consumed,
+                "decided_symbols": sorted(decided_symbols),
+                "sessions_covered": sorted(sessions_covered),
+                "orders_submitted": orders_submitted,
+                "trades_recorded": trades_recorded,
                 "per_symbol": sym_summary,
             },
-            failure_summary=(
-                f"真实全时段回放中以下合约被 FIRST_MINUTE_JUMP_DAY_STOP 锁死: {', '.join(jump_stopped)}"
-                if jump_stopped
-                else None
-            ),
+            failure_summary="；".join(failure_reasons) if failure_reasons else None,
         )
 
 
@@ -714,7 +769,8 @@ def rv05_untracked_position_on_fresh_start() -> list[ValidationResult]:
     cid = "SHFE.ag2702"
     dt = datetime.fromisoformat("2026-12-22T23:06:31+08:00")
 
-    # RV-05a: Strategy-compliant pre-existing position (day_low=9676 + open_offset=182 -> long_line=9858 == avg_price)
+    # RV-05a: Strategy-compliant pre-existing position (under current symbols.json open_offset=164,
+    # day_low=9676 -> long_line=9840, |avg_price 9858 - 9840| = 18 <= stop_offset=40; historically 9858 matched 182).
     bridge_ok = FaultMockBridge(auto_fill=True, equity=Decimal("1000000"), available=Decimal("850000"))
     bridge_ok.connect()
     bridge_ok.seed_position(cid, "LONG", today_qty=1, avg_price="9858")
