@@ -123,22 +123,6 @@ def _parse_offset_strict(raw: str | None) -> Offset | None:
     return None
 
 
-def _parse_side(raw: str | None) -> Side:
-    text = (raw or "").strip()
-    return "BUY" if "买" in text or text.upper() == "BUY" else "SELL"
-
-
-def _parse_offset(raw: str | None) -> Offset:
-    text = (raw or "").strip()
-    if "平今" in text:
-        return "CLOSE_TODAY"
-    if "平昨" in text:
-        return "CLOSE_YESTERDAY"
-    if "平" in text:
-        return "CLOSE"
-    return "OPEN"
-
-
 def normalize_wh6_positions(
     rows: list[dict[str, str]] | None,
     *,
@@ -183,7 +167,9 @@ def normalize_wh6_positions(
         if (today_present and today_parsed is None) or (yesterday_present and yesterday_parsed is None):
             return None
         if today_parsed is None and yesterday_parsed is None:
-            today_qty = total_qty
+            if total_qty > 0:
+                return None
+            today_qty = 0
             yesterday_qty = 0
         elif today_parsed is None:
             assert yesterday_parsed is not None
@@ -251,28 +237,22 @@ def normalize_wh6_orders(
             continue
         if not raw_contract:
             return None
-        has_side_col = any(k in r for k in ("买卖", "方向"))
-        side = _parse_side_strict(r.get("买卖") or r.get("方向")) if has_side_col else _parse_side(None)
+        side = _parse_side_strict(r.get("买卖") or r.get("方向"))
         if side is None:
             return None
-        has_offset_col = "开平" in r
-        offset = _parse_offset_strict(r.get("开平")) if has_offset_col else _parse_offset(None)
+        offset = _parse_offset_strict(r.get("开平"))
         if offset is None:
             return None
-        has_qty_col = any(k in r for k in ("委托量", "委托数量", "手数", "数量"))
-        if has_qty_col:
-            raw_qty = r.get("委托量")
-            if raw_qty is None or not str(raw_qty).strip():
-                raw_qty = r.get("委托数量")
-            if raw_qty is None or not str(raw_qty).strip():
-                raw_qty = r.get("手数")
-            if raw_qty is None or not str(raw_qty).strip():
-                raw_qty = r.get("数量")
-            qty = parse_wh6_nonneg_int(raw_qty)
-            if qty is None:
-                return None
-        else:
-            qty = 0
+        raw_qty = r.get("委托量")
+        if raw_qty is None or not str(raw_qty).strip():
+            raw_qty = r.get("委托数量")
+        if raw_qty is None or not str(raw_qty).strip():
+            raw_qty = r.get("手数")
+        if raw_qty is None or not str(raw_qty).strip():
+            raw_qty = r.get("数量")
+        qty = parse_wh6_nonneg_int(raw_qty)
+        if qty is None:
+            return None
         contract = rev.get(raw_contract.upper(), raw_contract)
         parsed_filled = parse_row_filled_qty(r)
         filled = 0 if parsed_filled is None else parsed_filled
@@ -323,6 +303,10 @@ def derive_trades_from_wh6_orders(
         fill_price = _to_decimal(r.get("成交价") or r.get("成交均价") or r.get("成交价格"))
         if fill_price is None or fill_price <= 0:
             continue
+        side = _parse_side_strict(r.get("买卖") or r.get("方向"))
+        offset = _parse_offset_strict(r.get("开平"))
+        if side is None or offset is None:
+            continue
         order_id = (r.get("合同号") or r.get("委托号") or "").strip()
         contract = rev.get(raw_contract.upper(), raw_contract)
         result.append(
@@ -330,8 +314,8 @@ def derive_trades_from_wh6_orders(
                 trade_id=f"ordfill-{order_id or idx}",
                 order_id=order_id,
                 contract=contract,
-                side=_parse_side(r.get("买卖") or r.get("方向")),
-                offset=_parse_offset(r.get("开平")),
+                side=side,
+                offset=offset,
                 quantity=filled,
                 price=fill_price,
                 traded_at=(r.get("时间") or r.get("成交时间") or r.get("委托时间") or None),
@@ -354,28 +338,22 @@ def normalize_wh6_trades(
         raw_contract = (r.get("合约") or "").strip()
         if not raw_contract:
             continue
-        has_side_col = any(k in r for k in ("买卖", "方向"))
-        side = _parse_side_strict(r.get("买卖") or r.get("方向")) if has_side_col else _parse_side(None)
+        side = _parse_side_strict(r.get("买卖") or r.get("方向"))
         if side is None:
             return None
-        has_offset_col = "开平" in r
-        offset = _parse_offset_strict(r.get("开平")) if has_offset_col else _parse_offset(None)
+        offset = _parse_offset_strict(r.get("开平"))
         if offset is None:
             return None
-        has_qty_col = any(k in r for k in ("成交手数", "成交数量", "成交量", "手数"))
-        if has_qty_col:
-            raw_qty = r.get("成交手数")
-            if raw_qty is None or not str(raw_qty).strip():
-                raw_qty = r.get("成交数量")
-            if raw_qty is None or not str(raw_qty).strip():
-                raw_qty = r.get("成交量")
-            if raw_qty is None or not str(raw_qty).strip():
-                raw_qty = r.get("手数")
-            qty = parse_wh6_nonneg_int(raw_qty)
-            if qty is None:
-                return None
-        else:
-            qty = 0
+        raw_qty = r.get("成交手数")
+        if raw_qty is None or not str(raw_qty).strip():
+            raw_qty = r.get("成交数量")
+        if raw_qty is None or not str(raw_qty).strip():
+            raw_qty = r.get("成交量")
+        if raw_qty is None or not str(raw_qty).strip():
+            raw_qty = r.get("手数")
+        qty = parse_wh6_nonneg_int(raw_qty)
+        if qty is None:
+            return None
         contract = rev.get(raw_contract.upper(), raw_contract)
         price = _to_decimal(r.get("成交价格") or r.get("成交价") or r.get("价格")) or Decimal("0")
         trade_id = (r.get("成交号") or r.get("成交编号") or r.get("主场号") or "").strip() or f"wh6-trd-{idx}"

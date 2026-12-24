@@ -1273,7 +1273,10 @@ class Fix03WatchdogAndIsolationTests(unittest.TestCase):
         with patch.object(
             bridge,
             "_read_raw_account",
-            return_value=_raw_snap([{"合同号": "ORD-LATE-1", "合约": "rb2701", "状态": "已报"}], pid=3005),
+            return_value=_raw_snap(
+                [{"合同号": "ORD-LATE-1", "合约": "rb2701", "买卖": "买", "开平": "开", "委托量": "1", "状态": "已报"}],
+                pid=3005,
+            ),
         ):
             snap = bridge.get_account()
             self.assertEqual(len(snap.orders or []), 1)
