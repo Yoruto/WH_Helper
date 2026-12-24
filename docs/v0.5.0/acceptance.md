@@ -21,7 +21,7 @@
 
 ## 2. 可重复运行的离线检查
 
-在仓库根目录使用已准备好的隔离环境。基线为 Linux x86_64、CPython 3.13.5、pytest 9.2.0、Ruff 0.17.8 与 Qt offscreen。依赖参考 [pyproject.toml](../../pyproject.toml)。示例使用 Bash，故意列出精确测试文件，避免把不同选择集的通过数相互比较。
+在仓库根目录使用已准备好的隔离环境。下方试删记录的 Linux 基线为 Linux x86_64、CPython 3.13.5、pytest 9.2.0、Ruff 0.17.8 与 Qt offscreen，依赖参考 [pyproject.toml](../../pyproject.toml)。Linux 示例使用 Bash，故意列出精确测试文件，避免把不同选择集的通过数相互比较；**Windows（目标运行与交付平台）PowerShell 5.1 等效执行方式见 §2.5，且 Windows 全量回归必须直接运行完整 `pytest`，不得使用 `--continue-on-collection-errors` 掩盖错误。**
 
 ### 2.1 规模与导入
 
@@ -115,6 +115,31 @@ WH_REQUIRE_PARITY=1 python -X utf8 -m pytest --continue-on-collection-errors --t
 - 记录每帧的待核对身份、累计成交、已记增量、仓位上限、目标余量、平仓预留、停开标记和信号分钟。至少在发送前保存、终态后、重启后三处取样。
 - 对比失败用例 ID、错误原因、跳过和收集错误。测试总数相同不能证明覆盖相同。对暂未覆盖的分支明确标记“未验证”。
 
+### 2.5 Windows PowerShell 5.1 常用检查命令
+
+在目标运行平台 Windows 上复验时，可直接使用以下 PowerShell 命令（路径与样本位置按本机调整）：
+
+```powershell
+$env:PYTHONPATH = "src;."
+$env:QT_QPA_PLATFORM = "offscreen"
+
+# 编译、导入与静态检查
+python -X utf8 -m compileall -q src scripts tools tests
+ruff check src scripts tools tests
+python -X utf8 -c "import contracts, strategy_core, bridges.mock, bridges.wh6, workbench; print('OK')"
+
+# 校验 OnlineTrader fixture 并执行 FD / RV 回放
+$env:ONLINE_TRADER_ROOT = (Resolve-Path "..\online-trader").Path
+$env:ONLINE_TRADER_FIXTURE_DB = Join-Path $env:ONLINE_TRADER_ROOT "qa\fixtures\market\synthetic\2026-11-25-fullmarket-v1\market_fixture.sqlite3"
+(Get-FileHash $env:ONLINE_TRADER_FIXTURE_DB -Algorithm SHA256).Hash.ToLower()
+python -X utf8 tests/fakedata/run_fakedata.py --fixture $env:ONLINE_TRADER_FIXTURE_DB
+python -X utf8 tests/fakedata/run_real_validation.py --fixture $env:ONLINE_TRADER_FIXTURE_DB
+
+# Windows 全量回归（不跳过收集错误）
+$env:WH_REQUIRE_PARITY = "1"
+python -X utf8 -m pytest --tb=short -q -ra
+```
+
 ## 3. 需要纳入仓库的定向用例
 
 以下为独立复现和目标断言，可据此直接在仓库构造测试，不依赖个人脚本。优先使用 [FaultMockBridge](../../tests/fakedata/fault_mock_bridge.py)、[真实参数场景](../../tests/fakedata/real_config_matrix.py) 中的手动行情与时钟工具。每个场景单独开临时目录。只有重启组共享各自的临时状态文件。时间均为北京时间。
@@ -143,7 +168,7 @@ E1、E5 要在原单全成时分别断言当帧状态和后续动作，否则下
 | 编号 | 场景与注入 | 现状与目标 |
 | --- | --- | --- |
 | C1 | 构造 1 手多仓、活动卖平今委托，2411 有“开平”列且值为空 | 已通过。保持原委托，不自动撤 |
-| C3 | 同 C1，删除“开平”表头或表头为空且值为“平今”，行数正确 | 现状会以 OPEN 处理并误撤。要求缺必要列时标记不可用，恢复完整后再判断 |
+| C3 | 同 C1，删除 `2411` 的“开平”表头（或表头为空且值为“平今”），行数正确；另扩展覆盖 `2411`（委托表）与 `2412`（成交表）缺失“买卖/方向”“开平”“委托量/成交量”任一必要表头 | 现状缺列时会静默回退默认值（`_parse_offset(None)->OPEN` 导致平仓单误撤，`_parse_side(None)->SELL`，缺数量列回退 `0`）。要求 `2411`/`2412` 缺任一必要业务列时统一标记该表不可用，恢复完整后再判断 |
 | C2 | 2410 总仓 1、今仓为空、没有昨仓列，对照今仓为 0 和 1 | 现状把未知当成今仓接管。目标为保留未知、自动补读，不据此直接接管或强平 |
 | D1 | 给临时 StateStore 的最后一次 save 注入 OSError，记录行情 close 调用次数 | 当前为 0。要求清理恰好一次，保存异常仍可见 |
 | F1 | y2705、p2705 两个合约，注入缺少合约编号的整批订阅失败。退避期内只有 y2705 来行情，推进监督时钟 | 现状 READY 且无重试。要求 p2705 被重订阅或有明确成功回执，另测两者都无行情与清单移除 |

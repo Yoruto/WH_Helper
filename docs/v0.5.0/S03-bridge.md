@@ -56,6 +56,8 @@ class TradingBridge(Protocol):
 
 `runtime_checkable` 只能辅助检查成员存在。用合约测试实际传入关键字、校验顺序与次数。第三方适配器如暂不能提供发送前证据，明确拒绝该写操作并提供原因。可用的只读能力继续工作。
 
+**内部实现与非策略调用边界。** [WH6Bridge](../../src/bridges/wh6/bridge.py) 到 [WH6Executor](../../src/bridges/wh6/executor.py) 的内部固定调用同步固化额外参数：`executor.submit_order` 固定接收 `client_order_id` 及两项回调，`executor.cancel_order` 固定接收 `dry_run` 及两项回调，不再探测其签名。工作台人工平仓/撤单等非策略直接调用路径可沿用可选回调默认值 `None`（由人工入口独立校验连接与确认），或显式传入当前窗口状态检查，须避免产生绕过身份核验或串行锁的第二套安全标准。
+
 ## 3. 正常发送与失败分支
 
 ```mermaid
@@ -106,7 +108,7 @@ sequenceDiagram
 
 ## 4. 落地次序与退出条件
 
-1. **先补对照测试。** 枚举两种 Bridge、[故障 Mock](../../tests/fakedata/fault_mock_bridge.py)、所有覆写 `submit_order` 或 `cancel_order` 的测试替身。记录传入关键字、边界回调次数、模拟写次数和持久化顺序。
+1. **先补对照测试。** 枚举两种 Bridge、[故障 Mock](../../tests/fakedata/fault_mock_bridge.py)、仓库 `tests/` 下全部覆写 `submit_order` 或 `cancel_order` 的测试替身（基线 `ffd1250` 共 16 个测试文件、28 处定义，另含直接 mock `WH6Executor` 如 [test_review_regressions.py](../../tests/test_review_regressions.py) 的替身）。记录传入关键字、边界回调次数、模拟写次数和持久化顺序。升级测试替身时仅补齐协议参数签名，严禁放宽原有业务断言。
 2. **对齐实现。** 同步协议、Mock、故障注入与 WH6。此阶段暂留现有探测，验证所有策略路径均进入完整回调分支。不要让兼容分支和实现各自落盘一次。
 3. **清理转发。** 先去掉 WH6 到 Executor 的两处探测，再移除 Core 的三处。外部委托与本地 pending 的撤单责任仍放在各自所属数据中。旧接口签名错误应在接入测试暴露。
 4. **验收并移除过渡代码。** 比较同一场景新旧 Bridge 的归类和后续 Core 动作。记录所有剩余签名探测的用途。若兼容期结束仍有直接调用者依赖旧行为，将该调用者迁移或明确拒绝。

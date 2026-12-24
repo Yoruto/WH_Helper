@@ -30,7 +30,7 @@
 
 1. 追踪 `clear_unknown_orders_requested`、`clear_unknown_pending_orders`、`trigger_immediate_reconcile` 和 `reconcile_pending_orders_once`。先在临时状态目录构造存在真实订单号、尚无终态证据的快照，检查调用前后的待处理记录。
 2. 运行中只向当前引擎请求核对。停机时复用现有 Core 单次核对入口，先验证没有其他活动写者。核对不会重新启动策略。查询失败或数据不完整时保留责任并反馈原因。
-3. 删除配置服务里直接清空并写盘的旧实现。若需保留 UI 兼容方法，只转发核对请求，返回值明确区分“已接受请求”和“已证实解决”。调整信号名时同步所有连接点。
+3. 删除配置服务里直接清空并写盘的旧实现。若需保留 UI 兼容方法，只转发核对请求，返回值明确区分“已接受请求”和“已证实解决”。同时一并评估并清理 [view_state.py](../../src/workbench/view_state.py) 残留的弃用字段 `can_clear_unknown_orders` 与 [header_bar.py](../../src/workbench/views/header_bar.py) 中仍沿用旧名的 `clear_unknown_orders_requested` / `clear_unknown_btn`，调整信号或字段名时同步所有连接点与 [自动恢复测试](../../tests/test_v01_auto_recovery.py) 等断言。
 4. 将旧测试拆成未解决、证据充分、界面提示三组。保留告警横幅断言。验证未变化的 `pending_order`、累计成交与关联子单，检查策略未获授权时没有发出报撤单。
 5. 真正解除暂停仍按既有账户核对和授权规则执行。禁止通过让旧断言继续通过而保留任意清除接口。
 
@@ -75,7 +75,7 @@
 
 - 从新增、编辑两处同时验证。有完整代码时按本地合约身份、月份、到期日和交易所规则处理。只输入品种时显示示例并提示补齐月份。禁止选择任意近月作为静默回退。
 - 需保留联网能力时只在用户明确请求时查询，校验返回值仍对应当前输入。窗口关闭、快速换品种或迟到结果均不得覆盖用户已确认的代码。
-- 决定移除后再删查询定时器、线程回调、注入和专属解析代码。保留 [本地合约解析](../../src/workbench/instrument_identity.py)、手填、批量导入和换月预览。网络关闭仍应能完成全流程。
+- 决定移除后再删查询定时器、线程回调、注入和专属解析代码，并同步移除两处显式测试耦合：[架构边界测试](../../tests/workbench/test_architecture_boundaries.py) 对 `main_contract_service.py` 的路径登记，以及 [事实同步测试](../../tests/strategy_core/test_fact_sync_phase1.py) 对 `parse_sina_main_contract` 的导入。保留 [本地合约解析](../../src/workbench/instrument_identity.py)、手填、批量导入和换月预览。网络关闭仍应能完成全流程。
 
 ### W3 · 精简表格交换
 

@@ -53,7 +53,7 @@
 | `_has_unconfirmed_open_occupancy` | `MultiSymbolRunner.step` 调用 `_compute_unconfirmed_open_occupancy` | A 合约未知且占用可算，B 在额度内可以继续。占用不能确定时不得当成零 |
 | `is_unconfirmed_local_order` | 执行分支使用 `order_risk` 等当前计算 | 已有真实委托号的未决订单不能按无编号 TTL 归档 |
 
-同步 [M1 平仓入口](../v0.3.1/M1-runtime.md) 和 [自动运行合同中的历史背景](../v0.1/automatic-runtime-recovery.md)，保留历史问题和验收意图。不得把历史上讨论过的风险判断重新接回主链。
+同步 [M1 平仓入口](../v0.3.1/M1-runtime.md) 和 [自动运行合同中的历史背景](../v0.1/automatic-runtime-recovery.md) 时，由于两者均属已落地的阶段性/高优先级合同文档，仅补充“已于某提交移除并由现行实现替代”的注记，不删改历史问题描述以保留审计追溯链。不得把历史上讨论过的风险判断重新接回主链。
 
 ## 3. 如何判断“没有使用者”
 

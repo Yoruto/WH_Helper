@@ -51,29 +51,40 @@
 | 仅撤单请求返回、已发送无回报或存在多个候选 | 不推断终态，不重放 | 保留相应未决责任 |
 | 原始数量、合约/方向冲突，或任一可信累计大于 Q | 标识冲突，停止受影响的冲突动作，复读三表 | 不通过静默截断掩盖不一致 |
 
-判定伪代码只表达数量合并。拒绝、已撤未知、无号过期、迟到重绑与风险预留继续由原有生命周期处理。
+判定伪代码只表达数量合并与核对状态输出，应返回结构化结果而非纯二元组，以便调用方区分“可安全结案”“仅作下界仍须核对”和“来源存在差异”。拒绝、无号过期、迟到重绑与风险预留继续由原有生命周期处理。
 
 ```python
 def resolve_quantity(fact):
     if not fact.unique_match or not fact.identity_consistent:
-        return NEEDS_RECHECK
+        return QtyResult(NEEDS_RECHECK)
+    if fact.original is None or fact.original <= 0 or fact.applied is None:
+        return QtyResult(NEEDS_RECHECK)
     known = [v for v in (fact.previous, fact.reported, fact.trades) if v is not None]
-    if fact.original is None or fact.original <= 0:
-        return NEEDS_RECHECK
     if any(v < 0 or v > fact.original for v in known + [fact.applied]):
-        return CONFLICT
+        return QtyResult(CONFLICT)
+
     if fact.status == FILLED:
         cumulative = fact.original
-    elif known:
-        cumulative = max(known)
-    else:
-        return NEEDS_RECHECK
+        discrepancy = (fact.reported is not None and fact.reported < fact.original)
+        if cumulative < fact.applied:
+            return QtyResult(CONFLICT)
+        return QtyResult(OK, cumulative=cumulative, delta=cumulative - fact.applied, source_discrepancy=discrepancy)
+
+    if not known:
+        return QtyResult(NEEDS_RECHECK)
+
+    cumulative = max(known)
     if cumulative < fact.applied:
-        return CONFLICT
-    return cumulative, cumulative - fact.applied
+        return QtyResult(CONFLICT)
+
+    # 终态撤单/拒单但本帧委托累计不可读且明细可能未齐：已知量仅作下界，禁止据此直接结束 pending 责任
+    if fact.status in (CANCELED, REJECTED) and fact.reported is None:
+        return QtyResult(LOWER_BOUND_RECHECK, cumulative=cumulative, delta=cumulative - fact.applied)
+
+    return QtyResult(OK, cumulative=cumulative, delta=cumulative - fact.applied)
 ```
 
-输入约定中 `applied` 由已经核实的账本得出，尚无记账可证实时才可为 0。若账本不可读或记录与已应用计数矛盾，先转核对。`FILLED` 必须是核验后的订单终态，不能从点击完成、弹窗消失、委托行暂时缺失或普通成交提示推断。
+输入约定中 `applied` 由已经核实的账本得出，尚无记账可证实时才可为 0；若账本不可读（`None`）或记录与已应用计数矛盾，先转 `NEEDS_RECHECK` / `CONFLICT`。`FILLED` 必须是经过严格状态映射核验后的订单终态（严禁将未知/部撤文本映射为 `FILLED`），也不能从点击完成、弹窗消失、委托行暂时缺失或普通成交提示推断。当 `source_discrepancy=True` 时记录来源差异告警并等待 2412 明细补齐。
 
 ### 2.3 只应用增量
 
