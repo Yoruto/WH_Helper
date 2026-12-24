@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 _logger = logging.getLogger("wh_helper.strategy_runner")
@@ -384,6 +384,69 @@ def _resolve_margin_per_lot(spec: dict[str, Any], account: AccountSnapshot, cont
     return None
 
 
+def should_retain_unconfigured_state(
+    symbol_state: Mapping[str, Any],
+    *,
+    current_trading_day: str | None = None,
+    now_ts: float | None = None,
+) -> bool:
+    """Return True if an out-of-list symbol state still carries active, same-day, or cross-day responsibilities."""
+    if not isinstance(symbol_state, Mapping):
+        return False
+    # 1. Active positions, in-flight orders, close plans, late-rebind history, external cancel tracking, or cooldowns
+    if (
+        symbol_state.get("position") is not None
+        or symbol_state.get("pending_order") is not None
+        or symbol_state.get("close_plan") is not None
+        or bool(symbol_state.get("expired_pending_orders"))
+        or bool(symbol_state.get("external_open_cancels"))
+    ):
+        return True
+    if now_ts is not None:
+        for cd_key in ("ttl_open_cooldown_until", "ttl_reduce_cooldown_until", "reject_cooldown_until"):
+            if float(symbol_state.get(cd_key) or 0.0) > now_ts:
+                return True
+    # 2. Cross-trading-day risk constraints
+    if symbol_state.get("month_stop") or symbol_state.get("stop_days"):
+        return True
+    # 3. Same-day risk, throttling, signal consumption, and open-fill records (kept until confirmed day roll)
+    st_day = str(symbol_state.get("trading_day") or "").strip() or None
+    cur_day = str(current_trading_day or "").strip() or None
+    day_rolled = bool(cur_day and st_day and cur_day > st_day)
+    if not day_rolled:
+        if (
+            bool(symbol_state.get("day_stop"))
+            or int(symbol_state.get("target_count") or 0) > 0
+            or int(symbol_state.get("stop_streak") or 0) > 0
+            or int(symbol_state.get("consecutive_rejects") or 0) > 0
+            or bool(symbol_state.get("continuation_attempted"))
+            or bool(symbol_state.get("continuation_stopped"))
+            or symbol_state.get("last_signal_bar") is not None
+            or symbol_state.get("last_order_ms") is not None
+            or symbol_state.get("night_reference") is not None
+            or bool(symbol_state.get("night_had_open_fill"))
+        ):
+            return True
+        try:
+            if Decimal(str(symbol_state.get("net_loss") or "0")) != Decimal("0"):
+                return True
+        except Exception:
+            return True
+        daily_date = str(symbol_state.get("daily_orders_date") or "").strip() or st_day
+        if (
+            not symbol_state.get("_ephemeral_out_of_list")
+            and int(symbol_state.get("daily_orders_count") or 0) > 0
+            and (not cur_day or not daily_date or daily_date >= cur_day)
+        ):
+            return True
+        for fill in symbol_state.get("fills") or ():
+            if isinstance(fill, Mapping) and str(fill.get("effect") or "").upper() == "OPEN":
+                fill_day = str(fill.get("trading_day") or st_day or "").strip() or None
+                if not cur_day or not fill_day or fill_day >= cur_day:
+                    return True
+    return False
+
+
 def run_once(
     *,
     state: dict[str, Any],
@@ -408,6 +471,7 @@ def run_once(
     allow_entry: bool = True,
     allow_convergence: bool = False,
     allow_untracked_adoption: bool = True,
+    out_of_list: bool = False,
     block_entry_reason: str | None = None,
     store: StateStore | None = None,
     all_states: dict[str, dict[str, Any]] | None = None,
@@ -1502,6 +1566,7 @@ def run_once(
                 retry_cooldown_seconds=float(eff_settings.get("exit_retry_cooldown_seconds", 5.0)),
                 same_dir_confirm_count=int(state.get("same_dir_excess_confirm_count") or 0),
                 positions_suspect_reason=suspect_pos_warn,
+                out_of_list=out_of_list,
             )
             if conv_decision.may_converge and conv_decision.direction is not None and conv_decision.limit_qty > 0:
                 if not getattr(bridge, "dry_run", False):
@@ -1566,6 +1631,7 @@ def run_once(
             post_drift_elapsed_seconds=post_drift_elapsed,
             post_drift_confirm_count=int(state.get("post_drift_untracked_confirm_count") or 0),
             positions_suspect_reason=suspect_pos_warn,
+            out_of_list=out_of_list,
         )
         if conv_flat.reason in {"HOLD_CLOSE_RESIDUAL_CONFLICT", "HOLD_CLOSE_CONFLICT"} or any(
             w.startswith("CLOSE_RESIDUAL_POS_CONFLICT:") for w in reconcile_warnings
@@ -2640,6 +2706,10 @@ class MultiSymbolRunner:
             step_clock = lambda _off=step_offset: datetime.now(_BEIJING) + _off
         eff_settings = _effective_settings(self.settings)
 
+        for cid in self.symbols_by_contract:
+            st_cfg = self.state_by_symbol.get(cid)
+            if isinstance(st_cfg, dict):
+                st_cfg.pop("_ephemeral_out_of_list", None)
         # Separate clock-driven tasks from tick-driven tasks: every managed contract
         # without a fresh tick in this batch is still checked for scheduled close,
         # exit retry, pending-order timeout cancellation, and periodic pending/UNKNOWN reconciliation.
@@ -2700,6 +2770,9 @@ class MultiSymbolRunner:
             assert account.positions is not None
             seen_unconf: set[str] = set()
             suspect_snap = bool((account.extra or {}).get("positions_suspect_reason"))
+            norm_state_keys: dict[str, list[str]] = {}
+            for existing_cid in self.state_by_symbol:
+                norm_state_keys.setdefault(existing_cid.strip().upper(), []).append(existing_cid)
             for p in account.positions:
                 if int(p.total_qty) <= 0:
                     continue
@@ -2708,7 +2781,9 @@ class MultiSymbolRunner:
                     continue
                 if not suspect_snap:
                     seen_unconf.add(norm_p)
-                    unconfigured_due.append(p.contract)
+                    candidates = norm_state_keys.get(norm_p, [])
+                    target_key = candidates[0] if len(candidates) == 1 else p.contract
+                    unconfigured_due.append(target_key)
             for out_cid, out_st in list(self.state_by_symbol.items()):
                 if out_cid in self.symbols_by_contract:
                     continue
@@ -2716,13 +2791,27 @@ class MultiSymbolRunner:
                 if norm_out in seen_unconf:
                     continue
                 if isinstance(out_st, dict) and (
-                    out_st.get("pending_order") is not None or out_st.get("close_plan") is not None
+                    out_st.get("pending_order") is not None
+                    or out_st.get("close_plan") is not None
+                    or out_st.get("position") is not None
                 ):
                     seen_unconf.add(norm_out)
                     unconfigured_due.append(out_cid)
-                elif not suspect_snap and isinstance(out_st, dict) and out_st.get("position") is None:
-                    self.state_by_symbol.pop(out_cid, None)
-                    pruned_unconfigured = True
+                elif not suspect_snap and isinstance(out_st, dict):
+                    sess_out = resolve_session_window(out_cid, wall_dt, calendar=self.calendar)
+                    confirmed_day = (
+                        sess_out.trading_day
+                        if sess_out.trading_day_confirmed
+                        and not (sess_out.from_calendar and sess_out.calendar_status != "COMPLETE")
+                        else None
+                    )
+                    if not should_retain_unconfigured_state(
+                        out_st,
+                        current_trading_day=confirmed_day,
+                        now_ts=wall_dt.timestamp(),
+                    ):
+                        self.state_by_symbol.pop(out_cid, None)
+                        pruned_unconfigured = True
             for cid, st in self.state_by_symbol.items():
                 if (
                     cid not in self.symbols_by_contract
@@ -3081,7 +3170,10 @@ class MultiSymbolRunner:
                 account = self._apply_positions_suspect_guard(account)
                 open_count = len({p.contract for p in (account.positions or []) if p.total_qty > 0})
                 account_dirty = False
+            is_new_unconfigured = out_cid not in self.state_by_symbol
             st_out = self.state_by_symbol.setdefault(out_cid, default_symbol_state())
+            if is_new_unconfigured:
+                st_out["_ephemeral_out_of_list"] = True
             had_uncertain_pending = self._is_pending_uncertain(st_out.get("pending_order"))
             session = resolve_session_window(out_cid, wall_dt, calendar=self.calendar)
             out_spec = {
@@ -3112,6 +3204,7 @@ class MultiSymbolRunner:
                 allow_entry=False,
                 allow_convergence=not bool((account.extra or {}).get("positions_suspect_reason")),
                 allow_untracked_adoption=False,
+                out_of_list=True,
                 store=self.store,
                 all_states=self.state_by_symbol,
                 clock=step_clock,
@@ -3126,12 +3219,20 @@ class MultiSymbolRunner:
                 p.contract.strip().upper() == out_cid.strip().upper() and int(p.total_qty) > 0
                 for p in (account.positions or [])
             )
+            confirmed_out_day = (
+                session.trading_day
+                if session.trading_day_confirmed
+                and not (session.from_calendar and session.calendar_status != "COMPLETE")
+                else None
+            )
             if (
                 out_cid not in self.symbols_by_contract
-                and st_out.get("position") is None
-                and st_out.get("pending_order") is None
-                and st_out.get("close_plan") is None
                 and not has_broker_pos_now
+                and not should_retain_unconfigured_state(
+                    st_out,
+                    current_trading_day=confirmed_out_day,
+                    now_ts=wall_dt.timestamp(),
+                )
             ):
                 self.state_by_symbol.pop(out_cid, None)
             if exec_res is not None or (outcome.get("warnings") if isinstance(outcome, dict) else None):
@@ -3142,9 +3243,9 @@ class MultiSymbolRunner:
                         "outcome": outcome,
                         "exec_result": exec_res,
                         "strategy_state": {
-                            "position": None,
-                            "day_stop": False,
-                            "day_stop_reason": None,
+                            "position": dict(st_out["position"]) if isinstance(st_out.get("position"), dict) else None,
+                            "day_stop": bool(st_out.get("day_stop")),
+                            "day_stop_reason": st_out.get("day_stop_reason"),
                             "pending_order": dict(st_out["pending_order"])
                             if isinstance(st_out.get("pending_order"), dict)
                             else None,

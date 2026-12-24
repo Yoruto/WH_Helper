@@ -1240,6 +1240,7 @@ def evaluate_excess_convergence(
     post_drift_confirm_count: int = 0,
     same_dir_confirm_count: int = 0,
     positions_suspect_reason: str | None = None,
+    out_of_list: bool = False,
 ) -> ExcessConvergenceDecision:
     """Unified authorization for opposite-direction, same-direction excess, and untracked convergence.
 
@@ -1290,6 +1291,49 @@ def evaluate_excess_convergence(
             max(0, int(pos_row.available_qty)) if pos_row.available_qty is not None else max(0, int(pos_row.total_qty))
         )
         return res_total, avail, res_unknown
+
+    # Case 0: Out-of-list contract — historical local position target_max_qty NEVER authorizes holding.
+    if out_of_list:
+        for p in account.positions:
+            if _norm_contract(p.contract) != norm_target or int(p.total_qty) <= 0:
+                continue
+            p_dir = _norm_dir(p.direction)
+            if (
+                plan is not None
+                and _norm_dir(plan.get("direction")) == p_dir
+                and str(plan.get("status") or "") == "SATISFIED"
+                and int(plan.get("target_qty") or 0) == 0
+                and not plan.get("aligned_after_satisfied")
+            ):
+                return ExcessConvergenceDecision(
+                    may_converge=False,
+                    code="HOLD_CLOSE_RESIDUAL_CONFLICT",
+                    direction=p_dir,
+                    needs_refresh_tables=("positions", "orders"),
+                )
+            gross_lots = int(p.total_qty)
+            res_total, avail, res_unknown = _available_and_reserved(p_dir, p)
+            if res_unknown:
+                return ExcessConvergenceDecision(
+                    may_converge=False,
+                    code="HOLD_CLOSE_CONFLICT",
+                    direction=p_dir,
+                    needs_refresh_tables=("orders",),
+                )
+            limit = min(avail, max(0, gross_lots - res_total))
+            if limit <= 0:
+                continue
+            if _cooldown_blocks():
+                return ExcessConvergenceDecision(may_converge=False, code="CONVERGE_COOLDOWN", direction=p_dir)
+            return ExcessConvergenceDecision(
+                may_converge=True,
+                code="CONVERGE_EXCESS_POS",
+                direction=p_dir,
+                gross_qty=gross_lots,
+                limit_qty=limit,
+                excess_kind="OUT_OF_LIST",
+            )
+        return ExcessConvergenceDecision(may_converge=False, code="NONE")
 
     # Case 1: Managed position exists
     if isinstance(pos, Mapping):
