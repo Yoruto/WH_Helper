@@ -2,15 +2,15 @@
 ; Bundles release simulation credentials (..\.local\wh6_credentials_release.json) by default.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.1"
+  #define MyAppVersion "0.5.0"
 #endif
 
 #ifndef MySourceDir
-  #define MySourceDir "..\dist\WH_Helper_v0.4.1"
+  #define MySourceDir "..\dist\WH_Helper_v0.5.0"
 #endif
 
 #ifndef MyOutputBaseFilename
-  #define MyOutputBaseFilename "WH_Helper_v0.4.1_Setup"
+  #define MyOutputBaseFilename "WH_Helper_v0.5.0_Setup"
 #endif
 
 #ifndef MyCredentialsFile

@@ -13,7 +13,7 @@ Workbench (PySide6, src/workbench/)
   ├── view_state.py / reasons.py          ──► 纯状态投影（无 Qt 依赖）：4 类用户状态与原因文案
   ├── instrument_identity.py              ──► 合约代码标准化、品种元数据、交割月与到期日校验
   ├── services/                           ──► account_service / config_service / engine_controller /
-  │                                           params_schema / symbol_io (CSV+XLSX, 无 Qt 依赖)
+  │                                           params_schema / symbol_io (CSV, 无 Qt 依赖)
   └── views/                              ──► 纯渲染视图（header_bar / workspace_view / orders_view /
                                               strategy_view / diagnostics_view / symbol_dialog）
   │
@@ -64,7 +64,7 @@ Bridges (src/bridges/)
 | **CTP 只读行情** | `src/strategy_core/market/`（`ctp_worker.py`、`ctp_market.py`、`ctp_adapter.py`、`market_data.py`） | 隔离进程行情连接、登录、订阅、断线重连与 ASCII flow 目录管理 | 创建 `TraderApi`、下单/撤单、假定行情连接具备交易查询权限 |
 | **WH6 模拟终端桥接** | `src/bridges/wh6/`（`bridge.py`、`reader.py`、`executor.py`、`watchdog.py`、`recovery.py`、`launcher.py`、`window.py`、`guard.py`、`watchlist.py`、`status.py`）与 `ui_tree/` | 终端启停/登录/窗口恢复、串行 UI 操作、快照读取、PopupGuard 安全弹窗关闭、三类超时分类 | 重新定义策略规则、在可能发送后盲目重试、绕过身份认证 |
 | **Mock 离线桥接** | [bridges/mock/bridge.py](../src/bridges/mock/bridge.py) | 离线撮合与测试仿真实现 | 读写 `wh6` 状态文件或接入实盘 |
-| **工作台壳层与服务** | [workbench/app.py](../src/workbench/app.py)、[factory.py](../src/workbench/factory.py)、[view_state.py](../src/workbench/view_state.py)、[instrument_identity.py](../src/workbench/instrument_identity.py)、`src/workbench/services/` | 窗口装配、引擎启停、配置校验与保存、合约 CSV/XLSX 导入导出、状态投影 | 直接覆写 `state.json`、绕过 Core/Bridge 发单；纯逻辑模块严禁导入 `PySide6` |
+| **工作台壳层与服务** | [workbench/app.py](../src/workbench/app.py)、[factory.py](../src/workbench/factory.py)、[view_state.py](../src/workbench/view_state.py)、[instrument_identity.py](../src/workbench/instrument_identity.py)、`src/workbench/services/` | 窗口装配、引擎启停、配置校验与保存、合约 CSV 导入导出、状态投影 | 直接覆写 `state.json`、绕过 Core/Bridge 发单；纯逻辑模块严禁导入 `PySide6` |
 | **工作台纯渲染视图** | `src/workbench/views/`（`header_bar.py`、`workspace_view.py`、`orders_view.py`、`strategy_view.py`、`diagnostics_view.py`、`symbol_dialog.py`、`common.py`） | 仅基于投影视图状态渲染 UI 与派发用户意图 | 导入 `bridges`、`contracts`、`strategy_core.state`、`workbench.services` |
 | **发行与工具** | `release/`（`build_green.py`、`requirements-green.lock`、`entry.py`、`build_portable.py`、`WH_Helper.spec`、`WH_Helper.iss`）、`tools/wh6_inspector/` | 绿色免安装客户包与审计、PyInstaller 统一引导（含 `--ctp-worker` / `--verify-runtime` / `--smoke-test`）与脱敏便携打包、可选安装器与只读 UI 探测器 | 修改交易策略语义、在脱敏包夹带 `.local/` 隐私或纳入实盘凭证 |
 

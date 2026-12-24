@@ -27,13 +27,13 @@
 在 Python 3.12 环境下执行（需联网首次拉取官方 Embeddable ZIP，或通过 `--embed-zip` 指定本地缓存）：
 
 ```powershell
-python -X utf8 release/build_green.py --tag v0.4.0
+python -X utf8 release/build_green.py --tag v0.5.0
 ```
 
-产出目录结构（解压后得到 `WH_Helper_v0.4.0/`，维持现有扁平结构）：
+产出目录结构（解压后得到 `WH_Helper_v0.5.0/`，维持现有扁平结构）：
 
 ```text
-WH_Helper_v0.4.0/
+WH_Helper_v0.5.0/
 ├─ 启动WH_Helper.bat        # 唯一双击入口（纯 ASCII，兼容中文/空格路径）
 ├─ config/                  # 默认配置（5 个标准文件，首次启动自动探测 WH6 路径）
 ├─ .local/                  # 仅客户包包含：wh6_credentials.json（WH6 模拟版默认账号）
@@ -62,10 +62,10 @@ WH_Helper_v0.4.0/
 在已安装 `PySide6`、`pywin32`、`comtypes`、`psutil`、`openctp-ctp` 与 `PyInstaller` 的独立虚拟环境中执行：
 
 ```powershell
-python -X utf8 release/build_portable.py --tag v0.4.0
+python -X utf8 release/build_portable.py --tag v0.5.0
 ```
 
-产出：`dist/WH_Helper_v0.4.0/`、`dist/WH_Helper_v0.4.0-win64.zip`、`dist/WH_Helper_v0.4.0-win64.zip.sha256`（支持 `--no-zip` 仅构建目录与审计）。
+产出：`dist/WH_Helper_v0.5.0/`、`dist/WH_Helper_v0.5.0-win64.zip`、`dist/WH_Helper_v0.5.0-win64.zip.sha256`（支持 `--no-zip` 仅构建目录与审计）。
 
 `_audit_portable_tree()` 会在打包后强制检查：
 1. **隐私/状态零泄露**：产物中严禁出现 `.local`、`wh6_credentials.json`、`wh6_credentials_release.json`、`dingtalk.json`、`alerts.json`、`state.json`、`workbench_runtime.log`、`ctp_worker.log`、`crash.log`、其他 `wh6_credentials*.json`（豁免 `wh6_credentials.example.json`）及 `*.bak`/`*.bak.*`。

@@ -79,19 +79,6 @@
       "order_volume": 1
     },
     {
-      "name": "原油2701(上期能源)",
-      "contract_id": "INE.sc2701",
-      "wh6_code": "sc2701",
-      "expiry_date": "2026-12-31",
-      "tick_size": "0.1",
-      "multiplier": "1000",
-      "open_offset": "8.0",
-      "stop_offset": "0.5",
-      "profit_offset": "0.6",
-      "half_close_ratio": "0.4",
-      "order_volume": 1
-    },
-    {
       "name": "原油2702(上期能源)",
       "contract_id": "INE.sc2702",
       "wh6_code": "sc2702",

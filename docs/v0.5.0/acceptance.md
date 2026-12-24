@@ -212,7 +212,8 @@ C 组需要真实表格转化链路。用合成行经 [reader](../../src/bridges
 | OnlineTrader 合成 SQLite 回放（`SHA-256: 0af17e87...1b2df`） | 已通过 | FD **`8/8 PASS`**；RV **`7/7 PASS, 0 WARN`**（`commit=cf7c277`） |
 | 本机 WH6 模拟终端只读启动与工作台 UI 验收 | 已通过（仅只读） | `WH6Bridge.launch_and_login()` 自动登录模拟账号 `131***959`；`StrategyWorkbench(wh6)` 策略停机态下展示只读 `文华6模拟` 徽标、无 `bridge_combo` / 无 `candles_widget`、含 `行情时间` / `刷新账户` / `检测并尝试连接` / `导出 CSV 清单`，实读账户 `CONNECTED (trading_ready=True)` 并干净退出（`closed_cleanly=True, active_threads=False`）；`--bridge mock` 独立临时目录验收显示醒目 `离线模拟 (MOCK)` 且状态路径隔离 |
 | 模拟盘实单报撤单 / 交易时段无人值守验收 | **未执行** | 须用户另行明确授权并在模拟交易时段单独验收 |
-| 版本号升级（`0.4.1 -> 0.5.0`）与绿色包构建审计 | **未执行** | 须用户另行明确授权后经 `release/build_green.py` 执行与自检 |
+| 版本号升级（`0.4.1 -> 0.5.0`）与顶层文档同步 | **已完成** | 已同步 `src/contracts/paths.py`、`pyproject.toml`、`release/WH_Helper.iss` 与 `README.md`/`docs/*.md` |
+| 绿色包构建审计与干净环境解压实测 | **未执行** | 须用户另行明确授权后经 `release/build_green.py --tag v0.5.0` 执行与自检 |
 
 ## 7. 后续实现 PR 的最小记录
 

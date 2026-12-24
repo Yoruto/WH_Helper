@@ -41,7 +41,7 @@
 
 每条监控合约包含：`name`（品种名）、`contract_id`（如 `SHFE.rb2705`）、`open_offset`、`stop_offset`、`profit_offset`、`order_volume`、`half_close_ratio`、`hysteresis_points`、`code_new`（候选换月合约）、`tick_size`、`multiplier`、`wh6_code`、`enabled`。
 
-可通过工作台合约编辑器或 CSV/XLSX 批量导入导出维护（详见 [workbench.md](workbench.md)）。
+可通过工作台合约编辑器或 CSV 批量导入导出维护（详见 [workbench.md](workbench.md)）。
 
 ---
 
