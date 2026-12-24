@@ -201,7 +201,20 @@ C 组需要真实表格转化链路。用合成行经 [reader](../../src/bridges
 
 **撤回条件。** 新增重复发送、误撤、漏平、日停丢失、账号混用、锁提前释放、未解释的测试减少或状态不可恢复时，停止推进相关批次。保留证据，回退该批代码。涉及交易状态时优先核对当前账户与最新持久化责任，禁止用清空状态或回放原意图消除故障。
 
-## 6. 后续实现 PR 的最小记录
+## 6. 收口验收记录（`cf7c277`，2026-12-24，Windows）
+
+以下分别记录离线回归、真实样本回放、本机 WH6 模拟盘只读启动验收以及尚未执行的项目（严禁混为一谈）：
+
+| 验收层级 | 状态 | 实测结果（提交 `cf7c277`） |
+| --- | --- | --- |
+| 编译、导入与静态检查 | 已通过 | `compileall`、`import contracts, strategy_core, bridges.mock, bridges.wh6, workbench`、`pre-commit`（AST / `ruff check` / `ruff format`）全绿 |
+| Windows 全量离线 `pytest`（`WH_REQUIRE_PARITY=1`） | 已通过 | **`501 passed, 258 subtests passed`**（0 failed, 0 skipped, 0 collection errors），含 8 个新增 v0.5.0 专项回归测试文件覆盖 A1/A2/B1/B2/C2/C3/D1/E1/E3/E4/E5/F1/F2、S02/S03、RV-04 |
+| OnlineTrader 合成 SQLite 回放（`SHA-256: 0af17e87...1b2df`） | 已通过 | FD **`8/8 PASS`**；RV **`7/7 PASS, 0 WARN`**（`commit=cf7c277`） |
+| 本机 WH6 模拟终端只读启动与工作台 UI 验收 | 已通过（仅只读） | `WH6Bridge.launch_and_login()` 自动登录模拟账号 `131***959`；`StrategyWorkbench(wh6)` 策略停机态下展示只读 `文华6模拟` 徽标、无 `bridge_combo` / 无 `candles_widget`、含 `行情时间` / `刷新账户` / `检测并尝试连接` / `导出 CSV 清单`，实读账户 `CONNECTED (trading_ready=True)` 并干净退出（`closed_cleanly=True, active_threads=False`）；`--bridge mock` 独立临时目录验收显示醒目 `离线模拟 (MOCK)` 且状态路径隔离 |
+| 模拟盘实单报撤单 / 交易时段无人值守验收 | **未执行** | 须用户另行明确授权并在模拟交易时段单独验收 |
+| 版本号升级（`0.4.1 -> 0.5.0`）与绿色包构建审计 | **未执行** | 须用户另行明确授权后经 `release/build_green.py` 执行与自检 |
+
+## 7. 后续实现 PR 的最小记录
 
 - 基线、候选、关联 S 编号及本次明确不改的行为。
 - 删除的入口、原使用者、保留的替代路径、是否有外部调用或迁移影响。
