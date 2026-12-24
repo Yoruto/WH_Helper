@@ -204,6 +204,8 @@ class StrategyWorkbench(QMainWindow):
         self._closed_cleanly: bool = False
         self._keep_locks_until_exit: bool = False
         self._deferred_close_dialog_open: bool = False
+        self._checking_account: bool = False
+        self._resuming_pause: bool = False
         self._base_window_title = f"WH_Helper 策略工作台 (DSV {ver_tag})"
         self.setWindowTitle(self._base_window_title)
         resolved_bridge_name = (
@@ -418,7 +420,7 @@ class StrategyWorkbench(QMainWindow):
         self._header_bar.launch_requested.connect(self.launch_terminal)
         self._header_bar.start_requested.connect(lambda: self.start_engine(interactive=True))
         self._header_bar.stop_requested.connect(self.stop_engine)
-        self._header_bar.refresh_account_requested.connect(self.refresh_account_snapshot)
+        self._header_bar.refresh_account_requested.connect(lambda: self.refresh_account_snapshot(attempt_connect=False))
         self._header_bar.diagnostics_requested.connect(lambda: self._show_section(3, 1))
         self._header_bar.resume_pause_requested.connect(lambda: self.reconcile_and_resume_pause())
         self._header_bar.reconcile_now_requested.connect(lambda: self.trigger_immediate_reconcile())
@@ -436,7 +438,9 @@ class StrategyWorkbench(QMainWindow):
 
         self._workspace_view = WorkspaceSectionView()
         self._workspace_view.symbol_selection_changed.connect(self._update_selected_explanation)
-        self._workspace_view.toggle_symbol_requested.connect(self._toggle_selected_symbol)
+        self._workspace_view.toggle_symbol_requested.connect(
+            lambda cid: self._on_toggle_symbol_requested(cid, table_name="品种表")
+        )
         self._workspace_view.open_params_requested.connect(lambda: self._show_section(2, 1))
         self._workspace_view.sync_watchlist_requested.connect(self.sync_watchlist_to_bridge)
         self._workspace_view.refresh_states_requested.connect(self._load_saved_states)
@@ -448,7 +452,9 @@ class StrategyWorkbench(QMainWindow):
         self._strategy_view = StrategySectionView(self.config.get("trade", {}))
         self._strategy_view.add_symbol_requested.connect(self._prompt_add_symbol)
         self._strategy_view.edit_symbol_requested.connect(self._prompt_edit_symbol)
-        self._strategy_view.toggle_symbol_requested.connect(self._toggle_selected_cfg_symbol)
+        self._strategy_view.toggle_symbol_requested.connect(
+            lambda cid: self._on_toggle_symbol_requested(cid, table_name="合约参数表")
+        )
         self._strategy_view.remove_symbol_requested.connect(self._remove_selected_symbol)
         self._strategy_view.import_symbols_requested.connect(self._prompt_import_symbols)
         self._strategy_view.export_symbols_requested.connect(self._prompt_export_symbols)
@@ -459,9 +465,7 @@ class StrategyWorkbench(QMainWindow):
         self._strategy_view.refresh_sessions_requested.connect(self._refresh_session_table)
 
         self._diagnostics_view = DiagnosticsSectionView()
-        self._diagnostics_view.check_account_requested.connect(
-            lambda: self.check_account_connection(attempt_connect=True, blocking=True)
-        )
+        self._diagnostics_view.check_account_requested.connect(self._on_check_account_requested)
         self._diagnostics_view.refresh_diagnostics_requested.connect(self._refresh_diagnostics)
         self._diagnostics_view.resume_pause_requested.connect(lambda: self.reconcile_and_resume_pause())
         self._diagnostics_view.export_bundle_requested.connect(self.export_diagnostics_bundle_dialog)
@@ -813,8 +817,7 @@ class StrategyWorkbench(QMainWindow):
             engine_running=self._engine_ctrl.is_running(),
             bridge=self._bridge,
         )
-        if res.log_line:
-            self.append_log(res.log_line)
+        self._present_action_result(res)
         if not res.ok:
             return None
         self._populate_symbols_table()
@@ -839,25 +842,30 @@ class StrategyWorkbench(QMainWindow):
         self._refresh_session_table()
         return True
 
-    def _toggle_selected_symbol(self) -> None:
+    def _on_toggle_symbol_requested(self, contract_id: str | None, *, table_name: str = "合约表") -> bool | None:
         if self._engine_ctrl.is_running():
-            QMessageBox.warning(self, "已锁定", "策略运行期间锁定合约变更，请先停止策略")
-            return
-        cid = self._workspace_view.selected_contract_id()
+            self._present_action_result(
+                ActionResult(
+                    ok=False,
+                    level=ActionLevel.WARN,
+                    title="已锁定",
+                    message="策略运行期间锁定合约变更，请先停止策略",
+                    log_line="[WARN] 策略运行期间已锁定合约修改，请先停止策略",
+                )
+            )
+            return None
+        cid = (contract_id or "").strip()
         if not cid:
-            QMessageBox.information(self, "提示", "请先在品种表中选中一行合约")
-            return
-        self.toggle_symbol_enabled(cid)
-
-    def _toggle_selected_cfg_symbol(self) -> None:
-        if self._engine_ctrl.is_running():
-            QMessageBox.warning(self, "已锁定", "策略运行期间锁定合约变更，请先停止策略")
-            return
-        cid = self._strategy_view.selected_contract_id()
-        if not cid:
-            QMessageBox.information(self, "提示", "请先在合约参数表中选中一行合约")
-            return
-        self.toggle_symbol_enabled(cid)
+            self._present_action_result(
+                ActionResult(
+                    ok=False,
+                    level=ActionLevel.INFO,
+                    title="提示",
+                    message=f"请先在{table_name}中选中一行合约",
+                )
+            )
+            return None
+        return self.toggle_symbol_enabled(cid)
 
     def _remove_selected_symbol(self) -> None:
         if self._engine_ctrl.is_running():
@@ -1177,7 +1185,7 @@ class StrategyWorkbench(QMainWindow):
         tip = QLabel(
             "首次使用「一键启动终端」需要配置您的文华6模拟账号与密码。\n"
             f"凭证仅保存在本机：{cred_path}\n"
-            "（若您已手动打开并登录文华6模拟版，可直接点击「取消」后点右上角「检测账户」）"
+            "（若您已手动打开并登录文华6模拟版，可直接点击「取消」后点右上角「刷新账户」）"
         )
         tip.setWordWrap(True)
         layout.addWidget(tip)
@@ -1254,31 +1262,67 @@ class StrategyWorkbench(QMainWindow):
         if event_tuple is not None:
             self._record_important_event(*event_tuple)
 
+    def _is_closing(self) -> bool:
+        return bool(self._engine_ctrl.closing_pending or self._force_closing or self._closed_cleanly)
+
+    def _on_check_account_requested(self) -> None:
+        if self._is_closing() or self._checking_account:
+            return
+        report = self.check_account_connection(attempt_connect=True, blocking=True)
+        state_cn = format_account_state_label(report.state.value)
+        if not report.account_connected or not report.trading_ready:
+            self.append_log(f"[WARN] 手动账户检测未就绪（{state_cn}）: {report.message}")
+            if not report.account_connected and self._is_interactive_ui(None):
+                QMessageBox.warning(
+                    self,
+                    "账户连接未就绪",
+                    f"当前状态：{state_cn}\n原因：{report.message}",
+                )
+
     def check_account_connection(
         self,
         *,
         attempt_connect: bool = True,
         blocking: bool = True,
     ) -> AccountConnectionReport:
-        outcome = self._account_service.check_account_connection(
-            attempt_connect=attempt_connect,
-            blocking=blocking,
-        )
-        if outcome.snapshot is not None and outcome.error is None:
-            self._apply_account_snapshot(outcome.snapshot, outcome.status, outcome.report)
-        elif outcome.error is not None or not outcome.status.connected:
-            self._on_account_refresh_failed(
-                outcome.error or outcome.report.message,
-                outcome.status,
-                outcome.report,
+        if self._is_closing():
+            return self._latest_account_report or AccountConnectionReport(
+                state=AccountConnectionState.DISCONNECTED,
+                account_connected=False,
+                trading_ready=False,
+                message="工作台正在关闭，已取消账户检测",
             )
-        else:
-            self._apply_account_connection_report(outcome.report, outcome.status)
-            self._refresh_diagnostics()
-        return outcome.report
+        if self._checking_account:
+            return self._latest_account_report or evaluate_account_connection(self._bridge)
+        self._checking_account = True
+        self._diagnostics_view.set_check_account_busy(True)
+        try:
+            outcome = self._account_service.check_account_connection(
+                attempt_connect=attempt_connect,
+                blocking=blocking,
+            )
+            if self._is_closing():
+                return outcome.report
+            if outcome.snapshot is not None and outcome.error is None:
+                self._apply_account_snapshot(outcome.snapshot, outcome.status, outcome.report)
+            elif outcome.error is not None or not outcome.status.connected:
+                self._on_account_refresh_failed(
+                    outcome.error or outcome.report.message,
+                    outcome.status,
+                    outcome.report,
+                )
+            else:
+                self._apply_account_connection_report(outcome.report, outcome.status)
+                self._refresh_diagnostics()
+            return outcome.report
+        finally:
+            self._checking_account = False
+            self._diagnostics_view.set_check_account_busy(False)
 
-    def _schedule_account_refresh(self) -> None:
-        self._engine_ctrl.schedule_account_refresh(self._bridge)
+    def _schedule_account_refresh(self, *, attempt_connect: bool = True) -> None:
+        if self._is_closing():
+            return
+        self._engine_ctrl.schedule_account_refresh(self._bridge, attempt_connect=attempt_connect)
 
     def _on_account_refresh_failed(
         self,
@@ -1286,6 +1330,8 @@ class StrategyWorkbench(QMainWindow):
         status: BridgeStatus | None = None,
         report: AccountConnectionReport | None = None,
     ) -> None:
+        if self._is_closing():
+            return
         st = status or self._bridge.get_status()
         rep = report or evaluate_account_connection(self._bridge, status=st, error=message)
         self._header_bar.render_bridge_banner(derive_bridge_banner(st, error=message))
@@ -1294,13 +1340,22 @@ class StrategyWorkbench(QMainWindow):
         self._apply_account_connection_report(rep, st)
         self._refresh_diagnostics()
 
-    def refresh_account_snapshot(self, *, blocking: bool | None = None) -> None:
+    def refresh_account_snapshot(
+        self,
+        *,
+        blocking: bool | None = None,
+        attempt_connect: bool = True,
+    ) -> None:
+        if self._is_closing():
+            return
         use_blocking = (self._auto_refresh_ms <= 0) if blocking is None else blocking
         if not use_blocking:
-            self._schedule_account_refresh()
+            self._schedule_account_refresh(attempt_connect=attempt_connect)
             return
-        outcome = self._account_service.fetch_snapshot()
-        if outcome.skipped:
+        if self._checking_account:
+            return
+        outcome = self._account_service.fetch_snapshot(attempt_connect=attempt_connect)
+        if self._is_closing() or outcome.skipped:
             return
         if not outcome.ok or outcome.snapshot is None:
             self._on_account_refresh_failed(
@@ -1317,6 +1372,8 @@ class StrategyWorkbench(QMainWindow):
         status: BridgeStatus,
         report: AccountConnectionReport | None = None,
     ) -> None:
+        if self._is_closing():
+            return
         self._latest_snapshot = snap
         rep = report or evaluate_account_connection(self._bridge, status=status, snapshot=snap)
         self._header_bar.render_bridge_banner(derive_bridge_banner(status, snapshot=snap))
@@ -1337,30 +1394,38 @@ class StrategyWorkbench(QMainWindow):
 
     def reconcile_and_resume_pause(self, *, interactive: bool | None = None) -> bool:
         """Operator-confirmed reconciliation & resume after Bridge timeout/pause isolation."""
-        status = self._bridge.get_status()
-        wd = (status.details or {}).get("watchdog") or {}
-        reason = wd.get("paused_reason") or "存在未确认隔离状态"
-        if self._is_interactive_ui(interactive):
-            reply = QMessageBox.question(
-                self,
-                "确认解除 Bridge 异常暂停",
-                (
-                    f"当前隔离/暂停原因：\n{reason}\n\n"
-                    "请先在文华6终端确认实际持仓与委托状态（尤其是是否存在未回报的未知单）。\n"
-                    "点击「Yes」将立即重新读取实际账户快照，并在可读后解除暂停隔离。"
-                ),
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return False
-        res = self._account_service.reconcile_and_resume_pause(note="工作台人工核对确认")
-        self._present_action_result(res, interactive=interactive)
-        if res.ok:
-            self.refresh_account_snapshot(blocking=True)
-            self._refresh_diagnostics()
-        return res.ok
+        if self._is_closing() or self._resuming_pause:
+            return False
+        self._resuming_pause = True
+        try:
+            status = self._bridge.get_status()
+            wd = (status.details or {}).get("watchdog") or {}
+            reason = wd.get("paused_reason") or "存在未确认隔离状态"
+            if self._is_interactive_ui(interactive):
+                reply = QMessageBox.question(
+                    self,
+                    "确认解除 Bridge 异常暂停",
+                    (
+                        f"当前隔离/暂停原因：\n{reason}\n\n"
+                        "请先在文华6终端确认实际持仓与委托状态（尤其是是否存在未回报的未知单）。\n"
+                        "点击「Yes」将立即重新读取实际账户快照，并在可读后解除暂停隔离。"
+                    ),
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return False
+            res = self._account_service.reconcile_and_resume_pause(note="工作台人工核对确认")
+            self._present_action_result(res, interactive=interactive)
+            if res.ok:
+                self.refresh_account_snapshot(blocking=True)
+                self._refresh_diagnostics()
+            return res.ok
+        finally:
+            self._resuming_pause = False
 
     def trigger_immediate_reconcile(self) -> bool:
         """Trigger immediate automatic Core reconciliation without directly mutating state.json from UI."""
+        if self._is_closing():
+            return False
         if self._engine_ctrl.is_running():
             ok = self._engine_ctrl.request_reconcile()
             if ok:

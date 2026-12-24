@@ -58,6 +58,23 @@ def evaluate_account_connection(
                         message=error,
                         details={**report.details, "refresh_error": error},
                     )
+                if error and error not in (report.message or ""):
+                    merged_msg = f"{report.message} ({error})" if report.message else error
+                    return AccountConnectionReport(
+                        state=report.state,
+                        account_connected=report.account_connected,
+                        trading_ready=report.trading_ready,
+                        account_id=report.account_id,
+                        expected_account=report.expected_account,
+                        process_running=report.process_running,
+                        account_window_open=report.account_window_open,
+                        account_window_minimized=report.account_window_minimized,
+                        funds_readable=report.funds_readable,
+                        positions_readable=report.positions_readable,
+                        orders_readable=report.orders_readable,
+                        message=merged_msg,
+                        details={**report.details, "refresh_error": error},
+                    )
                 return report
         except Exception as exc:
             error = error or str(exc)
@@ -230,10 +247,20 @@ class AccountService:
         )
         return self.bridge
 
-    def fetch_snapshot(self, *, timeout: float = 0.05) -> AccountRefreshOutcome:
-        """Connect if needed, fetch AccountSnapshot, and evaluate user account connection."""
+    def fetch_snapshot(self, *, timeout: float = 0.05, attempt_connect: bool = True) -> AccountRefreshOutcome:
+        """Fetch AccountSnapshot (optionally attaching when disconnected) and evaluate connection."""
         try:
-            if not self.bridge.get_status().connected:
+            status = self.bridge.get_status()
+            if not status.connected:
+                if not attempt_connect:
+                    report = evaluate_account_connection(self.bridge, status=status)
+                    return AccountRefreshOutcome(
+                        ok=False,
+                        status=status,
+                        report=report,
+                        snapshot=None,
+                        error=report.message,
+                    )
                 self.bridge.connect()
             try_fn = getattr(self.bridge, "try_get_account", None)
             if callable(try_fn):

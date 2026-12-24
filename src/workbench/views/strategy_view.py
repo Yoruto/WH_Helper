@@ -28,7 +28,7 @@ class StrategySectionView(QTabWidget):
 
     add_symbol_requested = Signal()
     edit_symbol_requested = Signal()
-    toggle_symbol_requested = Signal()
+    toggle_symbol_requested = Signal(str)
     remove_symbol_requested = Signal()
     import_symbols_requested = Signal(str)  # "replace" | "merge"
     export_symbols_requested = Signal(str)  # "xlsx" | "csv"
@@ -98,7 +98,9 @@ class StrategySectionView(QTabWidget):
 
         self.add_symbol_btn.clicked.connect(lambda _c=False: self.add_symbol_requested.emit())
         self.edit_symbol_btn.clicked.connect(lambda _c=False: self.edit_symbol_requested.emit())
-        self.toggle_symbol_btn.clicked.connect(lambda _c=False: self.toggle_symbol_requested.emit())
+        self.toggle_symbol_btn.clicked.connect(
+            lambda _c=False: self.toggle_symbol_requested.emit(self.selected_contract_id() or "")
+        )
         self.remove_symbol_btn.clicked.connect(lambda _c=False: self.remove_symbol_requested.emit())
         self.clear_symbols_btn.clicked.connect(lambda _c=False: self.clear_symbols_requested.emit())
         self.rollover_symbol_btn.clicked.connect(lambda _c=False: self.rollover_symbol_requested.emit())

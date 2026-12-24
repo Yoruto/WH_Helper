@@ -68,7 +68,8 @@ class DiagnosticsSectionView(QTabWidget):
         self.diag_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         diag_card.addWidget(self.diag_table, 1)
         diag_btn_row = QHBoxLayout()
-        self.check_account_btn = QPushButton("检测用户账户连接")
+        self.check_account_btn = QPushButton("检测并尝试连接")
+        self.check_account_btn.setToolTip("立即检测用户账户连接状态；未连接时尝试连接交易终端并读取完整快照")
         self.check_account_btn.clicked.connect(lambda _c=False: self.check_account_requested.emit())
         self.resume_pause_btn = QPushButton("核对并解除暂停")
         self.resume_pause_btn.setEnabled(False)
@@ -138,6 +139,10 @@ class DiagnosticsSectionView(QTabWidget):
 
     def render_diagnostics(self, rows: Sequence[tuple[str, str]]) -> None:
         fill_table_rows(self.diag_table, rows)
+
+    def set_check_account_busy(self, busy: bool) -> None:
+        self.check_account_btn.setEnabled(not busy)
+        self.check_account_btn.setText("正在检测连接..." if busy else "检测并尝试连接")
 
     def set_resume_pause_enabled(self, enabled: bool) -> None:
         self.resume_pause_btn.setEnabled(enabled)

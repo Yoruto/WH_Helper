@@ -33,12 +33,13 @@ class AccountRefreshWorker(QThread):
     snapshot_ready = Signal(object, object, object)
     refresh_failed = Signal(str, object, object)
 
-    def __init__(self, bridge: TradingBridge) -> None:
+    def __init__(self, bridge: TradingBridge, *, attempt_connect: bool = True) -> None:
         super().__init__()
         self._service = AccountService(bridge)
+        self._attempt_connect = attempt_connect
 
     def run(self) -> None:
-        outcome = self._service.fetch_snapshot()
+        outcome = self._service.fetch_snapshot(attempt_connect=self._attempt_connect)
         if outcome.skipped:
             return
         if outcome.ok and outcome.snapshot is not None:
@@ -417,12 +418,12 @@ class WorkbenchEngineController(QObject):
         if self.engine_worker is not None and hasattr(self.engine_worker, "update_trade_settings"):
             self.engine_worker.update_trade_settings(snapshot)
 
-    def schedule_account_refresh(self, bridge: TradingBridge) -> bool:
+    def schedule_account_refresh(self, bridge: TradingBridge, *, attempt_connect: bool = True) -> bool:
         if self.closing_pending:
             return False
         if self.account_worker is not None and self.account_worker.isRunning():
             return False
-        worker = AccountRefreshWorker(bridge)
+        worker = AccountRefreshWorker(bridge, attempt_connect=attempt_connect)
         worker.snapshot_ready.connect(self.account_snapshot_ready)
         worker.refresh_failed.connect(self.account_refresh_failed)
         self.account_worker = worker

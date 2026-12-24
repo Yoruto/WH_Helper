@@ -33,7 +33,7 @@ class WorkspaceSectionView(QTabWidget):
     """Pure-rendering Section 1 (交易工作台) with market monitoring and positions sub-tabs."""
 
     symbol_selection_changed = Signal()
-    toggle_symbol_requested = Signal()
+    toggle_symbol_requested = Signal(str)
     open_params_requested = Signal()
     sync_watchlist_requested = Signal()
     refresh_states_requested = Signal()
@@ -81,7 +81,9 @@ class WorkspaceSectionView(QTabWidget):
 
         quick_row = QHBoxLayout()
         self.quick_toggle_btn = QPushButton("启用/停用选中合约")
-        self.quick_toggle_btn.clicked.connect(lambda _c=False: self.toggle_symbol_requested.emit())
+        self.quick_toggle_btn.clicked.connect(
+            lambda _c=False: self.toggle_symbol_requested.emit(self.selected_contract_id() or "")
+        )
         self.quick_params_btn = QPushButton("调整策略参数 →")
         self.quick_params_btn.clicked.connect(lambda _c=False: self.open_params_requested.emit())
         self.sync_watchlist_btn = QPushButton("同步自选到终端")

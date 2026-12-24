@@ -100,8 +100,8 @@ class WorkbenchHeaderBar(QWidget):
         self.stop_btn.clicked.connect(lambda _checked=False: self.stop_requested.emit())
         top_row.addWidget(self.stop_btn)
 
-        self.refresh_btn = QPushButton("检测账户")
-        self.refresh_btn.setToolTip("检测用户账户连接状态并刷新资金、持仓与委托")
+        self.refresh_btn = QPushButton("刷新账户")
+        self.refresh_btn.setToolTip("刷新账户资金、持仓、委托与连接状态（不触发重连、解除暂停或启动策略）")
         self.refresh_btn.clicked.connect(lambda _checked=False: self.refresh_account_requested.emit())
         top_row.addWidget(self.refresh_btn)
 
@@ -213,12 +213,14 @@ class WorkbenchHeaderBar(QWidget):
         self.alert_bar.setVisible(alert.visible)
         if not alert.visible:
             self.resume_pause_btn.setVisible(False)
+            self.resume_pause_btn.setEnabled(False)
             self.reconcile_now_btn.setVisible(False)
             return
         self.alert_bar.setProperty("level", alert.level)
         self.alert_label.setText(alert.text)
         self.alert_label.setToolTip(alert.tooltip or alert.text)
         self.resume_pause_btn.setVisible(alert.can_resume_pause)
+        self.resume_pause_btn.setEnabled(alert.can_resume_pause)
         self.reconcile_now_btn.setVisible(alert.can_reconcile_now and not alert.can_resume_pause)
         repolish(self.alert_bar)
 
