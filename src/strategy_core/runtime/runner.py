@@ -3183,5 +3183,17 @@ class MultiSymbolRunner:
         return events
 
     def stop(self) -> None:
-        self.store.save(self.state_by_symbol, force=True, force_backup=True)
-        self.client.close()
+        save_exc: BaseException | None = None
+        try:
+            self.store.save(self.state_by_symbol, force=True, force_backup=True)
+        except BaseException as exc:
+            save_exc = exc
+        try:
+            self.client.close()
+        except BaseException as close_exc:
+            if save_exc is not None:
+                save_exc.add_note(f"行情客户端关闭同时失败: {close_exc!r}")
+                raise save_exc
+            raise
+        if save_exc is not None:
+            raise save_exc

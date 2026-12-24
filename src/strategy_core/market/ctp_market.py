@@ -336,6 +336,51 @@ def resolve_ctp_worker_command(python_executable: str | None = None) -> list[str
     return [_prefer_console_python(sys.executable), "-X", "utf8", "-m", "strategy_core.market.ctp_worker"]
 
 
+def _is_sub_failure_reason(reason: str | None) -> bool:
+    return isinstance(reason, str) and reason.startswith(("CTP_MD_SUB_FAILED:", "CTP_MD_SUB_INVALID_CONTRACT:"))
+
+
+@dataclass
+class _WorkerHandle:
+    """Detached resources belonging to one worker generation for lock-free reaping."""
+
+    epoch: int
+    proc: subprocess.Popen[str] | None
+    ctrl_queue: queue.Queue[dict[str, Any] | None] | None
+    writer_thread: threading.Thread | None
+    reader_thread: threading.Thread | None
+    stderr_thread: threading.Thread | None
+
+
+def _signal_queue_shutdown(
+    ctrl_queue: queue.Queue[dict[str, Any] | None],
+    *,
+    stop_payload: dict[str, Any] | None = None,
+) -> None:
+    """Drain queued control messages and guarantee a None sentinel reaches the writer thread."""
+    while True:
+        try:
+            ctrl_queue.get_nowait()
+        except queue.Empty:
+            break
+    if stop_payload is not None:
+        try:
+            ctrl_queue.put_nowait(stop_payload)
+        except queue.Full:
+            pass
+    try:
+        ctrl_queue.put_nowait(None)
+    except queue.Full:
+        try:
+            ctrl_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            ctrl_queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+
 class SubprocessCtpMarketClient:
     """Isolated read-only subprocess host for native CTP MdApi reception.
 
@@ -380,10 +425,129 @@ class SubprocessCtpMarketClient:
         self._sub_retry_attempts = 0
         self._next_sub_retry_mono_ns: int | None = None
         self._failed_sub_insts: set[str] = set()
+        self._batch_unconfirmed_insts: set[str] = set()
         self._batch_sub_failed = False
+        self._received_valid_quote = False
         self._stopped = False
 
+    @staticmethod
+    def _reap_worker(
+        handle: _WorkerHandle | None,
+        *,
+        timeout_seconds: float = 0.5,
+        graceful: bool = True,
+    ) -> None:
+        """Terminate and reap a detached worker generation outside self._lock."""
+        if handle is None:
+            return
+        deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+        proc = handle.proc
+        if proc is not None:
+            if proc.poll() is None:
+                if graceful:
+                    grace = min(0.2, max(0.03, (deadline - time.monotonic()) * 0.4))
+                    try:
+                        proc.wait(timeout=grace)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    term_wait = min(0.15, max(0.03, (deadline - time.monotonic()) * 0.4))
+                    try:
+                        proc.wait(timeout=term_wait)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    rem = max(0.05, deadline - time.monotonic())
+                    try:
+                        proc.wait(timeout=rem)
+                    except subprocess.TimeoutExpired:
+                        pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+        cur = threading.current_thread()
+        writer = handle.writer_thread
+        if writer is not None and writer is not cur and writer.is_alive():
+            writer.join(timeout=max(0.05, min(0.25, deadline - time.monotonic())))
+            if writer.is_alive() and proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                writer.join(timeout=0.1)
+        for thread in (handle.reader_thread, handle.stderr_thread):
+            if thread is not None and thread is not cur and thread.is_alive():
+                thread.join(timeout=max(0.05, min(0.2, deadline - time.monotonic())))
+
+    def _detach_worker_locked(self, *, send_stop: bool) -> _WorkerHandle | None:
+        proc = self._proc
+        ctrl_queue = self._ctrl_queue
+        writer = self._writer_thread
+        reader = self._reader_thread
+        stderr = self._stderr_thread
+        epoch = self._worker_epoch
+        self._proc = None
+        self._ctrl_queue = None
+        self._writer_thread = None
+        self._reader_thread = None
+        self._stderr_thread = None
+        if proc is None and ctrl_queue is None and writer is None and reader is None and stderr is None:
+            return None
+        if ctrl_queue is not None:
+            stop_payload = (
+                {
+                    "protocol": _IPC_PROTOCOL_VERSION,
+                    "kind": "STOP",
+                    "boot_id": self.boot_id,
+                    "worker_epoch": epoch,
+                }
+                if send_stop and proc is not None and proc.poll() is None
+                else None
+            )
+            _signal_queue_shutdown(ctrl_queue, stop_payload=stop_payload)
+        return _WorkerHandle(
+            epoch=epoch,
+            proc=proc,
+            ctrl_queue=ctrl_queue,
+            writer_thread=writer,
+            reader_thread=reader,
+            stderr_thread=stderr,
+        )
+
+    def _reset_sub_failure_locked(self) -> None:
+        self._next_sub_retry_mono_ns = None
+        self._sub_retry_attempts = 0
+        self._failed_sub_insts.clear()
+        self._batch_unconfirmed_insts.clear()
+        self._batch_sub_failed = False
+
+    def _clear_sub_failure_for_inst_locked(self, bare_inst: str) -> None:
+        if not bare_inst:
+            return
+        self._failed_sub_insts.discard(bare_inst)
+        self._batch_unconfirmed_insts.discard(bare_inst)
+        if not self._failed_sub_insts and not self._batch_unconfirmed_insts:
+            self._batch_sub_failed = False
+            self._sub_retry_attempts = 0
+            self._next_sub_retry_mono_ns = None
+            if self._state == "DEGRADED" and _is_sub_failure_reason(self._reason):
+                self._state = "READY"
+                self._reason = None
+
     def start(self, contracts: Iterable[str]) -> None:
+        old_handle: _WorkerHandle | None = None
         with self._lock:
             self._contracts = {str(c) for c in contracts}
             if self._stopped or not self.config.enabled:
@@ -397,15 +561,11 @@ class SubprocessCtpMarketClient:
                     return
             self._reconnect_attempts = 0
             self._next_reconnect_mono_ns = None
-            self._spawn_worker_locked()
+            old_handle = self._spawn_worker_locked()
+        self._reap_worker(old_handle, timeout_seconds=0.5, graceful=False)
 
-    def _spawn_worker_locked(self) -> None:
-        old_proc = self._proc
-        if old_proc is not None and old_proc.poll() is None:
-            try:
-                old_proc.terminate()
-            except OSError:
-                pass
+    def _spawn_worker_locked(self) -> _WorkerHandle | None:
+        old_handle = self._detach_worker_locked(send_stop=False)
         cmd = (
             list(self._command_override)
             if self._command_override is not None
@@ -414,6 +574,8 @@ class SubprocessCtpMarketClient:
         self._worker_epoch += 1
         self._state = "CONNECTING"
         self._reason = None
+        self._received_valid_quote = False
+        self._reset_sub_failure_locked()
         self._stderr_tail.clear()
         try:
             popen_kwargs: dict[str, Any] = {
@@ -436,7 +598,7 @@ class SubprocessCtpMarketClient:
             self._proc = None
             self._ctrl_queue = None
             self._schedule_reconnect_locked(f"WORKER_SPAWN_FAILED:{type(exc).__name__}")
-            return
+            return old_handle
         epoch = self._worker_epoch
         ctrl_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=16)
         self._proc = proc
@@ -460,20 +622,22 @@ class SubprocessCtpMarketClient:
             daemon=True,
         )
         self._writer_thread.start()
-        self._reader_thread = threading.Thread(
-            target=self._reader_loop,
-            args=(proc, epoch),
-            name=f"ctp-md-reader-{epoch}",
-            daemon=True,
-        )
-        self._reader_thread.start()
-        self._stderr_thread = threading.Thread(
+        stderr_thread = threading.Thread(
             target=self._stderr_loop,
             args=(proc, epoch),
             name=f"ctp-md-stderr-{epoch}",
             daemon=True,
         )
-        self._stderr_thread.start()
+        self._stderr_thread = stderr_thread
+        stderr_thread.start()
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop,
+            args=(proc, epoch, stderr_thread),
+            name=f"ctp-md-reader-{epoch}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+        return old_handle
 
     def _stderr_loop(self, proc: subprocess.Popen[str], epoch: int) -> None:
         stream = proc.stderr
@@ -503,12 +667,17 @@ class SubprocessCtpMarketClient:
                 return
             self._contracts = new_set
             self._mailbox.retain_contracts(new_set)
-            if self._failed_sub_insts:
+            if self._failed_sub_insts or self._batch_unconfirmed_insts or self._batch_sub_failed:
                 active_bare = {c.split(".")[-1].strip() for c in new_set if c.strip()}
                 self._failed_sub_insts.intersection_update(active_bare)
-                if not self._failed_sub_insts:
+                self._batch_unconfirmed_insts.intersection_update(active_bare)
+                if not self._failed_sub_insts and not self._batch_unconfirmed_insts:
+                    self._batch_sub_failed = False
                     self._next_sub_retry_mono_ns = None
                     self._sub_retry_attempts = 0
+                    if self._state == "DEGRADED" and _is_sub_failure_reason(self._reason):
+                        self._state = "READY" if self._received_valid_quote else "WAITING_FIRST_QUOTE"
+                        self._reason = None
             if self._proc is not None and self._proc.poll() is None:
                 self._enqueue_control_locked(
                     {
@@ -592,7 +761,12 @@ class SubprocessCtpMarketClient:
             except OSError:
                 pass
 
-    def _reader_loop(self, proc: subprocess.Popen[str], epoch: int) -> None:
+    def _reader_loop(
+        self,
+        proc: subprocess.Popen[str],
+        epoch: int,
+        stderr_thread: threading.Thread | None = None,
+    ) -> None:
         stdout = proc.stdout
         if stdout is None:
             return
@@ -624,9 +798,8 @@ class SubprocessCtpMarketClient:
                     exit_code = proc.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
                     exit_code = proc.poll()
-            stderr_t = self._stderr_thread
-            if stderr_t is not None and stderr_t.is_alive():
-                stderr_t.join(timeout=0.05)
+            if stderr_thread is not None and stderr_thread.is_alive():
+                stderr_thread.join(timeout=0.05)
             with self._lock:
                 if (
                     epoch == self._worker_epoch
@@ -677,6 +850,7 @@ class SubprocessCtpMarketClient:
                             if _is_non_retryable_sub_error(err_msg):
                                 if inst_id:
                                     self._failed_sub_insts.add(inst_id)
+                                self._batch_unconfirmed_insts.clear()
                                 self._batch_sub_failed = False
                                 self._next_sub_retry_mono_ns = None
                                 detail = f"{inst_id}:{err_msg}" if inst_id else err_msg
@@ -686,15 +860,24 @@ class SubprocessCtpMarketClient:
                                     self._failed_sub_insts.add(inst_id)
                                 else:
                                     self._batch_sub_failed = True
-                                backoff = self.config.reconnect_backoff_seconds
-                                delay_s = backoff[min(self._sub_retry_attempts, len(backoff) - 1)]
-                                self._sub_retry_attempts += 1
-                                self._next_sub_retry_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
+                                    self._batch_unconfirmed_insts.update(
+                                        c.split(".")[-1].strip() for c in self._contracts if c.strip()
+                                    )
+                                if self._failed_sub_insts or self._batch_unconfirmed_insts:
+                                    backoff = self.config.reconnect_backoff_seconds
+                                    delay_s = backoff[min(self._sub_retry_attempts, len(backoff) - 1)]
+                                    self._sub_retry_attempts += 1
+                                    self._next_sub_retry_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
                     elif next_state in {"CONNECTING", "RECONNECTING", "STOPPED"}:
-                        self._next_sub_retry_mono_ns = None
-                        self._sub_retry_attempts = 0
-                        self._failed_sub_insts.clear()
-                        self._batch_sub_failed = False
+                        self._reset_sub_failure_locked()
+            return
+        if kind == "SUB_ACK":
+            inst_id = str(msg.get("instrument_id") or "").strip()
+            if not inst_id:
+                return
+            with self._lock:
+                if epoch == self._worker_epoch:
+                    self._clear_sub_failure_for_inst_locked(inst_id)
             return
         if kind == "QUOTE":
             contract_id = msg.get("contract_id")
@@ -726,25 +909,12 @@ class SubprocessCtpMarketClient:
             if snap.quality == "VALID":
                 with self._lock:
                     if epoch == self._worker_epoch:
+                        self._received_valid_quote = True
                         if self._state == "WAITING_FIRST_QUOTE":
                             self._state = "READY"
                         self._reconnect_attempts = 0
                         bare_inst = contract_id.split(".")[-1].strip()
-                        if bare_inst in self._failed_sub_insts:
-                            self._failed_sub_insts.discard(bare_inst)
-                            if not self._failed_sub_insts and not self._batch_sub_failed:
-                                self._sub_retry_attempts = 0
-                                self._next_sub_retry_mono_ns = None
-                                if self._state == "DEGRADED":
-                                    self._state = "READY"
-                                    self._reason = None
-                        elif self._batch_sub_failed and not self._failed_sub_insts:
-                            self._batch_sub_failed = False
-                            self._sub_retry_attempts = 0
-                            self._next_sub_retry_mono_ns = None
-                            if self._state == "DEGRADED":
-                                self._state = "READY"
-                                self._reason = None
+                        self._clear_sub_failure_for_inst_locked(bare_inst)
             self._mailbox.publish(snap)
 
     def _schedule_reconnect_locked(self, reason: str) -> None:
@@ -757,6 +927,7 @@ class SubprocessCtpMarketClient:
 
     def poll_supervision(self, now_mono_ns: int | None = None) -> None:
         now_ns = self._clock_mono_ns() if now_mono_ns is None else int(now_mono_ns)
+        old_handle: _WorkerHandle | None = None
         with self._lock:
             if (
                 not self._stopped
@@ -765,7 +936,7 @@ class SubprocessCtpMarketClient:
                 and now_ns >= self._next_reconnect_mono_ns
             ):
                 self._next_reconnect_mono_ns = None
-                self._spawn_worker_locked()
+                old_handle = self._spawn_worker_locked()
             elif (
                 not self._stopped
                 and self._state == "DEGRADED"
@@ -775,15 +946,22 @@ class SubprocessCtpMarketClient:
                 and self._proc.poll() is None
             ):
                 self._next_sub_retry_mono_ns = None
-                self._enqueue_control_locked(
-                    {
-                        "protocol": _IPC_PROTOCOL_VERSION,
-                        "kind": "SUBSCRIBE",
-                        "boot_id": self.boot_id,
-                        "worker_epoch": self._worker_epoch,
-                        "contracts": sorted(self._contracts),
-                    }
-                )
+                if self._contracts and (self._failed_sub_insts or self._batch_unconfirmed_insts):
+                    self._enqueue_control_locked(
+                        {
+                            "protocol": _IPC_PROTOCOL_VERSION,
+                            "kind": "SUBSCRIBE",
+                            "boot_id": self.boot_id,
+                            "worker_epoch": self._worker_epoch,
+                            "contracts": sorted(self._contracts),
+                        }
+                    )
+                    backoff = self.config.reconnect_backoff_seconds
+                    delay_s = backoff[min(self._sub_retry_attempts, len(backoff) - 1)]
+                    self._sub_retry_attempts += 1
+                    self._next_sub_retry_mono_ns = now_ns + int(delay_s * 1_000_000_000)
+        if old_handle is not None:
+            self._reap_worker(old_handle, timeout_seconds=0.5, graceful=False)
 
     def drain_snapshots(self, *, max_items: int = 64) -> list[MarketQuoteSnapshot]:
         self.poll_supervision()
@@ -811,44 +989,11 @@ class SubprocessCtpMarketClient:
             }
 
     def close(self, *, timeout_seconds: float = 1.0) -> None:
-        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
         with self._lock:
             self._stopped = True
             self._state = "STOPPED"
             self._reason = "CLOSED"
             self._next_reconnect_mono_ns = None
-            proc = self._proc
-            self._proc = None
-            if proc is not None and proc.poll() is None:
-                self._enqueue_control_locked(
-                    {
-                        "protocol": _IPC_PROTOCOL_VERSION,
-                        "kind": "STOP",
-                        "boot_id": self.boot_id,
-                        "worker_epoch": self._worker_epoch,
-                    }
-                )
-            self._enqueue_control_locked(None)
-            self._ctrl_queue = None
-        if proc is not None:
-            if proc.poll() is None:
-                grace = min(0.25, max(0.05, (deadline - time.monotonic()) * 0.5))
-                try:
-                    proc.wait(timeout=grace)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    remaining = max(0.05, deadline - time.monotonic())
-                    try:
-                        proc.wait(timeout=remaining)
-                    except subprocess.TimeoutExpired:
-                        pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            if proc.stderr is not None:
-                try:
-                    proc.stderr.close()
-                except OSError:
-                    pass
+            self._reset_sub_failure_locked()
+            handle = self._detach_worker_locked(send_stop=True)
+        self._reap_worker(handle, timeout_seconds=timeout_seconds, graceful=True)
