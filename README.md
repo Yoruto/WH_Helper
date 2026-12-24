@@ -57,6 +57,7 @@ python -X utf8 release/build_portable.py --tag v0.4.0
 | 文档 | 核心职责 |
 | --- | --- |
 | [HANDOVER.md](docs/HANDOVER.md) | 启动入口、任务导航、未决事项与版本核实 |
+| [v0.5.0 工程瘦身提案](docs/v0.5.0/README.md) | 遗留代码清理、工作台功能取舍、Bridge 协议、交易与状态治理、回归验收（待评审） |
 | [v0.3.1 开发实施计划](docs/v0.3.1/README.md) | 待实现的交易执行、账户协调、配置修复及回归验收 |
 | [AGENTS.md](AGENTS.md) | AI 与工程师开发规范、安全红线、授权门禁与交付约束 |
 | [architecture.md](docs/architecture.md) | 系统分层、执行路径（`wh6` / `mock`）、完整模块边界地图 |
