@@ -301,7 +301,25 @@ class _ScriptedCancelBridge(MockBridge):
         self._cancel_responses = list(cancel_responses)
         self.cancel_calls: list[str] = []
 
-    def cancel_order(self, order_id: str) -> ExecutionResult:
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        before_cancel_boundary=None,
+        check_execution_allowed=None,
+    ) -> ExecutionResult:
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                return ExecutionResult(
+                    ok=False,
+                    status=OrderStatus.REJECTED,
+                    reason=f"INTENT_EXPIRED:{deny_reason}",
+                    order_id=order_id,
+                    raw_details={"definitely_not_sent": True, "send_possible": False},
+                )
+        if before_cancel_boundary is not None and not self.dry_run:
+            before_cancel_boundary()
         self.cancel_calls.append(order_id)
         if self._cancel_responses:
             return self._cancel_responses.pop(0)
@@ -1232,7 +1250,17 @@ class Fix03WatchdogAndIsolationTests(unittest.TestCase):
         class _SlowExecutor:
             pid = 3005
 
-            def submit_order(self, _intent) -> WH6ExecResult:
+            def submit_order(
+                self,
+                _intent,
+                *,
+                before_send_boundary=None,
+                check_execution_allowed=None,
+                client_order_id: str = "",
+            ) -> WH6ExecResult:
+                del check_execution_allowed, client_order_id
+                if before_send_boundary is not None:
+                    before_send_boundary({"known_ids": [], "unassigned_counts": {}})
                 started.set()
                 unblock.wait(timeout=3.0)
                 return WH6ExecResult(

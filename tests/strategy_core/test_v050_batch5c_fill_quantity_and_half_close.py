@@ -143,7 +143,7 @@ class TestBatch5CFillQuantityAndHalfClose(unittest.TestCase):
                 bridge.connect()
                 bridge.seed_position(_CID, "SHORT", today_qty=7, avg_price=Decimal("2657"))
 
-                def _cancel_filled(_oid: str, _raw=raw_filled) -> ExecutionResult:
+                def _cancel_filled(_oid: str, _raw=raw_filled, **_kwargs) -> ExecutionResult:
                     details = {"definitely_not_sent": True, "send_possible": False}
                     if _raw is not None:
                         details["filled_quantity"] = _raw
@@ -421,7 +421,7 @@ class TestBatch5CFillQuantityAndHalfClose(unittest.TestCase):
         )
         bridge = MockBridge(auto_fill=True, equity=Decimal("1000000"), available=Decimal("850000"))
         bridge.connect()
-        bridge.cancel_order = lambda oid: ExecutionResult(  # type: ignore[method-assign]
+        bridge.cancel_order = lambda oid, **_kw: ExecutionResult(  # type: ignore[method-assign]
             ok=False,
             status=OrderStatus.FILLED,
             reason="ALREADY_FILLED",

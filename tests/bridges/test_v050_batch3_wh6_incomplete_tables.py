@@ -219,9 +219,9 @@ class TestBatch3Wh6IncompleteTables(unittest.TestCase):
             cancel_calls: list[str] = []
             orig_cancel = mock_bridge.cancel_order
 
-            def _spy_cancel(oid: str):
+            def _spy_cancel(oid: str, **kwargs):
                 cancel_calls.append(oid)
-                return orig_cancel(oid)
+                return orig_cancel(oid, **kwargs)
 
             mock_bridge.cancel_order = _spy_cancel  # type: ignore[method-assign]
             feed = InMemoryAuxMarketFeedClient()

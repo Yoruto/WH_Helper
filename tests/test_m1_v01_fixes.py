@@ -474,7 +474,14 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
             disk_state_during_submit: dict = {}
 
             class _PostBoundaryCrashBridge(MockBridge):
-                def submit_order(self, intent: OrderIntent, *, before_send_boundary=None) -> ExecutionResult:
+                def submit_order(
+                    self,
+                    intent: OrderIntent,
+                    *,
+                    before_send_boundary=None,
+                    check_execution_allowed=None,
+                ) -> ExecutionResult:
+                    del check_execution_allowed
                     if before_send_boundary is not None:
                         before_send_boundary({"known_ids": ["BASE-1"], "unassigned_counts": {}})
                     disk_state_during_submit.update(store.load())
@@ -514,7 +521,14 @@ class V01Fix03SendBoundaryPersistenceAndPauseUITests(unittest.TestCase):
             clicked = []
 
             class _CheckNoClickBridge(MockBridge):
-                def submit_order(self, intent: OrderIntent, *, before_send_boundary=None) -> ExecutionResult:
+                def submit_order(
+                    self,
+                    intent: OrderIntent,
+                    *,
+                    before_send_boundary=None,
+                    check_execution_allowed=None,
+                ) -> ExecutionResult:
+                    del check_execution_allowed
                     if before_send_boundary is not None:
                         before_send_boundary({"known_ids": [], "unassigned_counts": {}})
                     clicked.append(intent)
@@ -1430,8 +1444,18 @@ class ReviewRemediationCoreAndRuntimeTests(unittest.TestCase):
         class _SplitStopBridge(MockBridge):
             supports_explicit_close_offset = True
 
-            def submit_order(self, intent: OrderIntent) -> ExecutionResult:
-                res = super().submit_order(intent)
+            def submit_order(
+                self,
+                intent: OrderIntent,
+                *,
+                before_send_boundary=None,
+                check_execution_allowed=None,
+            ) -> ExecutionResult:
+                res = super().submit_order(
+                    intent,
+                    before_send_boundary=before_send_boundary,
+                    check_execution_allowed=check_execution_allowed,
+                )
                 allow_flag["ok"] = False  # stop right after leg 1 completes
                 return res
 

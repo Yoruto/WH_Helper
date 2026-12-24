@@ -159,7 +159,13 @@ class FaultMockBridge(MockBridge):
             )
         return snap
 
-    def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+    def submit_order(
+        self,
+        intent: OrderIntent,
+        *,
+        before_send_boundary=None,
+        check_execution_allowed=None,
+    ) -> ExecutionResult:
         if self.pre_send_fail_remaining > 0:
             self.pre_send_fail_remaining -= 1
             raise BridgeError(
@@ -168,8 +174,26 @@ class FaultMockBridge(MockBridge):
                 send_possible=False,
             )
 
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                return ExecutionResult(
+                    ok=False,
+                    status=OrderStatus.REJECTED,
+                    reason=f"INTENT_EXPIRED:{deny_reason}",
+                    client_order_id=intent.client_order_id,
+                    contract=intent.contract,
+                    raw_details={
+                        "definitely_not_sent": True,
+                        "send_possible": False,
+                        "error_code": "E_INTENT_EXPIRED",
+                    },
+                )
+
         if self.ack_loss_remaining > 0:
             self.ack_loss_remaining -= 1
+            if before_send_boundary is not None:
+                before_send_boundary({"known_ids": list(self._orders.keys()), "unassigned_counts": {}})
             self._submitted_intents.append(intent)
             return ExecutionResult(
                 ok=False,
@@ -182,6 +206,8 @@ class FaultMockBridge(MockBridge):
             )
 
         if self.partial_fill_qty is not None and 0 < self.partial_fill_qty < intent.quantity:
+            if before_send_boundary is not None:
+                before_send_boundary({"known_ids": list(self._orders.keys()), "unassigned_counts": {}})
             self._submitted_intents.append(intent)
             self._order_seq += 1
             oid = f"MOCK-PF-{self._order_seq}"
@@ -225,7 +251,11 @@ class FaultMockBridge(MockBridge):
                 raw_details={"send_possible": True},
             )
 
-        return super().submit_order(intent)
+        return super().submit_order(
+            intent,
+            before_send_boundary=before_send_boundary,
+            check_execution_allowed=check_execution_allowed,
+        )
 
     def inject_order(self, order: Order) -> None:
         self._orders[order.order_id] = order

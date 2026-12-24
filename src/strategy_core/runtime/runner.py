@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-import inspect
 import json
 import logging
 from pathlib import Path
@@ -267,32 +266,11 @@ def _auto_cancel_unmatched_open_orders(
         rec["status"] = prev_status
 
     try:
-        c_sig = inspect.signature(bridge.cancel_order)
-        supports_cancel_boundary_cb = "before_cancel_boundary" in c_sig.parameters
-        supports_cancel_allow_cb = "check_execution_allowed" in c_sig.parameters
-    except (TypeError, ValueError):
-        supports_cancel_boundary_cb = False
-        supports_cancel_allow_cb = False
-
-    try:
-        cancel_kwargs: dict[str, Any] = {}
-        if supports_cancel_allow_cb and check_execution_allowed is not None:
-            cancel_kwargs["check_execution_allowed"] = check_execution_allowed
-        if supports_cancel_boundary_cb:
-            cancel_kwargs["before_cancel_boundary"] = _persist_before_cancel
-            res = bridge.cancel_order(order_id, **cancel_kwargs)
-        else:
-            if check_execution_allowed is not None:
-                allowed, deny_reason = check_execution_allowed()
-                if not allowed:
-                    raise BridgeError(
-                        f"执行许可已失效: {deny_reason}",
-                        code="E_WH6_PRE_SEND",
-                        send_possible=False,
-                    )
-            if not getattr(bridge, "dry_run", False):
-                _persist_before_cancel()
-            res = bridge.cancel_order(order_id, **cancel_kwargs)
+        res = bridge.cancel_order(
+            order_id,
+            before_cancel_boundary=_persist_before_cancel,
+            check_execution_allowed=check_execution_allowed,
+        )
     except BridgeError as exc:
         is_not_sent = _is_definitely_not_sent_error(exc) and not cancel_boundary_crossed
         res = ExecutionResult(
@@ -850,32 +828,11 @@ def run_once(
                         pending["cancel_status"] = prev_cancel_status
 
                 try:
-                    c_sig = inspect.signature(bridge.cancel_order)
-                    supports_cancel_boundary_cb = "before_cancel_boundary" in c_sig.parameters
-                    supports_cancel_allow_cb = "check_execution_allowed" in c_sig.parameters
-                except (TypeError, ValueError):
-                    supports_cancel_boundary_cb = False
-                    supports_cancel_allow_cb = False
-
-                try:
-                    cancel_kwargs: dict[str, Any] = {}
-                    if supports_cancel_allow_cb and cancel_exec_check is not None:
-                        cancel_kwargs["check_execution_allowed"] = cancel_exec_check
-                    if supports_cancel_boundary_cb:
-                        cancel_kwargs["before_cancel_boundary"] = _persist_before_cancel
-                        res = bridge.cancel_order(order_id, **cancel_kwargs)
-                    else:
-                        if cancel_exec_check is not None:
-                            allowed, deny_reason = cancel_exec_check()
-                            if not allowed:
-                                raise BridgeError(
-                                    f"执行许可已失效: {deny_reason}",
-                                    code="E_WH6_PRE_SEND",
-                                    send_possible=False,
-                                )
-                        if not getattr(bridge, "dry_run", False):
-                            _persist_before_cancel()
-                        res = bridge.cancel_order(order_id, **cancel_kwargs)
+                    res = bridge.cancel_order(
+                        order_id,
+                        before_cancel_boundary=_persist_before_cancel,
+                        check_execution_allowed=cancel_exec_check,
+                    )
                 except BridgeError as exc:
                     is_not_sent = _is_definitely_not_sent_error(exc) and not cancel_boundary_crossed
                     cancel_status = OrderStatus.REJECTED if is_not_sent else OrderStatus.UNKNOWN

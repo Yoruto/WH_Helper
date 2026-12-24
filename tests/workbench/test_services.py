@@ -353,7 +353,7 @@ class ServicesZeroQtTests(unittest.TestCase):
             spy_bridge.connect()
             cancel_calls: list[str] = []
             orig_cancel = spy_bridge.cancel_order
-            spy_bridge.cancel_order = lambda oid: (cancel_calls.append(oid), orig_cancel(oid))[1]  # type: ignore[method-assign]
+            spy_bridge.cancel_order = lambda oid, **kw: (cancel_calls.append(oid), orig_cancel(oid, **kw))[1]  # type: ignore[method-assign]
 
             incomplete_snap = AccountSnapshot(
                 captured_at="2026-12-23T10:00:05+08:00",

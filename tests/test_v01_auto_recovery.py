@@ -553,7 +553,16 @@ class V01AutoRecoveryTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.canceled: list[str] = []
 
-            def cancel_order(self, order_id: str) -> ExecutionResult:
+            def cancel_order(
+                self,
+                order_id: str,
+                *,
+                before_cancel_boundary=None,
+                check_execution_allowed=None,
+            ) -> ExecutionResult:
+                del check_execution_allowed
+                if before_cancel_boundary is not None:
+                    before_cancel_boundary()
                 self.canceled.append(order_id)
                 return ExecutionResult(
                     ok=True,

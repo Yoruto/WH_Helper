@@ -98,9 +98,13 @@ class _ScriptedAccountBridge(MockBridge):
         self._idx += 1
         return snap
 
-    def submit_order(self, intent: OrderIntent):
+    def submit_order(self, intent: OrderIntent, *, before_send_boundary=None, check_execution_allowed=None):
         self.sent_intents.append(intent)
-        return super().submit_order(intent)
+        return super().submit_order(
+            intent,
+            before_send_boundary=before_send_boundary,
+            check_execution_allowed=check_execution_allowed,
+        )
 
 
 class V031M1S4SingleClaimTests(unittest.TestCase):

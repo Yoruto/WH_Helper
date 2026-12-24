@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-import inspect
 import time
 from typing import Any, Callable
 from uuid import uuid4
@@ -659,34 +658,13 @@ def _submit_order_with_boundary(
                 ) from exc
         boundary_crossed = True
 
-    try:
-        sig = inspect.signature(bridge.submit_order)
-        supports_boundary_cb = "before_send_boundary" in sig.parameters
-        supports_allow_cb = "check_execution_allowed" in sig.parameters
-    except (TypeError, ValueError):
-        supports_boundary_cb = False
-        supports_allow_cb = False
-
     proven_not_sent_exc = False
     try:
-        submit_kwargs: dict[str, Any] = {}
-        if supports_allow_cb and check_execution_allowed is not None:
-            submit_kwargs["check_execution_allowed"] = check_execution_allowed
-        if supports_boundary_cb:
-            submit_kwargs["before_send_boundary"] = _persist_before_send
-            res = bridge.submit_order(intent, **submit_kwargs)
-        else:
-            if check_execution_allowed is not None:
-                allowed, deny_reason = check_execution_allowed()
-                if not allowed:
-                    raise BridgeError(
-                        f"执行许可已失效: {deny_reason}",
-                        code="E_WH6_PRE_SEND",
-                        send_possible=False,
-                    )
-            if not getattr(bridge, "dry_run", False):
-                _persist_before_send({"known_ids": account_baseline_ids, "unassigned_counts": {}})
-            res = bridge.submit_order(intent, **submit_kwargs)
+        res = bridge.submit_order(
+            intent,
+            before_send_boundary=_persist_before_send,
+            check_execution_allowed=check_execution_allowed,
+        )
     except BridgeError as exc:
         if _is_definitely_not_sent_error(exc):
             proven_not_sent_exc = True

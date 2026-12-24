@@ -178,7 +178,17 @@ class ReviewAcceptanceRegressionTests(unittest.TestCase):
                 self.pid = 111
                 self._result = result
 
-            def cancel_order(self, order_id: str, *, dry_run: bool = True) -> WH6ExecResult:
+            def cancel_order(
+                self,
+                order_id: str,
+                *,
+                dry_run: bool = True,
+                before_cancel_boundary=None,
+                check_execution_allowed=None,
+            ) -> WH6ExecResult:
+                del order_id, check_execution_allowed
+                if before_cancel_boundary is not None and not dry_run:
+                    before_cancel_boundary()
                 return self._result
 
         bridge._executor = _StubExecutor(  # type: ignore[assignment]

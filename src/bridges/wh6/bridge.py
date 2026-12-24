@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
-import inspect
 import json
 import logging
 from pathlib import Path
@@ -1505,21 +1504,12 @@ class WH6Bridge:
             self._watchdog.mark_operation_start(f"submit_order:{intent.contract}", category="WRITE_PRE_SEND")
             was_timed_out = False
             try:
-                sig = inspect.signature(executor.submit_order)
-                kwargs: dict[str, Any] = {}
-                if "before_send_boundary" in sig.parameters:
-                    kwargs["before_send_boundary"] = _wrapped_before_send_boundary
-                else:
-                    if before_send_boundary is not None and not self.dry_run:
-                        before_send_boundary({"known_ids": [], "unassigned_counts": {}})
-                    send_boundary_crossed = not self.dry_run
-                    if send_boundary_crossed:
-                        self._watchdog.mark_operation_stage("WRITE_SEND")
-                if "check_execution_allowed" in sig.parameters and check_execution_allowed is not None:
-                    kwargs["check_execution_allowed"] = check_execution_allowed
-                if "client_order_id" in sig.parameters and intent.client_order_id:
-                    kwargs["client_order_id"] = intent.client_order_id
-                res: WH6ExecutionResult = executor.submit_order(wh6_intent, **kwargs)
+                res: WH6ExecutionResult = executor.submit_order(
+                    wh6_intent,
+                    before_send_boundary=_wrapped_before_send_boundary,
+                    check_execution_allowed=check_execution_allowed,
+                    client_order_id=intent.client_order_id or "",
+                )
             except WH6SafetyError as exc:
                 if getattr(exc, "send_possible", False) or send_boundary_crossed:
                     self._mark_send_uncertain(
@@ -1614,24 +1604,12 @@ class WH6Bridge:
             self._watchdog.mark_operation_start(f"cancel_order:{order_id}", category="WRITE_PRE_SEND")
             was_timed_out = False
             try:
-                sig = inspect.signature(executor.cancel_order)
-                kwargs: dict[str, Any] = {"dry_run": self.dry_run}
-                if "check_execution_allowed" in sig.parameters:
-                    if check_execution_allowed is not None:
-                        kwargs["check_execution_allowed"] = check_execution_allowed
-                elif check_execution_allowed is not None:
-                    allowed, deny_reason = check_execution_allowed()
-                    if not allowed:
-                        raise WH6SafetyError(f"INTENT_EXPIRED:{deny_reason}", send_possible=False)
-                if "before_cancel_boundary" in sig.parameters:
-                    kwargs["before_cancel_boundary"] = _wrapped_before_cancel_boundary
-                else:
-                    if before_cancel_boundary is not None and not self.dry_run:
-                        before_cancel_boundary()
-                    cancel_boundary_crossed = not self.dry_run
-                    if cancel_boundary_crossed:
-                        self._watchdog.mark_operation_stage("WRITE_SEND")
-                res = executor.cancel_order(order_id, **kwargs)
+                res = executor.cancel_order(
+                    order_id,
+                    dry_run=self.dry_run,
+                    before_cancel_boundary=_wrapped_before_cancel_boundary,
+                    check_execution_allowed=check_execution_allowed,
+                )
             except WH6SafetyError as exc:
                 if getattr(exc, "send_possible", False) or cancel_boundary_crossed:
                     self._mark_send_uncertain(

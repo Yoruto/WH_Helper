@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import time
-from typing import Any
+from typing import Any, Callable
 
 from contracts import (
     AccountConnectionReport,
@@ -264,41 +264,56 @@ class MockBridge:
         self._require_connected()
         return list(self._trades)
 
-    def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+    def submit_order(
+        self,
+        intent: OrderIntent,
+        *,
+        before_send_boundary: Callable[[dict[str, Any]], None] | None = None,
+        check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    ) -> ExecutionResult:
         self._require_connected()
-        self._submitted_intents.append(intent)
         self._current_contract = intent.contract
 
         if intent.quantity <= 0:
+            self._submitted_intents.append(intent)
             return ExecutionResult(
                 ok=False,
                 status=OrderStatus.REJECTED,
                 reason="INVALID_QUANTITY",
                 client_order_id=intent.client_order_id,
                 contract=intent.contract,
+                raw_details={"definitely_not_sent": True, "send_possible": False},
             )
 
         if intent.price_type == "LIMIT" and intent.price is None:
+            self._submitted_intents.append(intent)
             return ExecutionResult(
                 ok=False,
                 status=OrderStatus.REJECTED,
                 reason="LIMIT_PRICE_REQUIRED",
                 client_order_id=intent.client_order_id,
                 contract=intent.contract,
+                raw_details={"definitely_not_sent": True, "send_possible": False},
             )
 
-        if self._reject_reason is not None:
-            reason = self._reject_reason
-            self._reject_reason = None
-            return ExecutionResult(
-                ok=False,
-                status=OrderStatus.REJECTED,
-                reason=reason,
-                client_order_id=intent.client_order_id,
-                contract=intent.contract,
-            )
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                return ExecutionResult(
+                    ok=False,
+                    status=OrderStatus.REJECTED,
+                    reason=f"INTENT_EXPIRED:{deny_reason}",
+                    client_order_id=intent.client_order_id,
+                    contract=intent.contract,
+                    raw_details={
+                        "definitely_not_sent": True,
+                        "send_possible": False,
+                        "error_code": "E_INTENT_EXPIRED",
+                    },
+                )
 
         if self.dry_run:
+            self._submitted_intents.append(intent)
             return ExecutionResult(
                 ok=True,
                 status=OrderStatus.DRY_RUN,
@@ -311,6 +326,23 @@ class MockBridge:
                     "definitely_not_sent": True,
                     "send_possible": False,
                 },
+            )
+
+        if before_send_boundary is not None:
+            before_send_boundary({"known_ids": list(self._orders.keys()), "unassigned_counts": {}})
+
+        self._submitted_intents.append(intent)
+
+        if self._reject_reason is not None:
+            reason = self._reject_reason
+            self._reject_reason = None
+            return ExecutionResult(
+                ok=False,
+                status=OrderStatus.REJECTED,
+                reason=reason,
+                client_order_id=intent.client_order_id,
+                contract=intent.contract,
+                raw_details={"send_possible": True},
             )
 
         self._order_seq += 1
@@ -488,7 +520,13 @@ class MockBridge:
                 margin=prev.margin,
             )
 
-    def cancel_order(self, order_id: str) -> ExecutionResult:
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        before_cancel_boundary: Callable[[], None] | None = None,
+        check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
+    ) -> ExecutionResult:
         self._require_connected()
         order = self._orders.get(order_id)
         if order is None:
@@ -497,6 +535,7 @@ class MockBridge:
                 status=OrderStatus.REJECTED,
                 reason="ORDER_NOT_FOUND",
                 order_id=order_id,
+                raw_details={"definitely_not_sent": True, "send_possible": False},
             )
         if is_terminal_order_status(order.status):
             return ExecutionResult(
@@ -506,7 +545,28 @@ class MockBridge:
                 order_id=order_id,
                 client_order_id=order.client_order_id,
                 contract=order.contract,
+                raw_details={
+                    "definitely_not_sent": True,
+                    "send_possible": False,
+                    "filled_quantity": order.filled_quantity,
+                },
             )
+        if check_execution_allowed is not None:
+            allowed, deny_reason = check_execution_allowed()
+            if not allowed:
+                return ExecutionResult(
+                    ok=False,
+                    status=OrderStatus.REJECTED,
+                    reason=f"INTENT_EXPIRED:{deny_reason}",
+                    order_id=order_id,
+                    client_order_id=order.client_order_id,
+                    contract=order.contract,
+                    raw_details={
+                        "definitely_not_sent": True,
+                        "send_possible": False,
+                        "error_code": "E_INTENT_EXPIRED",
+                    },
+                )
         if self.dry_run:
             return ExecutionResult(
                 ok=True,
@@ -522,6 +582,8 @@ class MockBridge:
                     "send_possible": False,
                 },
             )
+        if before_cancel_boundary is not None:
+            before_cancel_boundary()
         canceled = Order(
             order_id=order.order_id,
             client_order_id=order.client_order_id,

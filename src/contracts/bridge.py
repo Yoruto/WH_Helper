@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from contracts.models import (
     AccountSnapshot,
@@ -14,6 +14,11 @@ from contracts.models import (
     Trade,
     WatchlistSyncResult,
 )
+
+
+CheckExecutionAllowed = Callable[[], tuple[bool, str]]
+BeforeSendBoundary = Callable[[dict[str, Any]], None]
+BeforeCancelBoundary = Callable[[], None]
 
 
 class BridgeError(RuntimeError):
@@ -63,11 +68,23 @@ class TradingBridge(Protocol):
         """Return normalized trade fills."""
         ...
 
-    def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+    def submit_order(
+        self,
+        intent: OrderIntent,
+        *,
+        before_send_boundary: BeforeSendBoundary | None = None,
+        check_execution_allowed: CheckExecutionAllowed | None = None,
+    ) -> ExecutionResult:
         """Execute a standardized order intent on the target terminal."""
         ...
 
-    def cancel_order(self, order_id: str) -> ExecutionResult:
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        before_cancel_boundary: BeforeCancelBoundary | None = None,
+        check_execution_allowed: CheckExecutionAllowed | None = None,
+    ) -> ExecutionResult:
         """Cancel an existing order identified by its bridge order_id."""
         ...
 

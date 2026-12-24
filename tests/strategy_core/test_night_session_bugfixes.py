@@ -30,10 +30,24 @@ _BEIJING = timezone(timedelta(hours=8))
 class _FailingBridge(MockBridge):
     """Bridge that raises BridgeError on submit_order and cancel_order."""
 
-    def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+    def submit_order(
+        self,
+        intent: OrderIntent,
+        *,
+        before_send_boundary=None,
+        check_execution_allowed=None,
+    ) -> ExecutionResult:
+        del before_send_boundary, check_execution_allowed
         raise BridgeError("未找到 zn2702 空 仓，拒绝平仓", code="E_WH6_SAFETY")
 
-    def cancel_order(self, order_id: str) -> ExecutionResult:
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        before_cancel_boundary=None,
+        check_execution_allowed=None,
+    ) -> ExecutionResult:
+        del before_cancel_boundary, check_execution_allowed
         raise BridgeError(f"撤单失败: {order_id}", code="E_WH6_SAFETY")
 
 
@@ -44,9 +58,19 @@ class _RecordingBridge(MockBridge):
         super().__init__(auto_fill=True, dry_run=False)
         self.recorded_intents: list[OrderIntent] = []
 
-    def submit_order(self, intent: OrderIntent) -> ExecutionResult:
+    def submit_order(
+        self,
+        intent: OrderIntent,
+        *,
+        before_send_boundary=None,
+        check_execution_allowed=None,
+    ) -> ExecutionResult:
         self.recorded_intents.append(intent)
-        return super().submit_order(intent)
+        return super().submit_order(
+            intent,
+            before_send_boundary=before_send_boundary,
+            check_execution_allowed=check_execution_allowed,
+        )
 
 
 class NightSessionBugfixTests(unittest.TestCase):
