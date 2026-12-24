@@ -285,12 +285,24 @@ def verify_confirm_dialog(
 
 
 def verify_cancel_confirm_dialog(texts: Sequence[str], contract_no: str) -> tuple[bool, str]:
-    """Validate a cancel confirmation dialog does not belong to a different order or open/close action."""
+    """Validate a cancel confirmation dialog belongs strictly to canceling the target order."""
     fields = parse_confirm_dialog_fields(texts)
+    title_text = str(texts[0]).strip() if texts else ""
+    joined = " ".join(str(t).strip() for t in texts if str(t).strip())
+    for forbidden_title in ("下单", "平仓", "改单", "开仓"):
+        if forbidden_title in title_text:
+            return False, f"CANCEL_DIALOG_WRONG_TITLE:{title_text}"
     if fields.offset == "开":
         return False, "CANCEL_DIALOG_IS_OPEN_ORDER"
-    if fields.order_id and fields.order_id.strip() != contract_no.strip():
+    if fields.offset == "平":
+        return False, "CANCEL_DIALOG_IS_CLOSE_ORDER"
+    target_no = contract_no.strip()
+    if fields.order_id and fields.order_id.strip() != target_no:
         return False, f"CANCEL_DIALOG_ORDER_MISMATCH:expected={contract_no},actual={fields.order_id}"
+    has_cancel_marker = ("撤" in title_text) or ("撤" in joined)
+    has_matching_id = bool(fields.order_id and fields.order_id.strip() == target_no)
+    if not (has_cancel_marker or has_matching_id):
+        return False, "CANCEL_DIALOG_UNVERIFIED_CONTENT"
     return True, "VERIFIED"
 
 

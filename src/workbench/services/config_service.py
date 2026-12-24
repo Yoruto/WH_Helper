@@ -206,6 +206,27 @@ class WorkbenchConfigService:
         save_symbols_config(self.loaded, self.symbols)
         self._notify_bridge_map(bridge)
 
+    def _commit_symbols(
+        self,
+        candidate: list[dict[str, Any]],
+        *,
+        bridge: TradingBridge | None = None,
+    ) -> ActionResult | None:
+        """Persist candidate symbols list to disk BEFORE mutating in-memory self.symbols."""
+        try:
+            save_symbols_config(self.loaded, candidate)
+        except OSError as exc:
+            return ActionResult(
+                ok=False,
+                level=ActionLevel.ERROR,
+                title="保存合约失败",
+                message=f"写入合约配置失败: {exc}",
+                log_line=f"[ERROR] 写入合约配置失败: {exc}",
+            )
+        self.symbols[:] = candidate
+        self._notify_bridge_map(bridge)
+        return None
+
     def save_trade_settings(
         self,
         new_trade: Mapping[str, Any],
@@ -213,9 +234,9 @@ class WorkbenchConfigService:
         bridge: TradingBridge | None = None,
     ) -> dict[str, Any]:
         """Atomically replace config['trade'] with a fresh snapshot and persist to disk."""
+        del bridge  # trade.json never alters contract_map; avoid acquiring WH6 UI lock on Qt main thread.
         snapshot = dict(new_trade)
         save_trade_config(self.loaded, snapshot)
-        self._notify_bridge_map(bridge)
         return snapshot
 
     def load_saved_states(self, *, bridge_name: str | None = None) -> dict[str, dict[str, Any]]:
@@ -382,8 +403,10 @@ class WorkbenchConfigService:
                 normalized["expiry_date"] = auto_exp
             else:
                 normalized.pop("expiry_date", None)
-        self.symbols.append(normalized)
-        self.save_symbols(bridge=bridge)
+        candidate = [*self.symbols, normalized]
+        err = self._commit_symbols(candidate, bridge=bridge)
+        if err is not None:
+            return err
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,
@@ -443,8 +466,11 @@ class WorkbenchConfigService:
                     normalized["expiry_date"] = auto_exp
                 else:
                     normalized.pop("expiry_date", None)
-        self.symbols[idx] = normalized
-        self.save_symbols(bridge=bridge)
+        candidate = list(self.symbols)
+        candidate[idx] = normalized
+        err = self._commit_symbols(candidate, bridge=bridge)
+        if err is not None:
+            return err
         msg = (
             f"已更换合约并更新参数: {contract_id} -> {new_cid}"
             if new_cid != contract_id
@@ -485,8 +511,9 @@ class WorkbenchConfigService:
                     kept["enabled"] = False
                     new_list.append(kept)
                     preserved_active.append(old_cid)
-        self.symbols[:] = new_list
-        self.save_symbols(bridge=bridge)
+        err = self._commit_symbols(new_list, bridge=bridge)
+        if err is not None:
+            return err
         mode_cn = "合并" if mode == "merge" else "替换"
         detail = f"已{mode_cn}导入合约清单，当前共 {len(self.symbols)} 个合约"
         if preserved_active:
@@ -527,8 +554,9 @@ class WorkbenchConfigService:
                 preserved_cids.append(cid)
             else:
                 removed_count += 1
-        self.symbols[:] = kept
-        self.save_symbols(bridge=bridge)
+        err = self._commit_symbols(kept, bridge=bridge)
+        if err is not None:
+            return err
         msg = f"已清空 {removed_count} 个监控合约"
         if preserved_cids:
             msg += f"；以下合约仍有持仓或挂单，已保留并设为停用：{', '.join(preserved_cids)}"
@@ -586,8 +614,11 @@ class WorkbenchConfigService:
             updated["expiry_date"] = auto_exp
         else:
             updated.pop("expiry_date", None)
-        self.symbols[idx] = updated
-        self.save_symbols(bridge=bridge)
+        candidate = list(self.symbols)
+        candidate[idx] = updated
+        err = self._commit_symbols(candidate, bridge=bridge)
+        if err is not None:
+            return err
         msg = f"已完成换月: {contract_id} -> {target_contract_id}"
         return ActionResult(
             ok=True,
@@ -613,11 +644,16 @@ class WorkbenchConfigService:
                 message="策略运行期间锁定合约变更，请先停止策略",
                 log_line="[WARN] 策略运行期间已锁定合约修改，请先停止策略",
             )
-        for s in self.symbols:
+        for idx, s in enumerate(self.symbols):
             if resolve_contract_id(s) == contract_id:
                 new_val = not bool(s.get("enabled", True))
-                s["enabled"] = new_val
-                self.save_symbols(bridge=bridge)
+                candidate = list(self.symbols)
+                updated_item = dict(s)
+                updated_item["enabled"] = new_val
+                candidate[idx] = updated_item
+                err = self._commit_symbols(candidate, bridge=bridge)
+                if err is not None:
+                    return err
                 return ActionResult(
                     ok=True,
                     level=ActionLevel.INFO,
@@ -646,8 +682,13 @@ class WorkbenchConfigService:
         if idx is None:
             return ActionResult(ok=False, level=ActionLevel.WARN, message=f"未找到合约: {contract_id}")
         if self.has_open_position_or_order(contract_id, latest_snapshot):
-            self.symbols[idx]["enabled"] = False
-            self.save_symbols(bridge=bridge)
+            candidate = list(self.symbols)
+            soft_item = dict(self.symbols[idx])
+            soft_item["enabled"] = False
+            candidate[idx] = soft_item
+            err = self._commit_symbols(candidate, bridge=bridge)
+            if err is not None:
+                return err
             return ActionResult(
                 ok=False,
                 level=ActionLevel.INFO,
@@ -658,8 +699,11 @@ class WorkbenchConfigService:
                     f"[WARN] 合约 {contract_id} 仍有持仓或未终结委托，禁止物理删除，已自动设为停用 (enabled=false)"
                 ),
             )
-        self.symbols.pop(idx)
-        self.save_symbols(bridge=bridge)
+        candidate = list(self.symbols)
+        candidate.pop(idx)
+        err = self._commit_symbols(candidate, bridge=bridge)
+        if err is not None:
+            return err
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,

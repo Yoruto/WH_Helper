@@ -67,6 +67,19 @@ def derive_ctp_source_time_utc(
     clean_action = (action_day or "").strip()
     clean_trading = (trading_day or "").strip()
     date_str = clean_action if _CTP_DATE_RE.match(clean_action) else ""
+    if date_str and _CTP_DATE_RE.match(clean_trading) and date_str == clean_trading:
+        if hour >= 18:
+            # Standard CTP/DCE night-session quirk: 18:00-23:59 cannot share the next TradingDay's wall date.
+            date_str = ""
+        elif hour < 8:
+            try:
+                td = date(int(clean_trading[:4]), int(clean_trading[4:6]), int(clean_trading[6:8]))
+                prev_td = _prev_china_trading_day(td, holidays=holidays)
+                if (prev_td + timedelta(days=1)) < td:
+                    # Post-midnight Friday/pre-holiday night close (e.g. Saturday 01:00 vs Monday TradingDay).
+                    date_str = ""
+            except ValueError:
+                return None
     if not date_str and _CTP_DATE_RE.match(clean_trading):
         if 8 <= hour < 16:
             date_str = clean_trading

@@ -153,15 +153,20 @@ def _parse_half_ratio(raw: str, line: int, default: str) -> str:
     return _decimal_text(val)
 
 
-def _parse_bool(raw: str, default: bool = True) -> bool:
+def _parse_bool(raw: str, default: bool = True, *, line: int | None = None) -> bool:
     text = raw.strip().casefold()
     if not text:
         return default
-    if text in {"1", "true", "yes", "y", "启用", "开", "on"}:
+    if text in {"1", "true", "yes", "y", "启用", "开", "on", "是"}:
         return True
-    if text in {"0", "false", "no", "n", "停用", "关", "off"}:
+    if text in {"0", "false", "no", "n", "停用", "禁用", "关闭", "停止", "关", "off", "否"}:
         return False
-    return default
+    prefix = f"第 {line} 行" if line is not None else ""
+    raise SymbolIoError(
+        f"{prefix}「启用状态」无法识别: {raw!r}（仅支持 启用/停用/是/否/true/false/1/0）",
+        line=line,
+        field="enabled",
+    )
 
 
 def parse_symbols_csv_text(
@@ -283,7 +288,7 @@ def parse_symbols_csv_text(
         multiplier = _parse_positive_decimal(values.get("multiplier", ""), line, "multiplier", default=default_mult)
 
         wh6_code = values.get("wh6_code", "").strip() or str(prev.get("wh6_code") or "") or cid.split(".", 1)[-1]
-        enabled = _parse_bool(values.get("enabled", ""), default=bool(prev.get("enabled", True)))
+        enabled = _parse_bool(values.get("enabled", ""), default=bool(prev.get("enabled", True)), line=line)
 
         expiry_date = ""
         if "expiry_date" in values:

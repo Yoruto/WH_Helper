@@ -625,13 +625,23 @@ def _submit_order_with_boundary(
         prev_pending = state.get("pending_order")
         state["pending_order"] = staged
         if intent.offset != "OPEN" and eff_plan_id:
+            cur_pos_for_child = state.get("position")
+            child_dispatch_pos_qty = base_pos_qty
+            if (
+                isinstance(cur_pos_for_child, dict)
+                and str(cur_pos_for_child.get("direction") or "").upper() == intent_pos_dir
+                and cur_pos_for_child.get("open_aligned_in_2410") is False
+            ):
+                # 2410 has not yet caught up to confirmed OPEN fill qty; avoid letting a lagging
+                # dispatch_pos_qty collapse plan_effective_remaining() to 0 prematurely.
+                child_dispatch_pos_qty = None
             register_close_child_order(
                 state,
                 child_order_id=intent.client_order_id,
                 direction=intent_pos_dir,
                 original_qty=intent.quantity,
                 trading_day=trading_day,
-                dispatch_pos_qty=base_pos_qty,
+                dispatch_pos_qty=child_dispatch_pos_qty,
                 order_id=None,
                 unconfirmed_send=True,
                 plan_id=eff_plan_id,
@@ -961,6 +971,7 @@ _URGENT_CLOSE_REASONS = frozenset(
     {
         "STOP_LOSS",
         "PROTECT_STOP",
+        "PROTECTED_FLOOR",
         "TRAILING_STOP",
         "SCHEDULED_CLOSE",
         "EXIT_RETRY",

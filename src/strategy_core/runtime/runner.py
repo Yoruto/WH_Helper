@@ -14,6 +14,8 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+_logger = logging.getLogger("wh_helper.strategy_runner")
+
 from contracts import (
     AccountSnapshot,
     BridgeError,
@@ -887,35 +889,49 @@ def run_once(
                             if p_eff == "OPEN"
                             else ("CLOSE_TODAY" if pending.get("native_offset") == "CLOSETODAY" else "CLOSE")
                         )
-                        trade_key = f"ord-{order_id or pending.get('client_order_id')}"
-                        already_recorded = any(f.get("trade_key") == trade_key for f in state.get("fills", []))
-                        open_needs_pos = p_eff == "OPEN" and state.get("position") is None
-                        apply_order_fill_to_state(
-                            state,
-                            contract_id=target_contract,
-                            side=p_side,
-                            offset=p_offset,
-                            filled_qty=partial_qty,
-                            trading_day=session.trading_day,
-                            trade_key=trade_key,
-                            target_meta=pending.get("target"),
-                            is_night=is_night,
-                            update_position=open_needs_pos,
-                            order_id=order_id or None,
-                            cumulative_filled_qty=partial_qty,
-                            now_ts=wall_dt.timestamp(),
+                        oid_key = str(order_id or pending.get("client_order_id") or "").strip()
+                        fills_applied = sum(
+                            int(f.get("quantity") or 0)
+                            for f in state.get("fills", [])
+                            if isinstance(f, dict)
+                            and (
+                                (order_id and str(f.get("order_id") or "").strip() == str(order_id).strip())
+                                or (oid_key and str(f.get("trade_key") or "").startswith(f"ord-{oid_key}"))
+                            )
                         )
+                        already_applied = max(int(pending.get("applied_fill_qty") or 0), fills_applied)
+                        delta_qty = max(0, partial_qty - already_applied)
+                        trade_key = f"ord-{oid_key}" if already_applied <= 0 else f"ord-{oid_key}-final-{partial_qty}"
+                        open_needs_pos = p_eff == "OPEN" and state.get("position") is None
+                        if delta_qty > 0 or open_needs_pos:
+                            apply_order_fill_to_state(
+                                state,
+                                contract_id=target_contract,
+                                side=p_side,
+                                offset=p_offset,
+                                filled_qty=delta_qty if delta_qty > 0 else partial_qty,
+                                trading_day=session.trading_day,
+                                trade_key=trade_key,
+                                target_meta=pending.get("target"),
+                                is_night=is_night,
+                                update_position=open_needs_pos,
+                                order_id=order_id or None,
+                                cumulative_filled_qty=partial_qty,
+                                now_ts=wall_dt.timestamp(),
+                            )
                         if p_eff == "OPEN":
                             record_verified_new_open_evidence(state, direction=p_dir, qty=partial_qty)
-                            if not already_recorded and not open_needs_pos:
+                            if not open_needs_pos:
                                 cur_pos = state.get("position")
                                 if isinstance(cur_pos, dict):
                                     normalize_position_quantities(cur_pos)
                                 if cur_pos is not None and cur_pos.get("direction") == p_dir:
-                                    new_actual = max(position_actual_qty(cur_pos), partial_qty)
+                                    orig_cap = int(pending.get("original_qty") or pending.get("quantity") or 0)
+                                    bounded_qty = min(partial_qty, orig_cap) if orig_cap > 0 else partial_qty
+                                    new_actual = max(position_actual_qty(cur_pos), bounded_qty)
                                     prev_target = position_target_max_qty(cur_pos)
                                     cur_pos["actual_qty"] = new_actual
-                                    cur_pos["target_max_qty"] = max(prev_target, partial_qty)
+                                    cur_pos["target_max_qty"] = max(prev_target, bounded_qty)
                                     if cur_pos["target_max_qty"] > prev_target:
                                         mark_position_open_unaligned(
                                             cur_pos,
@@ -2023,6 +2039,7 @@ class MultiSymbolRunner:
         for cid in self.symbols_by_contract:
             self.state_by_symbol.setdefault(cid, default_symbol_state())
         self._last_snapshots: dict[str, MarketQuote] = {}
+        self._quote_reject_log_at: dict[tuple[str, str], float] = {}
         self._last_pending_reconcile_mono: float = 0.0
         self._pending_reconcile_interval: float = 2.0
         self._last_valid_account: AccountSnapshot | None = None
@@ -2955,6 +2972,20 @@ class MultiSymbolRunner:
                 if snap.last and snap.source_time_utc:
                     dt = datetime.fromisoformat(snap.source_time_utc.replace("Z", "+00:00")).astimezone(_BEIJING)
                     agg.update(float(snap.last), dt)
+            else:
+                reject_reason_key = str(_snap_block_reason or "QUOTE_INVALID")
+                reject_key = (snap.contract_id, reject_reason_key)
+                now_mono_q = time.monotonic()
+                if now_mono_q - self._quote_reject_log_at.get(reject_key, 0.0) >= 60.0:
+                    self._quote_reject_log_at[reject_key] = now_mono_q
+                    _logger.warning(
+                        "Quote rejected: cid=%s reason=%s source_time=%s trading_day=%s session_day=%s",
+                        snap.contract_id,
+                        reject_reason_key,
+                        getattr(snap, "source_time_utc", None),
+                        getattr(snap, "trading_day", None),
+                        session.trading_day,
+                    )
             st = self.state_by_symbol[snap.contract_id]
             had_uncertain_pending = self._is_pending_uncertain(st.get("pending_order"))
             is_risk_increasing_candidate = st.get("position") is None and st.get("pending_order") is None

@@ -236,20 +236,36 @@ def _walk_account_tree(uia, root_el, target_pid: int, ui_map: WH6UIMap | None = 
                 if lvm_count is not None:
                     result["positions_lvm_count"] = lvm_count
         elif aid == ord_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
-            rows, complete = _extract_table(uia, el)
+            try:
+                ord_hwnd = int(el.CachedNativeWindowHandle or 0)
+            except Exception:
+                ord_hwnd = 0
+            ord_lvm_count = _query_listview_item_count(ord_hwnd) if ord_hwnd > 0 else None
+            rows, complete = _extract_table(
+                uia,
+                el,
+                expected_item_count=ord_lvm_count,
+                table_label=ord_id,
+            )
             # WH6 ACCOUNT_WINDOW exposes two aid=2411 SysListView32 controls (hidden sub-dialog + main list);
             # never let a headerless hidden copy overwrite a complete table.
             if complete or not result["orders_complete"]:
                 result["orders"] = rows
                 result["orders_complete"] = complete
-                try:
-                    native_hwnd = int(el.CachedNativeWindowHandle or 0)
-                    if native_hwnd > 0:
-                        result["orders_hwnd"] = native_hwnd
-                except Exception:
-                    pass
+                if ord_hwnd > 0:
+                    result["orders_hwnd"] = ord_hwnd
         elif aid == trd_id and ctype == uia.UIA_ListControlTypeId and not offscreen:
-            rows, complete = _extract_table(uia, el)
+            try:
+                trd_hwnd = int(el.CachedNativeWindowHandle or 0)
+            except Exception:
+                trd_hwnd = 0
+            trd_lvm_count = _query_listview_item_count(trd_hwnd) if trd_hwnd > 0 else None
+            rows, complete = _extract_table(
+                uia,
+                el,
+                expected_item_count=trd_lvm_count,
+                table_label=trd_id,
+            )
             if complete or not result["trades_complete"]:
                 result["trades"] = rows
                 result["trades_complete"] = complete
@@ -324,7 +340,7 @@ def _read_popup_menu_entries(
 ) -> tuple[int, list[tuple[int, str, bool]]] | tuple[None, list[tuple[int, str, bool]]]:
     """Read (index, text, checked) entries from a verified Win32 '#32768' popup menu."""
     # MN_GETHMENU = 0x01E1
-    hmenu = win32api.SendMessage(menu_hwnd, 0x01E1, 0, 0)
+    hmenu = _send_message_timeout(menu_hwnd, 0x01E1, 0, 0, timeout_ms=2000)
     if not hmenu:
         return None, []
     user32 = ctypes.windll.user32
@@ -505,9 +521,9 @@ def _find_upper_tab_hwnd(acct_hwnd: int, expected_pid: int) -> int | None:
 def _send_bg_tab_click(tab_hwnd: int, cx: int, cy: int) -> None:
     """Send a background WM_LBUTTONDOWN/UP directly to CCustomTabCtrl without stealing focus or cursor."""
     lparam = win32api.MAKELONG(int(cx), int(cy))
-    win32gui.SendMessage(tab_hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
+    _send_message_timeout(tab_hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam, timeout_ms=2000)
     time.sleep(0.03)
-    win32gui.SendMessage(tab_hwnd, win32con.WM_LBUTTONUP, 0, lparam)
+    _send_message_timeout(tab_hwnd, win32con.WM_LBUTTONUP, 0, lparam, timeout_ms=2000)
 
 
 def _switch_upper_tab_bg(

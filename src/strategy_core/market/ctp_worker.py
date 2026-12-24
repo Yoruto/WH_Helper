@@ -378,9 +378,12 @@ class OpenCtpMdDriver:
         error_id = int(getattr(rsp_info, "ErrorID", 0) or 0) if rsp_info is not None else 0
         if error_id != 0:
             inst_id = _as_text(getattr(specific_instrument, "InstrumentID", "")).strip()
-            if inst_id:
-                with self._lock:
+            with self._lock:
+                if inst_id:
                     self._subscribed_insts.discard(inst_id)
+                else:
+                    # Batch subscription failure without specific InstrumentID: clear local set so retry resubscribes.
+                    self._subscribed_insts.clear()
             err_msg = _as_text(getattr(rsp_info, "ErrorMsg", ""))[:160]
             detail = f"{inst_id}:{err_msg}" if inst_id else err_msg
             self._emit_state("DEGRADED", f"CTP_MD_SUB_FAILED:{error_id}:{detail}")

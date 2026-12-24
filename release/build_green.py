@@ -59,6 +59,7 @@ _DISALLOWED_STATE_AND_LOG_NAMES = frozenset(
         "state.json",
         "workbench_runtime.log",
         "ctp_worker.log",
+        "ctp_worker_crash.log",
         "crash.log",
         "green_launch_error.log",
     }
@@ -354,8 +355,14 @@ def _audit_green_tree(
         if not clean_root.is_dir():
             raise RuntimeError(f"绿色包缺少必需目录: {clean_root}")
         for item in clean_root.rglob("*"):
-            if item.name == "__pycache__" or item.suffix.lower() in {".pyc", ".pyo"}:
-                raise RuntimeError(f"绿色包源码/配置目录不应包含缓存文件: {item}")
+            lower_name = item.name.lower()
+            if (
+                item.name == "__pycache__"
+                or item.suffix.lower() in {".pyc", ".pyo", ".bak"}
+                or ".bak." in lower_name
+                or lower_name.endswith(".egg-info")
+            ):
+                raise RuntimeError(f"绿色包源码/配置目录不应包含缓存或元数据文件: {item}")
 
     _audit_config_dir(pkg_dir / "config")
 
@@ -411,7 +418,13 @@ def _resolve_embed_zip(
 
 def _copy_clean_tree(src: Path, dst: Path) -> None:
     def _ignore(_dir: str, names: list[str]) -> set[str]:
-        return {n for n in names if n == "__pycache__" or n.endswith((".pyc", ".pyo", ".bak"))}
+        return {
+            n
+            for n in names
+            if n == "__pycache__"
+            or n.lower().endswith((".pyc", ".pyo", ".bak", ".egg-info"))
+            or ".bak." in n.lower()
+        }
 
     shutil.copytree(src, dst, ignore=_ignore)
 
@@ -587,10 +600,11 @@ def build_green(
         encoding="utf-8",
     )
 
-    _audit_green_tree(pkg_dir, include_credentials=include_credentials, embed_version=embed_version)
     verify_report: dict[str, object] | None = None
     if not skip_verify:
         verify_report = _verify_green_package(pkg_dir)
+    # Audit AFTER offline verification so no verification side-effect artifacts ship unaudited.
+    _audit_green_tree(pkg_dir, include_credentials=include_credentials, embed_version=embed_version)
 
     final_dir = dist_dir / f"WH_Helper_{tag}-{package_kind}"
     if final_dir.exists():

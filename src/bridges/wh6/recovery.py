@@ -59,8 +59,8 @@ def is_china_futures_trading_time(now: datetime | None = None) -> bool:
     if wd == 6:
         return False
 
-    # Mon-Fri day sessions: 08:50-11:35, 13:25-15:05
-    if 850 <= hhmm <= 1135 or 1325 <= hhmm <= 1505:
+    # Mon-Fri day sessions: 08:50-11:35, 12:55-15:20 (covers CFFEX 13:00-15:15 + commodity 13:30-15:00)
+    if 850 <= hhmm <= 1135 or 1255 <= hhmm <= 1520:
         return True
     # Mon-Fri night sessions: 20:50-23:59, Tue-Fri early morning 00:00-02:35
     if hhmm >= 2050:
@@ -482,6 +482,14 @@ class WH6RecoveryManager:
                     self.state.record_alert(f"收到关键交易提示: {dec.reason}")
                     self.state.last_error = dec.reason
                     self.state.last_action = "CRITICAL_ALERT_LOGGED"
+                    return "ALERT_LOGGED"
+                if dec.category == PopupCategory.EXPECTED_CONFIRM and dec.action == "BLOCK_AND_ALERT":
+                    summary = redact_dialog_summary(dlg)
+                    self.state.healthy = False
+                    self.state.auto_recovering = True
+                    self.state.last_error = f"非预期交易确认弹窗阻塞: {summary}"
+                    self.state.last_action = "UNEXPECTED_CONFIRM_OBSERVED"
+                    self.state.record_alert(f"观察到非预期交易确认弹窗，已拦截并等待处理: {summary}")
                     return "ALERT_LOGGED"
                 if dec.category == PopupCategory.UNKNOWN:
                     summary = redact_dialog_summary(dlg)

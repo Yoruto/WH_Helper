@@ -21,24 +21,27 @@ _BEIJING = timezone(timedelta(hours=8))
 _MAX_LOG_TAIL_BYTES = 5 * 1024 * 1024
 _FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"wh6_credentials.*\.json$", re.IGNORECASE),
-    re.compile(r"dingtalk\.json$", re.IGNORECASE),
+    re.compile(r"dingtalk\.(?:json|tmp.*)$", re.IGNORECASE),
     re.compile(r"alerts\.json$", re.IGNORECASE),
     re.compile(r"\.(?:key|pem|pfx|p12)$", re.IGNORECASE),
 )
-_SENSITIVE_CONFIG_KEYS = frozenset(
-    {
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "token",
-        "webhook",
-        "expected_account",
-        "account_id",
-        "investor_id",
-        "user_id",
-    }
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "webhook",
+    "api_key",
+    "account",
+    "investor_id",
+    "user_id",
 )
+_USER_HOME_PATH_RE = re.compile(r"([A-Za-z]:[\\/])?Users[\\/][^\\/]+", re.IGNORECASE)
+_INLINE_ACCOUNT_RE = re.compile(
+    r"(?i)(\baccount\s*=\s*|已连接用户账户\s*[:：]?\s*|预期账号\s*[:：]?\s*|模拟账号\s*[:：]?\s*)([0-9A-Za-z*_-]{4,})"
+)
+_DIAG_ACCOUNT_LABEL_KEYWORDS = ("账号", "account", "账户检测说明")
 
 
 @dataclass(frozen=True)
@@ -64,23 +67,44 @@ def _mask_account_like(value: str) -> str:
     return f"{s[:2]}***{s[-2:]}"
 
 
+def _is_sensitive_key(key: str) -> bool:
+    k_lower = key.lower()
+    return any(tok in k_lower for tok in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _sanitize_free_text(text: str, redacted: set[str] | None = None, *, label: str = "text") -> str:
+    out = redact_sensitive_text(text)
+    if out != text and redacted is not None:
+        redacted.add(label)
+    if "users\\" in out.lower() or "users/" in out.lower():
+        replaced = _USER_HOME_PATH_RE.sub("<USER_HOME>", out)
+        if replaced != out:
+            out = replaced
+            if redacted is not None:
+                redacted.add("local_user_path")
+
+    def _mask_inline_acct(m: re.Match[str]) -> str:
+        prefix, val = m.group(1), m.group(2)
+        if "*" in val:
+            return m.group(0)
+        if redacted is not None:
+            redacted.add("account_id")
+        return f"{prefix}{_mask_account_like(val)}"
+
+    return _INLINE_ACCOUNT_RE.sub(_mask_inline_acct, out)
+
+
 def _sanitize_value(key: str, value: Any, redacted: set[str]) -> Any:
     k_lower = key.lower()
-    if k_lower in _SENSITIVE_CONFIG_KEYS and isinstance(value, str) and value.strip():
+    if _is_sensitive_key(k_lower) and isinstance(value, str) and value.strip():
         redacted.add(key)
-        return _mask_account_like(value) if "account" in k_lower or "id" in k_lower else "***"
+        return _mask_account_like(value) if ("account" in k_lower or "id" in k_lower) else "***"
     if isinstance(value, dict):
         return {str(k): _sanitize_value(str(k), v, redacted) for k, v in value.items()}
     if isinstance(value, list):
         return [_sanitize_value(key, item, redacted) for item in value]
     if isinstance(value, str):
-        if "users\\" in value.lower() or "users/" in value.lower():
-            redacted.add("local_user_path")
-            return re.sub(r"([A-Za-z]:[\\/])?Users[\\/][^\\/]+", r"<USER_HOME>", value, flags=re.IGNORECASE)
-        masked = redact_sensitive_text(value)
-        if masked != value:
-            redacted.add(key)
-        return masked
+        return _sanitize_free_text(value, redacted, label=key)
     return value
 
 
@@ -98,7 +122,7 @@ def _read_sanitized_log_tail(path: Path, max_bytes: int = _MAX_LOG_TAIL_BYTES) -
         if first_nl != -1:
             text = text[first_nl + 1 :]
         text = f"[... truncated to last {max_bytes} bytes of {size} bytes ...]\n{text}"
-    return redact_sensitive_text(text)
+    return _sanitize_free_text(text)
 
 
 def _summarize_state(state_path: Path) -> dict[str, Any]:
@@ -174,7 +198,7 @@ def _summarize_state(state_path: Path) -> dict[str, Any]:
             summary["day_stop_details"] = day_stop_details
             summary["symbol_summaries"] = symbol_summaries
         except Exception as exc:
-            summary["load_error"] = f"{type(exc).__name__}: {exc}"
+            summary["load_error"] = _sanitize_free_text(f"{type(exc).__name__}: {exc}")
     return summary
 
 
@@ -219,7 +243,17 @@ def export_diagnostics_bundle(
     included: list[str] = []
 
     sanitized_config = _sanitize_value("config", dict(config), redacted_fields)
-    sanitized_diag_rows = [[str(k), redact_sensitive_text(str(v))] for k, v in diagnostics_rows]
+    sanitized_diag_rows: list[list[str]] = []
+    for k, v in diagnostics_rows:
+        label_str = str(k)
+        val_str = str(v)
+        label_lower = label_str.lower()
+        if any(tok in label_lower for tok in ("当前登录账号", "预期账号")) and val_str.strip() and "*" not in val_str:
+            redacted_fields.add("account_id")
+            clean_val = _mask_account_like(val_str)
+        else:
+            clean_val = _sanitize_free_text(val_str, redacted_fields, label=label_str)
+        sanitized_diag_rows.append([label_str, clean_val])
     state_summary = _summarize_state(state_file)
     ui_map_info = _ui_map_meta(base_dir)
     build_info = load_build_info()

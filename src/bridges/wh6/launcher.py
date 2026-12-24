@@ -405,10 +405,12 @@ def _open_trading_login_dialog(main_hwnd: int) -> None:
 
 
 def _fill_win32_edit(edit_hwnd: int, text: str) -> None:
-    win32gui.SendMessage(edit_hwnd, win32con.EM_SETSEL, 0, -1)
-    win32gui.SendMessage(edit_hwnd, win32con.WM_CLEAR, 0, 0)
+    from bridges.wh6.ui_input import _send_message_timeout
+
+    _send_message_timeout(edit_hwnd, win32con.EM_SETSEL, 0, -1, timeout_ms=2000)
+    _send_message_timeout(edit_hwnd, win32con.WM_CLEAR, 0, 0, timeout_ms=2000)
     for ch in text:
-        win32gui.SendMessage(edit_hwnd, win32con.WM_CHAR, ord(ch), 0)
+        _send_message_timeout(edit_hwnd, win32con.WM_CHAR, ord(ch), 0, timeout_ms=2000)
 
 
 def launch_and_login_wh6(

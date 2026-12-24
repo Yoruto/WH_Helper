@@ -258,6 +258,7 @@ RECOVERY_ACTION_MESSAGES: dict[str, str] = {
     "SNAPSHOT_RECOVERED": "账户快照已恢复正常",
     "SUBMIT_BOUNDARY_EXCEPTION": "报单越过发送边界后异常，已转入自动核对",
     "SUBMIT_UNKNOWN_RECONCILING": "报单结果待确认，正在自动核对",
+    "UNEXPECTED_CONFIRM_OBSERVED": "检测到非预期残留交易确认弹窗，已拦截等待处理",
     "UNKNOWN_POPUP_OBSERVED": "检测到未识别弹窗，等待人工查看",
 }
 

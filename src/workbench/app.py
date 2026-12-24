@@ -1053,7 +1053,9 @@ class StrategyWorkbench(QMainWindow):
     def _restore_bridge_combo(self, bridge_name: str) -> None:
         self.bridge_combo.blockSignals(True)
         try:
-            idx = self.bridge_combo.findText(bridge_name)
+            idx = self.bridge_combo.findData(bridge_name.strip().lower())
+            if idx < 0:
+                idx = self.bridge_combo.findText(bridge_name)
             if idx >= 0:
                 self.bridge_combo.setCurrentIndex(idx)
         finally:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 import inspect
 import json
+import logging
 from pathlib import Path
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -49,6 +50,8 @@ from contracts import (
     summarize_broker_trade_pnl,
 )
 
+_logger = logging.getLogger("wh_helper.wh6_bridge")
+
 
 def _to_int(val: Any, default: int = 0) -> int:
     if val is None:
@@ -92,6 +95,32 @@ def intent_to_wh6_action(side: Side, offset: Offset) -> str:
     if side == "BUY" and offset in {"CLOSE", "CLOSE_TODAY", "CLOSE_YESTERDAY"}:
         return "BUY_CLOSE"
     raise BridgeError(f"不支持的买卖/开平组合: {side}/{offset}", code="E_UNSUPPORTED_INTENT")
+
+
+def _parse_side_strict(raw: str | None) -> Side | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "买" in text or text.upper() == "BUY":
+        return "BUY"
+    if "卖" in text or text.upper() == "SELL":
+        return "SELL"
+    return None
+
+
+def _parse_offset_strict(raw: str | None) -> Offset | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "平今" in text or text.upper() == "CLOSE_TODAY":
+        return "CLOSE_TODAY"
+    if "平昨" in text or text.upper() == "CLOSE_YESTERDAY":
+        return "CLOSE_YESTERDAY"
+    if "平" in text or text.upper() == "CLOSE":
+        return "CLOSE"
+    if "开" in text or text.upper() == "OPEN":
+        return "OPEN"
+    return None
 
 
 def _parse_side(raw: str | None) -> Side:
@@ -220,8 +249,31 @@ def normalize_wh6_orders(
         raw_contract = (r.get("合约") or "").strip()
         if not order_id and not raw_contract:
             continue
+        if not raw_contract:
+            return None
+        has_side_col = any(k in r for k in ("买卖", "方向"))
+        side = _parse_side_strict(r.get("买卖") or r.get("方向")) if has_side_col else _parse_side(None)
+        if side is None:
+            return None
+        has_offset_col = "开平" in r
+        offset = _parse_offset_strict(r.get("开平")) if has_offset_col else _parse_offset(None)
+        if offset is None:
+            return None
+        has_qty_col = any(k in r for k in ("委托量", "委托数量", "手数", "数量"))
+        if has_qty_col:
+            raw_qty = r.get("委托量")
+            if raw_qty is None or not str(raw_qty).strip():
+                raw_qty = r.get("委托数量")
+            if raw_qty is None or not str(raw_qty).strip():
+                raw_qty = r.get("手数")
+            if raw_qty is None or not str(raw_qty).strip():
+                raw_qty = r.get("数量")
+            qty = parse_wh6_nonneg_int(raw_qty)
+            if qty is None:
+                return None
+        else:
+            qty = 0
         contract = rev.get(raw_contract.upper(), raw_contract)
-        qty = _to_int(r.get("委托量") or r.get("委托数量") or r.get("手数") or r.get("数量"), 0)
         parsed_filled = parse_row_filled_qty(r)
         filled = 0 if parsed_filled is None else parsed_filled
         filled_known = parsed_filled is not None
@@ -234,8 +286,8 @@ def normalize_wh6_orders(
             Order(
                 order_id=order_id,
                 contract=contract,
-                side=_parse_side(r.get("买卖") or r.get("方向")),
-                offset=_parse_offset(r.get("开平")),
+                side=side,
+                offset=offset,
                 quantity=qty,
                 filled_quantity=filled,
                 status=map_wh6_order_status(raw_status),
@@ -302,6 +354,28 @@ def normalize_wh6_trades(
         raw_contract = (r.get("合约") or "").strip()
         if not raw_contract:
             continue
+        has_side_col = any(k in r for k in ("买卖", "方向"))
+        side = _parse_side_strict(r.get("买卖") or r.get("方向")) if has_side_col else _parse_side(None)
+        if side is None:
+            return None
+        has_offset_col = "开平" in r
+        offset = _parse_offset_strict(r.get("开平")) if has_offset_col else _parse_offset(None)
+        if offset is None:
+            return None
+        has_qty_col = any(k in r for k in ("成交手数", "成交数量", "成交量", "手数"))
+        if has_qty_col:
+            raw_qty = r.get("成交手数")
+            if raw_qty is None or not str(raw_qty).strip():
+                raw_qty = r.get("成交数量")
+            if raw_qty is None or not str(raw_qty).strip():
+                raw_qty = r.get("成交量")
+            if raw_qty is None or not str(raw_qty).strip():
+                raw_qty = r.get("手数")
+            qty = parse_wh6_nonneg_int(raw_qty)
+            if qty is None:
+                return None
+        else:
+            qty = 0
         contract = rev.get(raw_contract.upper(), raw_contract)
         price = _to_decimal(r.get("成交价格") or r.get("成交价") or r.get("价格")) or Decimal("0")
         trade_id = (r.get("成交号") or r.get("成交编号") or r.get("主场号") or "").strip() or f"wh6-trd-{idx}"
@@ -313,9 +387,9 @@ def normalize_wh6_trades(
                 trade_id=trade_id,
                 order_id=(r.get("合同号") or r.get("委托号") or "").strip(),
                 contract=contract,
-                side=_parse_side(r.get("买卖") or r.get("方向")),
-                offset=_parse_offset(r.get("开平")),
-                quantity=_to_int(r.get("成交手数") or r.get("成交数量") or r.get("成交量") or r.get("手数"), 0),
+                side=side,
+                offset=offset,
+                quantity=qty,
                 price=price,
                 traded_at=(r.get("成交时间") or r.get("时间") or None),
                 close_profit_by_trade=close_profit_by_trade,
@@ -345,6 +419,7 @@ class WH6Bridge:
         auto_start_watchdog: bool = True,
         auto_relaunch_enabled: bool = True,
     ) -> None:
+        self._pinned_pid: int | None = pid
         self.pid = pid
         self.dry_run = dry_run
         self.exe_path = str(exe_path).strip() if exe_path else ""
@@ -527,8 +602,21 @@ class WH6Bridge:
         finally:
             self._ui_lock.release()
 
+    def _release_unbound_pid(self) -> None:
+        """Clear runtime bound PID when not explicitly pinned so restarted WH6 terminals can be rediscovered."""
+        if self._pinned_pid is None:
+            self.pid = None
+            self._recovery.pid = None
+
     def _verify_expected_process(self, pid: int | None = None) -> WH6ProcessInfo:
-        return verify_simulation_process(pid, expected_account=self._resolve_expected_account())
+        expected = self._resolve_expected_account()
+        try:
+            return verify_simulation_process(pid, expected_account=expected)
+        except WH6SafetyError as exc:
+            if pid is not None and self._pinned_pid is None and exc.code != "E_WH6_ACCOUNT_MISMATCH":
+                self._release_unbound_pid()
+                return verify_simulation_process(None, expected_account=expected)
+            raise
 
     def _bind_process(self, proc: WH6ProcessInfo) -> None:
         """Single source of truth for binding WH6 process PID across Bridge, Recovery, and Executor."""
@@ -627,10 +715,7 @@ class WH6Bridge:
     def connect(self) -> BridgeStatus:
         with self._ui_lock:
             try:
-                proc = verify_simulation_process(
-                    self.pid,
-                    expected_account=self._resolve_expected_account(),
-                )
+                proc = self._verify_expected_process(self.pid)
             except WH6SafetyError as exc:
                 code = "E_WH6_ACCOUNT_MISMATCH" if exc.code == "E_WH6_ACCOUNT_MISMATCH" else "E_WH6_SAFETY"
                 if code == "E_WH6_ACCOUNT_MISMATCH":
@@ -805,6 +890,7 @@ class WH6Bridge:
         try:
             self._process = None
             self._executor = None
+            self._release_unbound_pid()
             self._last_account_report = None
             self._reset_orders_filter_cache()
             self._last_trades_sync_mono = 0.0
@@ -821,8 +907,9 @@ class WH6Bridge:
         if not cred_path.exists():
             return None
         try:
-            raw = json.loads(cred_path.read_text(encoding="utf-8"))
-        except Exception:
+            raw = json.loads(cred_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            _logger.warning("读取凭证文件中的预期账号失败 (%s): %s", cred_path.name, exc)
             return None
         acct = str(raw.get("wh6_account") or "").strip()
         return acct or None
@@ -839,6 +926,9 @@ class WH6Bridge:
         """Inspect whether WH6 is currently connected to a verified user trading account."""
         expected = self._resolve_expected_account()
         probe = inspect_wh6_account_connection(self.pid, expected_account=expected)
+        if not probe.process_running and self.pid is not None and self._pinned_pid is None:
+            self._release_unbound_pid()
+            probe = inspect_wh6_account_connection(None, expected_account=expected)
         st = self._recovery.state
 
         # Mutate bound process/executor/account latch only under WH6_UI_LOCK (non-blocking bounded wait)
@@ -1129,6 +1219,8 @@ class WH6Bridge:
         except WH6SafetyError as exc:
             self._process = None
             self._executor = None
+            if exc.code != "E_WH6_ACCOUNT_MISMATCH":
+                self._release_unbound_pid()
             code = "E_WH6_ACCOUNT_MISMATCH" if exc.code == "E_WH6_ACCOUNT_MISMATCH" else "E_WH6_SAFETY"
             raise BridgeError(str(exc), code=code) from exc
         if allow_pos_restore and bool(getattr(snap, "trades_complete", False)):

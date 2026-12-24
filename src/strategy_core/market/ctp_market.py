@@ -380,6 +380,7 @@ class SubprocessCtpMarketClient:
         self._sub_retry_attempts = 0
         self._next_sub_retry_mono_ns: int | None = None
         self._failed_sub_insts: set[str] = set()
+        self._batch_sub_failed = False
         self._stopped = False
 
     def start(self, contracts: Iterable[str]) -> None:
@@ -399,6 +400,12 @@ class SubprocessCtpMarketClient:
             self._spawn_worker_locked()
 
     def _spawn_worker_locked(self) -> None:
+        old_proc = self._proc
+        if old_proc is not None and old_proc.poll() is None:
+            try:
+                old_proc.terminate()
+            except OSError:
+                pass
         cmd = (
             list(self._command_override)
             if self._command_override is not None
@@ -659,18 +666,26 @@ class SubprocessCtpMarketClient:
                     self._state = next_state
                     self._reason = next_reason
                     if next_state == "DEGRADED":
+                        if isinstance(next_reason, str) and next_reason.startswith("CTP_MD_LOGIN_FAILED:"):
+                            # Pre-open / transient login failure (e.g. ErrorID=7) keeps TCP up without
+                            # firing OnFrontDisconnected; schedule bounded worker reconnect with backoff.
+                            self._schedule_reconnect_locked(next_reason)
+                            return
                         parsed = _parse_sub_failed_reason(next_reason)
                         if parsed is not None:
                             err_id, inst_id, err_msg = parsed
                             if _is_non_retryable_sub_error(err_msg):
                                 if inst_id:
                                     self._failed_sub_insts.add(inst_id)
+                                self._batch_sub_failed = False
                                 self._next_sub_retry_mono_ns = None
                                 detail = f"{inst_id}:{err_msg}" if inst_id else err_msg
                                 self._reason = f"CTP_MD_SUB_INVALID_CONTRACT:{err_id}:{detail}"
                             else:
                                 if inst_id:
                                     self._failed_sub_insts.add(inst_id)
+                                else:
+                                    self._batch_sub_failed = True
                                 backoff = self.config.reconnect_backoff_seconds
                                 delay_s = backoff[min(self._sub_retry_attempts, len(backoff) - 1)]
                                 self._sub_retry_attempts += 1
@@ -679,6 +694,7 @@ class SubprocessCtpMarketClient:
                         self._next_sub_retry_mono_ns = None
                         self._sub_retry_attempts = 0
                         self._failed_sub_insts.clear()
+                        self._batch_sub_failed = False
             return
         if kind == "QUOTE":
             contract_id = msg.get("contract_id")
@@ -716,12 +732,19 @@ class SubprocessCtpMarketClient:
                         bare_inst = contract_id.split(".")[-1].strip()
                         if bare_inst in self._failed_sub_insts:
                             self._failed_sub_insts.discard(bare_inst)
-                            if not self._failed_sub_insts:
+                            if not self._failed_sub_insts and not self._batch_sub_failed:
                                 self._sub_retry_attempts = 0
                                 self._next_sub_retry_mono_ns = None
                                 if self._state == "DEGRADED":
                                     self._state = "READY"
                                     self._reason = None
+                        elif self._batch_sub_failed and not self._failed_sub_insts:
+                            self._batch_sub_failed = False
+                            self._sub_retry_attempts = 0
+                            self._next_sub_retry_mono_ns = None
+                            if self._state == "DEGRADED":
+                                self._state = "READY"
+                                self._reason = None
             self._mailbox.publish(snap)
 
     def _schedule_reconnect_locked(self, reason: str) -> None:

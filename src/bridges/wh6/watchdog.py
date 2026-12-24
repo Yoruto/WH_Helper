@@ -205,7 +205,7 @@ class WH6Watchdog:
                 self.recovery.state.auto_recovering = False
                 self.recovery.state.last_action = "IDLE_WAIT_STRATEGY_START"
                 return "IDLE_WAIT_STRATEGY_START"
-            if self.config.non_trading_silent and not is_china_futures_trading_time():
+            if self.config.non_trading_silent and not is_china_futures_trading_time(self.recovery._now()):
                 self.recovery.state.last_action = "IDLE_NON_TRADING"
                 return "IDLE_NON_TRADING"
             return self._invoke_serialized_recovery()

@@ -414,6 +414,8 @@ class WorkbenchEngineController(QObject):
             self.engine_worker.update_trade_settings(snapshot)
 
     def schedule_account_refresh(self, bridge: TradingBridge) -> bool:
+        if self.closing_pending:
+            return False
         if self.account_worker is not None and self.account_worker.isRunning():
             return False
         worker = AccountRefreshWorker(bridge)
@@ -479,18 +481,24 @@ class WorkbenchEngineController(QObject):
         self._active_bridge = None
         self._set_bridge_auto_relaunch(bridge, False)
         self._close_retry_timer.stop()
-        account_stopped = True
-        if self.account_worker is not None and self.account_worker.isRunning():
-            account_stopped = (
-                bool(self.account_worker.wait(self.close_account_wait_ms)) and not self.account_worker.isRunning()
-            )
 
-        worker_stopped = True
+        # Connect deferred-close handlers BEFORE wait() to eliminate TOCTOU lost-signal races
+        # when one worker exits while waiting on the other.
+        if self.account_worker is not None and self.account_worker.isRunning():
+            self._connect_deferred_close(self.account_worker)
+        if self.engine_worker is not None and self.engine_worker.isRunning():
+            self._connect_deferred_close(self.engine_worker)
+
+        if self.account_worker is not None and self.account_worker.isRunning():
+            self.account_worker.wait(self.close_account_wait_ms)
+
         if self.engine_worker is not None and self.engine_worker.isRunning():
             self.engine_worker.request_stop()
-            worker_stopped = (
-                bool(self.engine_worker.wait(self.close_worker_wait_ms)) and not self.engine_worker.isRunning()
-            )
+            self.engine_worker.wait(self.close_worker_wait_ms)
+
+        # Re-check actual liveness AFTER both waits (account_worker may have exited during engine wait).
+        account_stopped = not (self.account_worker is not None and self.account_worker.isRunning())
+        worker_stopped = not (self.engine_worker is not None and self.engine_worker.isRunning())
 
         bridge_stopped = True
         if account_stopped and worker_stopped:
@@ -509,6 +517,19 @@ class WorkbenchEngineController(QObject):
             return ShutdownResult(completed=True)
 
         self.closing_pending = True
+        # Re-check once after arming closing_pending ONLY if a worker was still running above
+        # and exited right before closing_pending flipped to True (avoids double disconnect call).
+        if (not account_stopped or not worker_stopped) and not self.has_active_threads():
+            account_stopped = True
+            worker_stopped = True
+            disc_res = bridge.disconnect()
+            if disc_res is not False:
+                self.closing_pending = False
+                self._closing_bridge = None
+                self._close_bridge_retries = 0
+                return ShutdownResult(completed=True)
+            bridge_stopped = False
+
         pending_parts: list[str] = []
         if not account_stopped:
             pending_parts.append("账户刷新线程")

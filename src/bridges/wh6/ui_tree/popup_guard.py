@@ -63,6 +63,9 @@ def classify_popup(
         if rule.category == PopupCategory.SAFE_DISMISS:
             if any(k in title for k in rule.title_keywords) or any(k in body_joined for k in rule.body_keywords):
                 btn = next((b for b in rule.dismiss_buttons if b in obs.buttons), None)
+                if obs.buttons and btn is None:
+                    # Only non-confirming buttons are allowed; never auto-click an unapproved button (e.g. '确定').
+                    continue
                 return PopupDecision(
                     category=PopupCategory.SAFE_DISMISS,
                     rule_name=rule.name,
@@ -106,8 +109,18 @@ class PopupGuard:
                     self._dismiss_fn(dlg, dec.dismiss_button)
                 decisions.append(dec)
                 continue
-            if dec.category == PopupCategory.EXPECTED_CONFIRM and allow_expected_confirm:
-                decisions.append(dec)
+            if dec.category == PopupCategory.EXPECTED_CONFIRM:
+                if allow_expected_confirm:
+                    decisions.append(dec)
+                else:
+                    decisions.append(
+                        PopupDecision(
+                            category=PopupCategory.EXPECTED_CONFIRM,
+                            rule_name=dec.rule_name,
+                            action="BLOCK_AND_ALERT",
+                            reason=f"非预期状态下出现残留交易确认弹窗: {dlg.title}",
+                        )
+                    )
                 continue
             decisions.append(dec)
         return decisions

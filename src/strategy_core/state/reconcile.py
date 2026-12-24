@@ -2148,6 +2148,18 @@ def reconcile_symbol_state(
             )
             if matched_filled_reduce:
                 confirm_drift = True
+            elif pos.get("open_aligned_in_2410") is False and (
+                (float(time.time() if now_ts is None else now_ts) - float(pos.get("open_filled_at") or 0.0))
+                < OPEN_2410_ALIGNMENT_GRACE_SECONDS
+            ):
+                _reset_confirm_counter(
+                    symbol_state,
+                    "pos_absent_confirm_count",
+                    "last_pos_absent_captured_mono",
+                    "last_pos_absent_boot_id",
+                )
+                warnings.append(f"OPEN_POS_2410_LAG:absent:expected={position_target_max_qty(pos)}")
+                confirm_drift = False
             else:
                 absent_cnt = _advance_confirm_counter(
                     symbol_state,

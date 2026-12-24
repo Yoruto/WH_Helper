@@ -310,6 +310,21 @@ def _refresh_plan_status(plan: dict[str, Any]) -> None:
         plan["status"] = "ACTIVE"
 
 
+def _open_unaligned_qty_floor(pos: Any, norm_dir: str) -> int:
+    """Return confirmed OPEN expected qty floor when 2410 has not yet aligned after an OPEN fill."""
+    if not isinstance(pos, Mapping):
+        return 0
+    if _norm_dir(pos.get("direction")) != norm_dir:
+        return 0
+    if pos.get("open_aligned_in_2410") is not False:
+        return 0
+    try:
+        open_exp = max(0, int(pos.get("open_expected_qty") or 0))
+    except (TypeError, ValueError):
+        open_exp = 0
+    return max(open_exp, _pos_target_max_qty(pos))
+
+
 def ensure_or_tighten_close_plan(
     symbol_state: dict[str, Any],
     *,
@@ -328,6 +343,7 @@ def ensure_or_tighten_close_plan(
     eff_target = max(0, int(target_qty))
     eff_cycle = cycle_id or symbol_state.get("position_cycle_id")
     pos = symbol_state.get("position")
+    unaligned_floor = _open_unaligned_qty_floor(pos, norm_dir)
     existing = get_active_close_plan(symbol_state)
 
     if existing is not None and plan_matches_position(existing, direction=norm_dir, cycle_id=eff_cycle):
@@ -335,9 +351,12 @@ def ensure_or_tighten_close_plan(
             existing["cycle_id"] = eff_cycle
         if existing.get("base_qty") is None:
             children = existing.get("child_orders") or {}
-            if not children and observed_pos_qty is not None and int(observed_pos_qty) > 0:
-                existing["base_qty"] = int(observed_pos_qty)
-                existing["ceiling_qty"] = int(observed_pos_qty)
+            if not children:
+                obs_b = int(observed_pos_qty) if (observed_pos_qty is not None and int(observed_pos_qty) > 0) else 0
+                cand_b = max(obs_b, unaligned_floor)
+                if cand_b > 0:
+                    existing["base_qty"] = cand_b
+                    existing["ceiling_qty"] = cand_b
         prev_target = existing.get("target_qty")
         new_target = eff_target if prev_target is None else min(int(prev_target), eff_target)
         if prev_target is None or new_target < int(prev_target):
@@ -355,9 +374,12 @@ def ensure_or_tighten_close_plan(
         return existing
 
     # Bind initial baseline B from trusted observed position if available, else persisted position.
+    # When a confirmed OPEN fill has not yet aligned in 2410, never shrink B below open_expected_qty.
     base_qty: int | None = None
     if observed_pos_qty is not None and int(observed_pos_qty) > 0:
-        base_qty = int(observed_pos_qty)
+        base_qty = max(int(observed_pos_qty), unaligned_floor)
+    elif unaligned_floor > 0:
+        base_qty = unaligned_floor
     elif isinstance(pos, dict) and _norm_dir(pos.get("direction")) == norm_dir:
         fallback_b = max(_pos_actual_qty(pos), _pos_target_max_qty(pos))
         if fallback_b > 0:

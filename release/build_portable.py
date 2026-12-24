@@ -38,7 +38,9 @@ FORBIDDEN_PACKAGED_NAMES = (
     "state.json",
     "workbench_runtime.log",
     "ctp_worker.log",
+    "ctp_worker_crash.log",
     "crash.log",
+    "green_launch_error.log",
 )
 
 
@@ -53,11 +55,28 @@ def _is_forbidden_packaged_name(name: str) -> bool:
     if name_lower.endswith(".bak") or ".bak." in name_lower:
         return True
     return False
+
+
 FORBIDDEN_CONFIG_SUBSTRINGS = (
     "D:\\wh6模拟版",
+    "D:\\wh6",
     "E:\\online-trader",
     "E:\\WH_Helper",
+    "C:\\Users\\",
 )
+
+
+def _iter_json_strings(obj: object):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            yield from _iter_json_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
 
 
 def _git_head() -> str:
@@ -109,10 +128,17 @@ def _audit_portable_tree(pkg_dir: Path) -> None:
         fpath = cfg_dir / fname
         if not fpath.is_file():
             raise RuntimeError(f"便携包缺少必需配置文件: {fpath}")
-        content = fpath.read_text(encoding="utf-8")
-        for forbidden in FORBIDDEN_CONFIG_SUBSTRINGS:
-            if forbidden.lower() in content.lower():
-                raise RuntimeError(f"便携包配置文件包含开发机硬编码路径 {forbidden!r}: {fpath}")
+        raw_content = fpath.read_text(encoding="utf-8-sig")
+        try:
+            parsed = json.loads(raw_content)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"便携包配置文件 JSON 无效: {fpath} ({exc})") from exc
+        candidates = [raw_content, *list(_iter_json_strings(parsed))]
+        for text_val in candidates:
+            normalized = text_val.replace("/", "\\").lower()
+            for forbidden in FORBIDDEN_CONFIG_SUBSTRINGS:
+                if forbidden.replace("/", "\\").lower() in normalized:
+                    raise RuntimeError(f"便携包配置文件包含开发机硬编码路径 {forbidden!r}: {fpath}")
 
     ui_map = pkg_dir / "_internal" / "bridges" / "wh6" / "ui_tree" / "wh6_ui_map.json"
     if not ui_map.is_file():

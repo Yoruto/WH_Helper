@@ -251,6 +251,43 @@ def _set_text_fast(
 WH6_UI_LOCK = threading.RLock()
 
 
+_LOCAL_PRE_SEND_REJECT_KEYWORDS = (
+    "资金不足",
+    "可用资金不足",
+    "保证金不足",
+    "可平",
+    "持仓不足",
+    "已闭市",
+    "非交易时间",
+    "不在交易",
+    "超过允许",
+    "最小变动",
+    "涨跌停",
+    "价格超出",
+    "不能进行撤单",
+    "无法撤单",
+    "不可撤",
+)
+_AMBIGUOUS_POST_SEND_ALERT_KEYWORDS = (
+    "断线",
+    "连接断开",
+    "网络断开",
+    "交易回报",
+    "异地登录",
+    "警告",
+)
+
+
+def _is_clear_local_pre_send_reject(dlg: Any) -> bool:
+    """Return True only for unambiguous local pre-submit validation rejections (never disconnect/network alerts)."""
+    title = str(getattr(dlg, "title", "") or "")
+    body = " ".join(str(t) for t in (getattr(dlg, "body_texts", ()) or ()))
+    combined = f"{title} {body}"
+    if any(tok in combined for tok in _AMBIGUOUS_POST_SEND_ALERT_KEYWORDS):
+        return False
+    return any(tok in combined for tok in _LOCAL_PRE_SEND_REJECT_KEYWORDS)
+
+
 class WH6Executor:
     """Guarded WH6 desktop executor. Always validates simulation lock & confirmation dialogs."""
 
@@ -601,7 +638,9 @@ class WH6Executor:
                     btn = next((b for b in ("确定", "关闭") if b in dlg.buttons), None)
                     if btn:
                         dismiss_dialog(dlg, btn)
-                    return f"REJECTED:{dec.reason}"
+                    if _is_clear_local_pre_send_reject(dlg):
+                        return f"REJECTED:{dec.reason}"
+                    return f"UNKNOWN_ALERT:{dec.reason}"
                 if dec.category == PopupCategory.UNKNOWN:
                     return f"UNKNOWN_POPUP:{dec.reason}"
             snap = read_account_snapshot(pid, account_hwnd=acct_hwnd)
@@ -1494,7 +1533,7 @@ class WH6Executor:
                                 no_new, found_status = self._check_no_new_order_after_cancel(
                                     ctx.pid, ctx.account_hwnd, intent, baseline
                                 )
-                                if no_new:
+                                if no_new and _is_clear_local_pre_send_reject(dlg):
                                     ctx.record_event(
                                         OperationStep.S07_CONFIRM,
                                         RecoveryAction.PAUSE_OR_RECONCILE,
@@ -1508,6 +1547,26 @@ class WH6Executor:
                                         list(dlg.body_texts),
                                         contract_rb,
                                         definitely_not_sent=True,
+                                        send_possible=True,
+                                        baseline_order_ids=baseline_ids,
+                                        diagnostic_events=tuple(ctx.events),
+                                    )
+                                if no_new:
+                                    # Ambiguous/network/disconnect alert after crossing send boundary:
+                                    # NEVER fabricate definitely_not_sent=True; keep UNKNOWN for Core reconciliation.
+                                    ctx.record_event(
+                                        OperationStep.S07_CONFIRM,
+                                        RecoveryAction.PAUSE_OR_RECONCILE,
+                                        result=dec.reason,
+                                        code="UNKNOWN_ALERT_POST_SEND",
+                                    )
+                                    return ExecutionResult(
+                                        False,
+                                        False,
+                                        f"UNKNOWN_ALERT:{dec.reason}",
+                                        list(dlg.body_texts),
+                                        contract_rb,
+                                        definitely_not_sent=False,
                                         send_possible=True,
                                         baseline_order_ids=baseline_ids,
                                         diagnostic_events=tuple(ctx.events),
@@ -2196,8 +2255,8 @@ class WH6Executor:
                     )
                 if (
                     dialog_closed
-                    and snap_after is not None
-                    and snap_after.orders is not None
+                    and dialog_snap_after is not None
+                    and dialog_snap_after.orders is not None
                     and row_after is not None
                     and parsed_after in {OrderStatus.SUBMITTED, OrderStatus.PARTIAL}
                 ):
