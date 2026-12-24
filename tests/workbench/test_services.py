@@ -274,8 +274,10 @@ class ServicesZeroQtTests(unittest.TestCase):
             clean_bridge.connect()
             self.assertEqual(svc_mock.find_unmanaged_active_symbols(clean_bridge.get_account()), [])
 
-    def test_clear_unknown_pending_orders_service_and_alert_banner(self) -> None:
-        from contracts import BridgeStatus, DEFAULT_WH6_STATE_FILE
+    def test_clear_unknown_pending_orders_refuses_direct_write_and_uses_core_reconcile(self) -> None:
+        from bridges.mock import MockBridge
+        from contracts import AccountSnapshot, BridgeStatus, DEFAULT_WH6_STATE_FILE, Order, OrderStatus
+        from strategy_core.runtime import reconcile_pending_orders_once
         from strategy_core.state import StateStore, default_symbol_state
         from workbench.view_state import derive_alert_banner
 
@@ -298,11 +300,24 @@ class ServicesZeroQtTests(unittest.TestCase):
             )
             svc = WorkbenchConfigService(runtime_path, bridge_name="wh6")
             st = default_symbol_state()
+            st["trading_day"] = "2026-12-23"
             st["pending_order"] = {
                 "client_order_id": "cid-unk-1",
+                "child_order_id": "cid-unk-1",
+                "order_id": "ORD-REAL-1",
+                "native_id": "ORD-REAL-1",
+                "effect": "OPEN",
+                "direction": "LONG",
+                "original_qty": 3,
+                "quantity": 3,
+                "filled_qty": 1,
+                "applied_fill_qty": 1,
                 "status": "UNKNOWN",
                 "send_state": "SEND_POSSIBLE",
+                "trading_day": "2026-12-23",
+                "submitted_at": 1000.0,
             }
+            st["close_plan"] = {"plan_id": "plan-keep-1", "status": "ACTIVE"}
             StateStore(svc.state_file_path()).save({"SHFE.ru2705": st})
 
             saved = svc.load_saved_states()
@@ -317,22 +332,80 @@ class ServicesZeroQtTests(unittest.TestCase):
             self.assertFalse(alert.can_clear_unknown_orders)
             self.assertEqual(alert.unknown_contracts, ("SHFE.ru2705",))
 
-            # Refused while strategy engine is running
-            blocked = svc.clear_unknown_pending_orders(["SHFE.ru2705"], engine_running=True)
-            self.assertFalse(blocked.ok)
+            # 1) Direct clear MUST be refused both when running and when stopped (single-writer rule)
+            blocked_running = svc.clear_unknown_pending_orders(["SHFE.ru2705"], engine_running=True)
+            self.assertFalse(blocked_running.ok)
+            self.assertIn("立即核对", blocked_running.message)
 
-            # Cleared when stopped
-            cleared = svc.clear_unknown_pending_orders(["SHFE.ru2705"], engine_running=False)
-            self.assertTrue(cleared.ok)
+            blocked_stopped = svc.clear_unknown_pending_orders(["SHFE.ru2705"], engine_running=False)
+            self.assertFalse(blocked_stopped.ok)
+            self.assertIn("立即核对", blocked_stopped.message)
+
+            # Persisted pending_order, filled_qty, and close_plan remain completely untouched
             reloaded = svc.load_saved_states()
-            self.assertIsNone(reloaded["SHFE.ru2705"]["pending_order"])
+            self.assertIsNotNone(reloaded["SHFE.ru2705"]["pending_order"])
+            self.assertEqual(reloaded["SHFE.ru2705"]["pending_order"]["order_id"], "ORD-REAL-1")
+            self.assertEqual(reloaded["SHFE.ru2705"]["pending_order"]["filled_qty"], 1)
+            self.assertEqual(reloaded["SHFE.ru2705"]["close_plan"]["plan_id"], "plan-keep-1")
+
+            # 2) Stopped Core reconcile with incomplete snapshot / active order preserves pending & sends zero orders
+            spy_bridge = MockBridge(auto_fill=True)
+            spy_bridge.connect()
+            cancel_calls: list[str] = []
+            orig_cancel = spy_bridge.cancel_order
+            spy_bridge.cancel_order = lambda oid: (cancel_calls.append(oid), orig_cancel(oid))[1]  # type: ignore[method-assign]
+
+            incomplete_snap = AccountSnapshot(
+                captured_at="2026-12-23T10:00:05+08:00",
+                positions=[],
+                orders=None,
+                trades=None,
+                extra={"positions_complete": True, "orders_complete": False, "trades_complete": False},
+            )
+            res_incomplete = reconcile_pending_orders_once(
+                svc.state_file_path(), incomplete_snap, now_ts=1005.0, bridge=spy_bridge
+            )
+            self.assertFalse(res_incomplete.ok)
+            self.assertIsNotNone(svc.load_saved_states()["SHFE.ru2705"]["pending_order"])
+            self.assertEqual(spy_bridge.submitted_intents, [])
+            self.assertEqual(cancel_calls, [])
+
+            # 3) Stopped Core reconcile with complete terminal evidence resolves pending without any order/cancel
+            terminal_snap = AccountSnapshot(
+                captured_at="2026-12-23T10:00:10+08:00",
+                positions=[],
+                orders=[
+                    Order(
+                        order_id="ORD-REAL-1",
+                        contract="SHFE.ru2705",
+                        side="BUY",
+                        offset="OPEN",
+                        quantity=3,
+                        filled_quantity=1,
+                        filled_quantity_known=True,
+                        status=OrderStatus.CANCELED,
+                    )
+                ],
+                trades=[],
+                extra={"positions_complete": True, "orders_complete": True, "trades_complete": True},
+            )
+            res_resolved = reconcile_pending_orders_once(
+                svc.state_file_path(), terminal_snap, now_ts=1010.0, bridge=spy_bridge
+            )
+            self.assertTrue(res_resolved.ok)
+            self.assertIn("SHFE.ru2705", res_resolved.resolved_contracts)
+            reloaded_after = svc.load_saved_states()
+            self.assertIsNone(reloaded_after["SHFE.ru2705"]["pending_order"])
+            self.assertEqual(spy_bridge.submitted_intents, [])
+            self.assertEqual(cancel_calls, [])
 
             alert_after = derive_alert_banner(
                 status=BridgeStatus(bridge_name="wh6", connected=True, ready=True),
-                saved_states=reloaded,
+                saved_states=reloaded_after,
                 engine_running=False,
             )
             self.assertFalse(alert_after.can_clear_unknown_orders)
+            self.assertFalse(alert_after.can_reconcile_now)
 
 
 if __name__ == "__main__":

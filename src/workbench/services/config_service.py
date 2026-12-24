@@ -256,79 +256,20 @@ class WorkbenchConfigService:
         engine_running: bool,
         bridge_name: str | None = None,
     ) -> ActionResult:
-        """Clear operator-verified UNKNOWN/SEND_POSSIBLE pending orders from persisted StateStore."""
+        """Deprecated direct StateStore clear hook; refuses to mutate state.json outside Strategy Core."""
+        del contract_ids, bridge_name
         if engine_running:
             return ActionResult(
                 ok=False,
-                message="请先停止策略，再清除未确认委托状态",
+                message="策略运行中由内核持续自动核对，不支持直接清除未确认委托；请使用“立即核对”",
                 level=ActionLevel.WARN,
-                title="策略运行中无法清除",
+                title="不支持直接清除",
             )
-        state_file = self.state_file_path(bridge_name=bridge_name)
-        if not state_file.exists():
-            return ActionResult(
-                ok=False,
-                message="未找到本地策略状态文件，无需清除",
-                level=ActionLevel.WARN,
-                title="未找到状态文件",
-            )
-        try:
-            store = StateStore(state_file)
-            saved = store.load()
-        except Exception as exc:
-            return ActionResult(
-                ok=False,
-                message=f"读取状态文件失败: {exc}",
-                level=ActionLevel.ERROR,
-                title="清除未确认委托失败",
-            )
-
-        targets = {str(c).strip().upper() for c in contract_ids if str(c).strip()} if contract_ids else None
-        cleared: list[str] = []
-        for cid, st in saved.items():
-            if not isinstance(st, dict):
-                continue
-            if targets is not None and cid.strip().upper() not in targets:
-                continue
-            pending = st.get("pending_order")
-            if not isinstance(pending, Mapping):
-                continue
-            is_unknown = (
-                str(pending.get("status") or "").upper() == "UNKNOWN"
-                or str(pending.get("send_state") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
-                or str(pending.get("cancel_status") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
-            )
-            if is_unknown:
-                st["pending_order"] = None
-                cleared.append(cid)
-
-        if not cleared:
-            return ActionResult(
-                ok=False,
-                message="当前没有可清除的未确认委托 (UNKNOWN)",
-                level=ActionLevel.WARN,
-                title="无需清除",
-            )
-
-        try:
-            store.save(saved)
-        except Exception as exc:
-            return ActionResult(
-                ok=False,
-                message=f"写入状态文件失败: {exc}",
-                level=ActionLevel.ERROR,
-                title="清除未确认委托失败",
-            )
-
-        joined = ", ".join(cleared)
         return ActionResult(
-            ok=True,
-            message=f"已人工核对并清除未确认委托状态: {joined}",
-            level=ActionLevel.INFO,
-            title="已清除未确认委托",
-            log_line=f"已人工核对并清除未确认委托 (UNKNOWN): {joined}",
-            event_contract="系统",
-            event_text=f"已人工核对并清除未确认委托: {joined}",
+            ok=False,
+            message="不支持绕过策略内核直接清除未确认委托；请点击“立即核对”由内核依据最新账户事实自动核对",
+            level=ActionLevel.WARN,
+            title="不支持直接清除",
         )
 
     def has_open_position_or_order(

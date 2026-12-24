@@ -421,7 +421,7 @@ class StrategyWorkbench(QMainWindow):
         self._header_bar.refresh_account_requested.connect(self.refresh_account_snapshot)
         self._header_bar.diagnostics_requested.connect(lambda: self._show_section(3, 1))
         self._header_bar.resume_pause_requested.connect(lambda: self.reconcile_and_resume_pause())
-        self._header_bar.clear_unknown_orders_requested.connect(lambda: self.trigger_immediate_reconcile())
+        self._header_bar.reconcile_now_requested.connect(lambda: self.trigger_immediate_reconcile())
         shell.addWidget(self._header_bar)
 
         QShortcut(QKeySequence("F5"), panel, self.start_btn.click)
