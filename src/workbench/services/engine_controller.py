@@ -429,6 +429,11 @@ class WorkbenchEngineController(QObject):
         worker.start()
         return True
 
+    def cancel_deferred_close_timers(self) -> None:
+        """Stop all deferred-close timers (used during force close)."""
+        self._close_retry_timer.stop()
+        self._stop_deferred_close_timeout_timer()
+
     def _stop_deferred_close_timeout_timer(self) -> None:
         timer = getattr(self, "_deferred_close_timeout_timer", None)
         if timer is not None:

@@ -201,6 +201,9 @@ class StrategyWorkbench(QMainWindow):
         build_info = load_build_info()
         ver_tag = f"v{build_info['version']}"
         self._force_closing: bool = False
+        self._closed_cleanly: bool = False
+        self._keep_locks_until_exit: bool = False
+        self._deferred_close_dialog_open: bool = False
         self._base_window_title = f"WH_Helper 策略工作台 (DSV {ver_tag})"
         self.setWindowTitle(self._base_window_title)
         resolved_bridge_name = (
@@ -1408,20 +1411,30 @@ class StrategyWorkbench(QMainWindow):
         self._record_important_event("系统", message)
         if not self._is_interactive_ui(None):
             return
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("延迟退出仍受阻")
-        extra = (
-            "\n\n若确认当前没有在途报单风险，可点击“强制退出”立即结束工作台进程并释放锁。"
-            if self._engine_ctrl.is_running()
-            else "\n\n当前策略引擎已停止，可点击“强制退出”立即结束工作台进程并释放锁。"
-        )
-        box.setText(f"{message}{extra}")
-        btn_force = box.addButton("强制退出", QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton("继续等待", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
+        if self._deferred_close_dialog_open or self._closed_cleanly or self._force_closing:
+            return
+        self._deferred_close_dialog_open = True
+        try:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("延迟退出仍受阻")
+            extra = (
+                "\n\n若确认当前没有在途报单风险，可点击“强制退出”立即结束工作台进程（锁将在进程退出时由系统回收）。"
+                if self._engine_ctrl.is_running()
+                else "\n\n当前策略引擎已停止，可点击“强制退出”立即结束工作台进程（锁将在进程退出时由系统回收）。"
+            )
+            box.setText(f"{message}{extra}")
+            btn_force = box.addButton("强制退出", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton("继续等待", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+        finally:
+            self._deferred_close_dialog_open = False
+        if self._closed_cleanly or self._force_closing or not self._engine_ctrl.closing_pending:
+            return
         if box.clickedButton() is btn_force:
             self.force_close()
+        else:
+            self.setWindowTitle(f"{self._base_window_title} [退出受阻，请重试或强退]")
 
     def _on_engine_bridge_error(self, message: str) -> None:
         self._record_important_event("系统", f"Bridge 异常暂停/不可用: {message}", event_type="bridge_error")
@@ -1665,12 +1678,23 @@ class StrategyWorkbench(QMainWindow):
                 pass
 
     def force_close(self) -> None:
-        """Force-close the workbench when background threads/COM remain blocked past shutdown timeout."""
+        """Force-close the workbench when background threads/COM remain blocked past shutdown timeout.
+
+        OS single-instance locks are intentionally retained until the process actually terminates
+        so a new instance cannot race against still-blocked worker/COM threads during teardown.
+        """
         self._force_closing = True
+        self._keep_locks_until_exit = True
         self._engine_ctrl.closing_pending = True
         self._refresh_timer.stop()
         self._clock_timer.stop()
-        self._release_instance_locks()
+        self._engine_ctrl.cancel_deferred_close_timers()
+        stop_wd = getattr(self._bridge, "stop_watchdog", None)
+        if callable(stop_wd):
+            try:
+                stop_wd()
+            except Exception:
+                pass
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             arm_process_exit_watchdog(0, timeout_seconds=1.5)
         self.close()
@@ -1679,7 +1703,6 @@ class StrategyWorkbench(QMainWindow):
         self._refresh_timer.stop()
         self._clock_timer.stop()
         if self._force_closing:
-            self._release_instance_locks()
             super().closeEvent(event)
             app_inst = QApplication.instance()
             if app_inst is not None:
@@ -1687,6 +1710,7 @@ class StrategyWorkbench(QMainWindow):
             return
         res = self._engine_ctrl.request_shutdown(self._bridge)
         if res.completed:
+            self._closed_cleanly = True
             self._release_instance_locks()
             super().closeEvent(event)
             app_inst = QApplication.instance()
@@ -1749,7 +1773,12 @@ def _handle_instance_lock_conflict(
         box.setDefaultButton(btn_kill)
         box.exec()
         if box.clickedButton() is btn_kill:
-            terminated = terminate_stale_holder_process(holder.pid, timeout=3.0)
+            terminated = terminate_stale_holder_process(
+                holder.pid,
+                timeout=3.0,
+                holder_info=exc.holder_info,
+                expected_create_time=holder.create_time,
+            )
             if terminated:
                 deadline = time.monotonic() + 1.5
                 while time.monotonic() < deadline:
@@ -1837,10 +1866,19 @@ def launch_workbench(
         return app.exec()
     finally:
         win_obj = locals().get("win")
-        if win_term_lock := getattr(win_obj, "_wh6_terminal_lock", None):
-            win_term_lock.release()
-        if wh6_terminal_lock is not None:
-            wh6_terminal_lock.release()
-        if win_state_lock := getattr(win_obj, "_instance_lock", None):
-            win_state_lock.release()
-        instance_lock.release()
+        keep_locks = bool(
+            win_obj is not None
+            and (
+                getattr(win_obj, "_keep_locks_until_exit", False)
+                or getattr(win_obj, "_force_closing", False)
+                or win_obj._engine_ctrl.has_active_threads()
+            )
+        )
+        if not keep_locks:
+            if win_term_lock := getattr(win_obj, "_wh6_terminal_lock", None):
+                win_term_lock.release()
+            if wh6_terminal_lock is not None:
+                wh6_terminal_lock.release()
+            if win_state_lock := getattr(win_obj, "_instance_lock", None):
+                win_state_lock.release()
+            instance_lock.release()

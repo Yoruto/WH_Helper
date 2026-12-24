@@ -235,23 +235,116 @@ class HolderProcessStatus:
     is_wh_helper: bool
     visible_hwnd: int | None = None
     window_title: str = ""
+    create_time: float | None = None
 
 
-_WH_HELPER_CMD_MARKERS = (
-    "wh_helper",
-    "run_wh6_workbench",
-    "launch_green",
-    "workbench",
+_WH_HELPER_SCRIPT_NAMES = frozenset(
+    {
+        "run_wh6_workbench.py",
+        "launch_green.py",
+    }
 )
+_PYTHON_VALUE_OPTIONS = frozenset({"-X", "-W", "-Q", "--check-hash-based-pycs"})
+
+
+def _basename_lower(path_or_name: str) -> str:
+    """Return lowercase basename handling both Windows and POSIX separators."""
+    text = path_or_name.strip().replace("\\", "/")
+    if "/" in text:
+        text = text.rsplit("/", 1)[-1]
+    return text.lower()
+
+
+def _is_python_exe_name(name: str) -> bool:
+    base = _basename_lower(name)
+    if base.endswith(".exe"):
+        base = base[:-4]
+    if base in {"python", "pythonw", "python3", "pythonw3"}:
+        return True
+    for prefix in ("pythonw3", "python3"):
+        if base.startswith(prefix):
+            suffix = base[len(prefix) :]
+            if suffix.startswith("."):
+                suffix = suffix[1:]
+            return suffix.replace(".", "").isdigit() and bool(suffix)
+    return False
+
+
+def _is_wh_helper_exe_name(name: str) -> bool:
+    base = _basename_lower(name)
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base == "wh_helper"
 
 
 def _is_wh_helper_process_info(name: str, cmdline: list[str]) -> bool:
-    haystack = " ".join([name, *cmdline]).lower()
-    if "wh_helper" in haystack or "run_wh6_workbench" in haystack or "launch_green" in haystack:
+    if _is_wh_helper_exe_name(name):
         return True
-    if "python" in name.lower() and any(m in haystack for m in _WH_HELPER_CMD_MARKERS):
+    if cmdline and _is_wh_helper_exe_name(cmdline[0]):
         return True
+    if not (_is_python_exe_name(name) or (cmdline and _is_python_exe_name(cmdline[0]))):
+        return False
+    idx = 1
+    while idx < len(cmdline):
+        arg = cmdline[idx]
+        if not arg:
+            idx += 1
+            continue
+        if arg == "--":
+            idx += 1
+            break
+        if arg == "-m":
+            if idx + 1 >= len(cmdline):
+                return False
+            mod = cmdline[idx + 1].strip()
+            return mod == "workbench" or mod.startswith("workbench.")
+        if arg == "-c" or arg.startswith("-c"):
+            return False
+        if arg in _PYTHON_VALUE_OPTIONS:
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        return _basename_lower(arg) in _WH_HELPER_SCRIPT_NAMES
+    if idx < len(cmdline):
+        return _basename_lower(cmdline[idx]) in _WH_HELPER_SCRIPT_NAMES
     return False
+
+
+def _parse_holder_started_at_ts(holder_info: dict[str, Any] | None) -> float | None:
+    if not isinstance(holder_info, dict):
+        return None
+    raw = holder_info.get("started_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_BEIJING)
+    return dt.timestamp()
+
+
+def _configure_user32_window_api(user32: Any, enum_proc_type: Any | None = None) -> None:
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    if enum_proc_type is not None:
+        user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
 
 
 def _find_visible_window_for_pid(pid: int) -> tuple[int | None, str]:
@@ -265,6 +358,7 @@ def _find_visible_window_for_pid(pid: int) -> tuple[int | None, str]:
 
     found: list[tuple[int, str]] = []
     enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _configure_user32_window_api(user32, enum_proc_type)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         try:
@@ -318,6 +412,14 @@ def inspect_holder_process(holder_info: dict[str, Any] | None) -> HolderProcessS
         proc = psutil.Process(pid)
         if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
             return HolderProcessStatus(pid=pid, alive=False, is_wh_helper=False)
+        try:
+            create_time: float | None = float(proc.create_time())
+        except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+            create_time = None
+        started_ts = _parse_holder_started_at_ts(holder_info)
+        if started_ts is not None and create_time is not None and create_time > started_ts + 5.0:
+            # PID was recycled after the lock metadata was written.
+            return HolderProcessStatus(pid=pid, alive=False, is_wh_helper=False, create_time=create_time)
         name = proc.name() or ""
         try:
             cmdline = proc.cmdline() or []
@@ -328,7 +430,7 @@ def inspect_holder_process(holder_info: dict[str, Any] | None) -> HolderProcessS
 
     is_wh = _is_wh_helper_process_info(name, cmdline)
     if not is_wh:
-        return HolderProcessStatus(pid=pid, alive=True, is_wh_helper=False)
+        return HolderProcessStatus(pid=pid, alive=True, is_wh_helper=False, create_time=create_time)
 
     hwnd, title = _find_visible_window_for_pid(pid)
     return HolderProcessStatus(
@@ -337,6 +439,7 @@ def inspect_holder_process(holder_info: dict[str, Any] | None) -> HolderProcessS
         is_wh_helper=True,
         visible_hwnd=hwnd,
         window_title=title,
+        create_time=create_time,
     )
 
 
@@ -346,6 +449,7 @@ def activate_holder_window(hwnd: int) -> bool:
         return False
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _configure_user32_window_api(user32)
         sw_restore = 9
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, sw_restore)
@@ -354,11 +458,22 @@ def activate_holder_window(hwnd: int) -> bool:
         return False
 
 
-def terminate_stale_holder_process(pid: int, *, timeout: float = 3.0) -> bool:
+def terminate_stale_holder_process(
+    pid: int,
+    *,
+    timeout: float = 3.0,
+    holder_info: dict[str, Any] | None = None,
+    expected_create_time: float | None = None,
+) -> bool:
     """Terminate a verified headless/zombie WH_Helper process (and its children) so locks are released."""
-    status = inspect_holder_process({"pid": pid})
+    info = dict(holder_info) if isinstance(holder_info, dict) else {"pid": pid}
+    info["pid"] = pid
+    status = inspect_holder_process(info)
     if not (status.alive and status.is_wh_helper and status.visible_hwnd is None):
         return False
+    if expected_create_time is not None and status.create_time is not None:
+        if abs(status.create_time - expected_create_time) > 0.5:
+            return False
     try:
         import psutil
     except ImportError:
@@ -366,9 +481,21 @@ def terminate_stale_holder_process(pid: int, *, timeout: float = 3.0) -> bool:
 
     try:
         proc = psutil.Process(pid)
-        children = proc.children(recursive=True)
-    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        actual_ct = float(proc.create_time())
+        verified_ct = expected_create_time if expected_create_time is not None else status.create_time
+        if verified_ct is not None and abs(actual_ct - verified_ct) > 0.5:
+            return False
+    except psutil.NoSuchProcess:
         return True
+    except (psutil.AccessDenied, OSError):
+        return False
+
+    try:
+        children = proc.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.AccessDenied, OSError):
+        children = []
 
     targets = [*children, proc]
     for target in targets:
@@ -394,10 +521,15 @@ def arm_process_exit_watchdog(exit_code: int, *, timeout_seconds: float = 3.0) -
     import threading
 
     def _force_exit() -> None:
-        try:
-            logging.shutdown()
-        except Exception:
-            pass
+        def _flush_logs() -> None:
+            try:
+                logging.shutdown()
+            except Exception:
+                pass
+
+        flusher = threading.Thread(target=_flush_logs, name="wh-helper-log-flush", daemon=True)
+        flusher.start()
+        flusher.join(timeout=0.5)
         os._exit(int(exit_code))
 
     timer = threading.Timer(max(0.2, float(timeout_seconds)), _force_exit)
