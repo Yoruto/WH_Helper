@@ -204,13 +204,18 @@ def main(argv: list[str] | None = None) -> int:
                 app.processEvents()
             return 0
 
-        return launch_workbench(
+        code = launch_workbench(
             config_path=parsed.config,
             symbols_path=parsed.symbols,
             bridge_name=parsed.bridge,
             pid=parsed.pid,
             auto_start=parsed.auto_start,
         )
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            from contracts import arm_process_exit_watchdog
+
+            arm_process_exit_watchdog(code, timeout_seconds=3.0)
+        return code
     except Exception as exc:
         err_msg = f"[WH_Helper ERROR] {type(exc).__name__}: {exc}"
         try:

@@ -224,3 +224,184 @@ class InstanceLock:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
+
+
+@dataclass(frozen=True)
+class HolderProcessStatus:
+    """Inspection result for the process currently holding an InstanceLock."""
+
+    pid: int | None
+    alive: bool
+    is_wh_helper: bool
+    visible_hwnd: int | None = None
+    window_title: str = ""
+
+
+_WH_HELPER_CMD_MARKERS = (
+    "wh_helper",
+    "run_wh6_workbench",
+    "launch_green",
+    "workbench",
+)
+
+
+def _is_wh_helper_process_info(name: str, cmdline: list[str]) -> bool:
+    haystack = " ".join([name, *cmdline]).lower()
+    if "wh_helper" in haystack or "run_wh6_workbench" in haystack or "launch_green" in haystack:
+        return True
+    if "python" in name.lower() and any(m in haystack for m in _WH_HELPER_CMD_MARKERS):
+        return True
+    return False
+
+
+def _find_visible_window_for_pid(pid: int) -> tuple[int | None, str]:
+    """Return (hwnd, title) of a visible top-level window owned by ``pid`` on Windows."""
+    if os.name != "nt" or pid <= 0:
+        return None, ""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+    except Exception:
+        return None, ""
+
+    found: list[tuple[int, str]] = []
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            owner_pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
+            if int(owner_pid.value) != pid:
+                return True
+            length = int(user32.GetWindowTextLengthW(hwnd))
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if title:
+                found.append((int(hwnd), title))
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(enum_proc_type(_callback), 0)
+    except Exception:
+        return None, ""
+
+    for hwnd, title in found:
+        if "wh_helper" in title.lower():
+            return hwnd, title
+    return found[0] if found else (None, "")
+
+
+def inspect_holder_process(holder_info: dict[str, Any] | None) -> HolderProcessStatus:
+    """Inspect whether the lock holder PID is alive, belongs to WH_Helper, and has a visible window."""
+    if not isinstance(holder_info, dict):
+        return HolderProcessStatus(pid=None, alive=False, is_wh_helper=False)
+    raw_pid = holder_info.get("pid")
+    try:
+        pid = int(raw_pid) if raw_pid is not None else None
+    except (TypeError, ValueError):
+        pid = None
+    if pid is None or pid <= 0 or pid == os.getpid():
+        return HolderProcessStatus(pid=pid, alive=False, is_wh_helper=False)
+
+    try:
+        import psutil
+    except ImportError:
+        return HolderProcessStatus(pid=pid, alive=False, is_wh_helper=False)
+
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return HolderProcessStatus(pid=pid, alive=False, is_wh_helper=False)
+        name = proc.name() or ""
+        try:
+            cmdline = proc.cmdline() or []
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            cmdline = []
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return HolderProcessStatus(pid=pid, alive=False, is_wh_helper=False)
+
+    is_wh = _is_wh_helper_process_info(name, cmdline)
+    if not is_wh:
+        return HolderProcessStatus(pid=pid, alive=True, is_wh_helper=False)
+
+    hwnd, title = _find_visible_window_for_pid(pid)
+    return HolderProcessStatus(
+        pid=pid,
+        alive=True,
+        is_wh_helper=True,
+        visible_hwnd=hwnd,
+        window_title=title,
+    )
+
+
+def activate_holder_window(hwnd: int) -> bool:
+    """Restore (if minimized) and bring an existing WH_Helper window to the foreground on Windows."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        sw_restore = 9
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, sw_restore)
+        return bool(user32.SetForegroundWindow(hwnd))
+    except Exception:
+        return False
+
+
+def terminate_stale_holder_process(pid: int, *, timeout: float = 3.0) -> bool:
+    """Terminate a verified headless/zombie WH_Helper process (and its children) so locks are released."""
+    status = inspect_holder_process({"pid": pid})
+    if not (status.alive and status.is_wh_helper and status.visible_hwnd is None):
+        return False
+    try:
+        import psutil
+    except ImportError:
+        return False
+
+    try:
+        proc = psutil.Process(pid)
+        children = proc.children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return True
+
+    targets = [*children, proc]
+    for target in targets:
+        try:
+            target.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+
+    _, alive = psutil.wait_procs(targets, timeout=max(0.2, float(timeout) * 0.6))
+    for target in alive:
+        try:
+            target.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+    if alive:
+        _, alive = psutil.wait_procs(alive, timeout=max(0.2, float(timeout) * 0.4))
+    return all(t.pid != pid for t in alive)
+
+
+def arm_process_exit_watchdog(exit_code: int, *, timeout_seconds: float = 3.0) -> Any:
+    """Arm a daemon watchdog that forces ``os._exit`` if Python/Qt/COM teardown hangs after shutdown."""
+    import logging
+    import threading
+
+    def _force_exit() -> None:
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
+        os._exit(int(exit_code))
+
+    timer = threading.Timer(max(0.2, float(timeout_seconds)), _force_exit)
+    timer.daemon = True
+    timer.name = "wh-helper-exit-watchdog"
+    timer.start()
+    return timer

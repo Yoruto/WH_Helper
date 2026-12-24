@@ -271,11 +271,15 @@ class WorkbenchEngineController(QObject):
         self.close_worker_wait_ms: int = 5000
         self.close_bridge_retry_interval_ms: int = 250
         self.close_bridge_max_retries: int = 8
+        self.close_deferred_timeout_ms: int = 8000
         self._close_bridge_retries: int = 0
         self._closing_bridge: TradingBridge | None = None
         self._deferred_close_connected: set[int] = set()
         self._close_retry_timer = QTimer(self)
         self._close_retry_timer.timeout.connect(self._on_bridge_disconnect_retry)
+        self._deferred_close_timeout_timer = QTimer(self)
+        self._deferred_close_timeout_timer.setSingleShot(True)
+        self._deferred_close_timeout_timer.timeout.connect(self._on_deferred_close_timeout)
 
     def is_running(self) -> bool:
         return self.engine_worker is not None and self.engine_worker.isRunning()
@@ -425,6 +429,32 @@ class WorkbenchEngineController(QObject):
         worker.start()
         return True
 
+    def _stop_deferred_close_timeout_timer(self) -> None:
+        timer = getattr(self, "_deferred_close_timeout_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _on_deferred_close_timeout(self) -> None:
+        """Emit deferred_close_failed when a blocked QThread never exits within the bounded window."""
+        if not self.closing_pending:
+            return
+        acct_running = self.account_worker is not None and self.account_worker.isRunning()
+        worker_running = self.engine_worker is not None and self.engine_worker.isRunning()
+        if not acct_running and not worker_running:
+            self._on_pending_close_thread_finished()
+            return
+        pending_parts: list[str] = []
+        if acct_running:
+            pending_parts.append("账户刷新线程")
+        if worker_running:
+            pending_parts.append("策略引擎线程")
+        msg = (
+            f"[ERROR] 延迟退出超时，以下后台线程仍阻塞 ({', '.join(pending_parts)})；"
+            "可能是 WH6 终端或 COM 接口无响应，您可以选择强制退出或继续等待"
+        )
+        self.log_line.emit(msg)
+        self.deferred_close_failed.emit(msg)
+
     def _on_pending_close_thread_finished(self) -> None:
         if not self.closing_pending:
             return
@@ -432,6 +462,7 @@ class WorkbenchEngineController(QObject):
         worker_running = self.engine_worker is not None and self.engine_worker.isRunning()
         if not acct_running and not worker_running:
             self._close_retry_timer.stop()
+            self._stop_deferred_close_timeout_timer()
             self.deferred_close_ready.emit()
 
     def _on_bridge_disconnect_retry(self) -> None:
@@ -447,6 +478,7 @@ class WorkbenchEngineController(QObject):
             disc_res = False
         if disc_res is not False:
             self._close_retry_timer.stop()
+            self._stop_deferred_close_timeout_timer()
             self._closing_bridge = None
             self._close_bridge_retries = 0
             self.deferred_close_ready.emit()
@@ -481,6 +513,7 @@ class WorkbenchEngineController(QObject):
         self._active_bridge = None
         self._set_bridge_auto_relaunch(bridge, False)
         self._close_retry_timer.stop()
+        self._stop_deferred_close_timeout_timer()
 
         # Connect deferred-close handlers BEFORE wait() to eliminate TOCTOU lost-signal races
         # when one worker exits while waiting on the other.
@@ -537,6 +570,11 @@ class WorkbenchEngineController(QObject):
         if not worker_stopped:
             pending_parts.append("策略引擎线程")
             self._connect_deferred_close(self.engine_worker)
+        if not account_stopped or not worker_stopped:
+            timeout_timer = getattr(self, "_deferred_close_timeout_timer", None)
+            if timeout_timer is not None:
+                timeout_ms = max(50, int(getattr(self, "close_deferred_timeout_ms", 8000)))
+                timeout_timer.start(timeout_ms)
         if account_stopped and worker_stopped and not bridge_stopped:
             pending_parts.append("Bridge/Watchdog")
             # R06-a (AUD-06): All QThreads already exited so no finished signal will fire;

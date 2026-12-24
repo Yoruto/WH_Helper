@@ -2,11 +2,16 @@
 
 from contracts.bridge import BridgeError, LaunchableBridge, TradingBridge, WatchlistBridge
 from contracts.instance_lock import (
+    HolderProcessStatus,
     InstanceAlreadyRunningError,
     InstanceLock,
     LockIdentity,
+    activate_holder_window,
+    arm_process_exit_watchdog,
     build_lock_identity,
     build_wh6_terminal_lock_identity,
+    inspect_holder_process,
+    terminate_stale_holder_process,
 )
 from contracts.instruments import (
     CHINA_FUTURES_HOLIDAYS_BY_YEAR,
@@ -76,6 +81,7 @@ __all__ = [
     "BridgeError",
     "BridgeStatus",
     "ExecutionResult",
+    "HolderProcessStatus",
     "InstanceAlreadyRunningError",
     "InstanceLock",
     "LaunchableBridge",
@@ -97,7 +103,9 @@ __all__ = [
     "TradingBridge",
     "WatchlistBridge",
     "WatchlistSyncResult",
+    "activate_holder_window",
     "app_root",
+    "arm_process_exit_watchdog",
     "bundle_root",
     "build_lock_identity",
     "build_wh6_terminal_lock_identity",
@@ -106,6 +114,7 @@ __all__ = [
     "default_config_path",
     "estimate_contract_expiry_date",
     "infer_log_level_from_message",
+    "inspect_holder_process",
     "is_frozen",
     "is_terminal_order_status",
     "load_app_config",
@@ -118,6 +127,7 @@ __all__ = [
     "save_runtime_config",
     "save_symbols_config",
     "save_trade_config",
+    "terminate_stale_holder_process",
     "save_wh6_local_exe_path",
     "summarize_broker_trade_pnl",
     "validate_iso_expiry_date",

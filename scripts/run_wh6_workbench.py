@@ -24,13 +24,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pid", type=int, default=None, help="WH6 模拟版进程 PID")
     parser.add_argument("--auto-start", action="store_true", help="启动工作台后自动检测账户并启动策略引擎")
     args = parser.parse_args(argv)
-    return launch_workbench(
+    code = launch_workbench(
         config_path=args.config,
         symbols_path=args.symbols,
         bridge_name=args.bridge,
         pid=args.pid,
         auto_start=args.auto_start,
     )
+    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        from contracts import arm_process_exit_watchdog
+
+        arm_process_exit_watchdog(code, timeout_seconds=3.0)
+    return code
 
 
 if __name__ == "__main__":

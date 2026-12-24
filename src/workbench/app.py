@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 from PySide6.QtCore import QTimer, Qt, Signal
@@ -33,11 +34,15 @@ from contracts import (
     MarketFeed,
     TradingBridge,
     WatchlistSyncResult,
+    activate_holder_window,
+    arm_process_exit_watchdog,
     build_wh6_terminal_lock_identity,
     configure_runtime_logging,
     infer_log_level_from_message,
+    inspect_holder_process,
     load_build_info,
     resolve_app_path,
+    terminate_stale_holder_process,
 )
 from strategy_core.runtime import resolve_contract_id
 from strategy_core.scheduling import TradingCalendar, resolve_session_window
@@ -195,7 +200,9 @@ class StrategyWorkbench(QMainWindow):
 
         build_info = load_build_info()
         ver_tag = f"v{build_info['version']}"
-        self.setWindowTitle(f"WH_Helper 策略工作台 (DSV {ver_tag})")
+        self._force_closing: bool = False
+        self._base_window_title = f"WH_Helper 策略工作台 (DSV {ver_tag})"
+        self.setWindowTitle(self._base_window_title)
         resolved_bridge_name = (
             self._bridge.get_status().bridge_name
             if self._custom_bridge
@@ -1399,8 +1406,22 @@ class StrategyWorkbench(QMainWindow):
 
     def _on_deferred_close_failed(self, message: str) -> None:
         self._record_important_event("系统", message)
-        if self._is_interactive_ui(None):
-            QMessageBox.warning(self, "延迟退出仍受阻", message)
+        if not self._is_interactive_ui(None):
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("延迟退出仍受阻")
+        extra = (
+            "\n\n若确认当前没有在途报单风险，可点击“强制退出”立即结束工作台进程并释放锁。"
+            if self._engine_ctrl.is_running()
+            else "\n\n当前策略引擎已停止，可点击“强制退出”立即结束工作台进程并释放锁。"
+        )
+        box.setText(f"{message}{extra}")
+        btn_force = box.addButton("强制退出", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("继续等待", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_force:
+            self.force_close()
 
     def _on_engine_bridge_error(self, message: str) -> None:
         self._record_important_event("系统", f"Bridge 异常暂停/不可用: {message}", event_type="bridge_error")
@@ -1630,15 +1651,127 @@ class StrategyWorkbench(QMainWindow):
         if res.ok:
             self.refresh_account_snapshot()
 
+    def _release_instance_locks(self) -> None:
+        """Idempotently release OS single-instance locks owned by this window."""
+        if self._wh6_terminal_lock is not None:
+            try:
+                self._wh6_terminal_lock.release()
+            except Exception:
+                pass
+        if self._instance_lock is not None:
+            try:
+                self._instance_lock.release()
+            except Exception:
+                pass
+
+    def force_close(self) -> None:
+        """Force-close the workbench when background threads/COM remain blocked past shutdown timeout."""
+        self._force_closing = True
+        self._engine_ctrl.closing_pending = True
+        self._refresh_timer.stop()
+        self._clock_timer.stop()
+        self._release_instance_locks()
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            arm_process_exit_watchdog(0, timeout_seconds=1.5)
+        self.close()
+
     def closeEvent(self, event) -> None:
         self._refresh_timer.stop()
         self._clock_timer.stop()
+        if self._force_closing:
+            self._release_instance_locks()
+            super().closeEvent(event)
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.quit()
+            return
         res = self._engine_ctrl.request_shutdown(self._bridge)
         if res.completed:
+            self._release_instance_locks()
             super().closeEvent(event)
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.quit()
             return
+        self.setWindowTitle(f"{self._base_window_title} [正在安全退出…]")
         self.append_log(res.message)
         event.ignore()
+
+
+def _acquire_workbench_locks(
+    instance_lock: InstanceLock,
+    wh6_terminal_lock: InstanceLock | None,
+) -> None:
+    try:
+        instance_lock.acquire()
+        if wh6_terminal_lock is not None:
+            wh6_terminal_lock.acquire()
+    except InstanceAlreadyRunningError:
+        if wh6_terminal_lock is not None:
+            wh6_terminal_lock.release()
+        instance_lock.release()
+        raise
+
+
+def _handle_instance_lock_conflict(
+    exc: InstanceAlreadyRunningError,
+    instance_lock: InstanceLock,
+    wh6_terminal_lock: InstanceLock | None,
+) -> bool:
+    """Handle single-instance lock contention. Returns True if stale zombie was cleaned and lock re-acquired."""
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        if sys.stderr is not None:
+            print(f"[WH_Helper] {exc}", file=sys.stderr, flush=True)
+        return False
+
+    holder = inspect_holder_process(exc.holder_info)
+    if holder.alive and holder.is_wh_helper and holder.visible_hwnd:
+        activate_holder_window(holder.visible_hwnd)
+        QMessageBox.information(
+            None,
+            "WH_Helper 已在运行",
+            f"{exc}\n\n已为您切换至当前正在运行的工作台窗口。",
+        )
+        return False
+
+    if holder.alive and holder.is_wh_helper and holder.visible_hwnd is None and holder.pid is not None:
+        box = QMessageBox()
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("检测到上次关闭残留的后台进程")
+        box.setText(
+            f"{exc}\n\n"
+            f"系统检测到残留的 WH_Helper 后台进程 (PID={holder.pid}) 当前无可见窗口，"
+            "通常是上次关闭时后台资源阻塞未完全退出导致。\n\n"
+            "是否结束该残留进程并立即重新启动工作台？"
+        )
+        btn_kill = box.addButton("结束残留进程并启动", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_kill)
+        box.exec()
+        if box.clickedButton() is btn_kill:
+            terminated = terminate_stale_holder_process(holder.pid, timeout=3.0)
+            if terminated:
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    try:
+                        _acquire_workbench_locks(instance_lock, wh6_terminal_lock)
+                        return True
+                    except InstanceAlreadyRunningError:
+                        time.sleep(0.1)
+            QMessageBox.warning(
+                None,
+                "清理残留进程失败",
+                f"未能自动结束残留进程 (PID={holder.pid}) 或释放进程锁。\n"
+                "请在任务管理器中结束残留的 WH_Helper / pythonw.exe 进程后重试。",
+            )
+        return False
+
+    QMessageBox.warning(
+        None,
+        "WH_Helper 已在运行",
+        f"{exc}\n\n为防止双开争抢同一 WH6 终端或状态文件，本次启动已取消。",
+    )
+    return False
 
 
 def launch_workbench(
@@ -1673,23 +1806,10 @@ def launch_workbench(
         else None
     )
     try:
-        instance_lock.acquire()
-        if wh6_terminal_lock is not None:
-            wh6_terminal_lock.acquire()
+        _acquire_workbench_locks(instance_lock, wh6_terminal_lock)
     except InstanceAlreadyRunningError as exc:
-        if wh6_terminal_lock is not None:
-            wh6_terminal_lock.release()
-        instance_lock.release()
-        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-            if sys.stderr is not None:
-                print(f"[WH_Helper] {exc}", file=sys.stderr, flush=True)
-        else:
-            QMessageBox.warning(
-                None,
-                "WH_Helper 已在运行",
-                f"{exc}\n\n为防止双开争抢同一 WH6 终端或状态文件，本次启动已取消。",
-            )
-        return 3
+        if not _handle_instance_lock_conflict(exc, instance_lock, wh6_terminal_lock):
+            return 3
 
     try:
         win = StrategyWorkbench(
