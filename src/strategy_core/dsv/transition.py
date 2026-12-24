@@ -191,20 +191,74 @@ def _morning_gap_check(state, frame, market, local_start, direction, theory, ope
     return None
 
 
-def _quote_age_block_reason(tick, frame, market, settings) -> str | None:
-    """Return QUOTE_FUTURE_TIME or QUOTE_AGE when a quote timestamp is unacceptable."""
-    raw_time = tick.get("native_time")
-    if not raw_time:
+def evaluate_quote_age_reason(
+    native_time_raw: str | None,
+    *,
+    now_dt: datetime,
+    settings,
+) -> str | None:
+    """Return QUOTE_SOURCE_TIME_MISSING, QUOTE_FUTURE_TIME, or QUOTE_AGE when unacceptable."""
+    if not native_time_raw:
         return "QUOTE_SOURCE_TIME_MISSING"
-    native_time = datetime.fromisoformat(raw_time).replace(microsecond=0)
-    delta_sec = (_clock(frame, market, "quote_age") - native_time).total_seconds()
+    try:
+        native_time = datetime.fromisoformat(native_time_raw).replace(microsecond=0)
+    except ValueError:
+        return "QUOTE_SOURCE_TIME_MISSING"
+    delta_sec = (now_dt - native_time).total_seconds()
     future_skew = float(settings.get("max_quote_future_seconds", 5.0))
     if future_skew >= 0 and delta_sec < -future_skew:
         return "QUOTE_FUTURE_TIME"
-    age_limit = float(settings["max_quote_age_seconds"])
+    age_limit = float(settings.get("max_quote_age_seconds") or 0.0)
     if age_limit > 0 and delta_sec > age_limit:
         return "QUOTE_AGE"
     return None
+
+
+def evaluate_entry_timing_window(
+    now_dt: datetime,
+    *,
+    session_open: str | None,
+    entry_close: str | None,
+    is_opening_session: bool,
+    settings,
+    is_continuation: bool = False,
+    opening_now: datetime | None = None,
+    entry_close_now: datetime | None = None,
+) -> str | None:
+    """Pure read-only entry timing gate shared by decision evaluation and final execution check."""
+    if settings.get("no_open_after_open") and is_opening_session and session_open:
+        wait_sec = float(settings.get("no_open_after_open_minutes", 5) or 0) * 60.0
+        if wait_sec > 0:
+            try:
+                open_dt = datetime.fromisoformat(session_open)
+                elapsed = ((opening_now or now_dt) - open_dt).total_seconds()
+                if is_continuation:
+                    if not settings.get("continuation_ignore_no_open") and 0 <= elapsed < wait_sec:
+                        return "OPENING_WAIT"
+                elif 0 <= elapsed <= wait_sec:
+                    return "OPENING_WAIT"
+            except ValueError:
+                pass
+    if not is_continuation and entry_close:
+        no_open_before_sec = float(settings.get("no_open_before_close_minutes", 10) or 0) * 60.0
+        if no_open_before_sec >= 0:
+            try:
+                close_dt = datetime.fromisoformat(entry_close)
+                remaining = (close_dt - (entry_close_now or now_dt)).total_seconds()
+                if 0 <= remaining <= no_open_before_sec:
+                    return "CLOSE_ENTRY_WINDOW"
+            except ValueError:
+                pass
+    return None
+
+
+def _quote_age_block_reason(tick, frame, market, settings) -> str | None:
+    """Return QUOTE_FUTURE_TIME or QUOTE_AGE when a quote timestamp is unacceptable."""
+    return evaluate_quote_age_reason(
+        tick.get("native_time"),
+        now_dt=_clock(frame, market, "quote_age"),
+        settings=settings,
+    )
 
 
 def _resolve_expiry_gate(state, market, settings) -> tuple[dict[str, int], int | None, bool]:
@@ -345,16 +399,18 @@ def ordinary_entry(state, frame, market, spec, settings, *, active_symbols, open
     decision_time = _clock(frame, market, "session")
     if not local_start <= decision_time < local_end:
         return {"reason": "OUTSIDE_SESSION"}
-    opening_session = market["opening_session"]
-    elapsed_open = (_clock(frame, market, "opening") - local_start).total_seconds()
-    wait = float(settings["no_open_after_open_minutes"]) * 60
-    if settings["no_open_after_open"] and opening_session and wait > 0 and 0 <= elapsed_open <= wait:
-        return {"reason": "OPENING_WAIT"}
-    entry_close = market.get("entry_close")
-    if entry_close is not None:
-        remaining = (datetime.fromisoformat(entry_close) - _clock(frame, market, "entry_close")).total_seconds()
-        if 0 <= remaining <= float(settings["no_open_before_close_minutes"]) * 60:
-            return {"reason": "CLOSE_ENTRY_WINDOW"}
+    timing_block = evaluate_entry_timing_window(
+        decision_time,
+        session_open=market["session_open"],
+        entry_close=market.get("entry_close"),
+        is_opening_session=bool(market["opening_session"]),
+        settings=settings,
+        is_continuation=False,
+        opening_now=_clock(frame, market, "opening"),
+        entry_close_now=_clock(frame, market, "entry_close"),
+    )
+    if timing_block is not None:
+        return {"reason": timing_block}
     age_block = _quote_age_block_reason(tick, frame, market, settings)
     if age_block is not None:
         return {"reason": age_block}

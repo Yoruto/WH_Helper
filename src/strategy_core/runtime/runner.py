@@ -32,7 +32,14 @@ from contracts import (
 )
 from strategy_core.domain.values import decimal_text
 from strategy_core.dsv.entry_rules import geometry_limit, trigger_prices
-from strategy_core.dsv.transition import continuation_entry, ordinary_entry, price_value, protect
+from strategy_core.dsv.transition import (
+    continuation_entry,
+    evaluate_entry_timing_window,
+    evaluate_quote_age_reason,
+    ordinary_entry,
+    price_value,
+    protect,
+)
 from strategy_core.errors import TraderError
 from strategy_core.execution.order_risk import (
     CANCEL_RETRY_INTERVAL_SECONDS,
@@ -569,6 +576,7 @@ def run_once(
         *,
         entry_target: dict[str, Any] | None = None,
         is_continuation: bool = False,
+        quote_native_time: str | None = None,
     ) -> Callable[[], tuple[bool, str]] | None:
         if eff_check_execution_allowed is None and clock is None:
             return None
@@ -605,19 +613,24 @@ def run_once(
                 if action == "OPEN":
                     if cur_sess.from_calendar and cur_sess.calendar_status != "COMPLETE":
                         return False, "CALENDAR_COVERAGE_UNKNOWN"
-                    if eff_settings.get("no_open_after_open") and cur_sess.is_opening_session:
-                        wait_sec = float(eff_settings.get("no_open_after_open_minutes", 5) or 0) * 60.0
-                        if wait_sec > 0 and cur_sess.session_open:
-                            try:
-                                open_dt = datetime.fromisoformat(cur_sess.session_open)
-                                elapsed = (now_dt - open_dt).total_seconds()
-                                if is_continuation:
-                                    if not eff_settings.get("continuation_ignore_no_open") and 0 <= elapsed < wait_sec:
-                                        return False, "OPENING_WAIT"
-                                elif 0 <= elapsed <= wait_sec:
-                                    return False, "OPENING_WAIT"
-                            except ValueError:
-                                pass
+                    timing_block = evaluate_entry_timing_window(
+                        now_dt,
+                        session_open=cur_sess.session_open,
+                        entry_close=market.get("entry_close") or cur_sess.session_close,
+                        is_opening_session=cur_sess.is_opening_session,
+                        settings=eff_settings,
+                        is_continuation=is_continuation,
+                    )
+                    if timing_block is not None:
+                        return False, timing_block
+                    if quote_native_time is not None:
+                        age_block = evaluate_quote_age_reason(
+                            quote_native_time,
+                            now_dt=now_dt,
+                            settings=eff_settings,
+                        )
+                        if age_block is not None:
+                            return False, age_block
                     if isinstance(entry_target, dict):
                         t_mode = str(entry_target.get("mode") or "ACTIVE").upper()
                         ctx_at = entry_target.get("context_at")
@@ -1804,6 +1817,7 @@ def run_once(
             "OPEN",
             entry_target=target,
             is_continuation=(decision.get("reason") == "CONTINUATION_ENTRY"),
+            quote_native_time=tick.get("native_time"),
         )
         if entry_exec_check is not None:
             allowed, deny_reason = entry_exec_check()
