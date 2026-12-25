@@ -542,6 +542,11 @@ class WH6Bridge:
             )
         self._recovery.reset_pause()
 
+    def reset_launch_exhaustion(self) -> None:
+        """Allow an explicit operator launch click to clear prior automatic launch exhaustion."""
+        with self._ui_lock:
+            self._recovery.reset_launch_exhaustion()
+
     def get_watchdog_status(self) -> dict[str, Any]:
         st = self._recovery.state
         return {

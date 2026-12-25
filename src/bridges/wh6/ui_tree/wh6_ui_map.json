@@ -111,6 +111,13 @@
       "dismiss_buttons": ["关闭", "取消", "我知道了", "跳过"]
     },
     {
+      "name": "safe_disclaimer_privacy",
+      "category": "SAFE_DISMISS",
+      "title_keywords": ["免责声明及隐私政策"],
+      "body_keywords": [],
+      "dismiss_buttons": ["确定", "关闭"]
+    },
+    {
       "name": "safe_cancel_already_terminal",
       "category": "SAFE_DISMISS",
       "title_keywords": [],

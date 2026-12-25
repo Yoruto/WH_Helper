@@ -144,13 +144,51 @@ def collect_dialogs(
     return dialogs
 
 
+_CONSENT_CHECKBOX_LABELS = ("我已知晓并同意，不再提示", "我已知晓并同意,不再提示", "我已知晓并同意")
+
+
+def _check_consent_checkbox_if_needed(obs: DialogObservation, btn_hwnd: int) -> None:
+    """Tick WH6 disclaimer consent checkbox when the target button (e.g. '确定') is initially disabled."""
+    if win32gui.IsWindowEnabled(btn_hwnd):
+        return
+    checkbox_hwnd: int | None = None
+    for label in _CONSENT_CHECKBOX_LABELS:
+        cand = obs.buttons.get(label)
+        if cand is not None and win32gui.IsWindow(cand):
+            checkbox_hwnd = cand
+            break
+    if checkbox_hwnd is None:
+        for lbl, cand in obs.buttons.items():
+            if "我已知晓并同意" in lbl and win32gui.IsWindow(cand):
+                checkbox_hwnd = cand
+                break
+    if checkbox_hwnd is None:
+        return
+    try:
+        checked = win32gui.SendMessage(checkbox_hwnd, win32con.BM_GETCHECK, 0, 0)
+        if checked != win32con.BST_CHECKED:
+            win32gui.PostMessage(checkbox_hwnd, win32con.BM_CLICK, 0, 0)
+            wait_until = time.monotonic() + 0.4
+            while time.monotonic() < wait_until:
+                if win32gui.IsWindowEnabled(btn_hwnd):
+                    break
+                time.sleep(0.03)
+    except win32gui.error:
+        pass
+
+
 def dismiss_dialog(obs: DialogObservation, button_name: str | None) -> bool:
     """Safely dismiss a popup dialog by clicking its matched button or sending Esc/WM_CLOSE."""
     if not win32gui.IsWindow(obs.hwnd) or not win32gui.IsWindowVisible(obs.hwnd):
         return True
     btn_hwnd = obs.buttons.get(button_name) if button_name else None
     if btn_hwnd is not None and win32gui.IsWindow(btn_hwnd):
-        win32gui.PostMessage(btn_hwnd, win32con.BM_CLICK, 0, 0)
+        if "免责声明" in obs.title:
+            _check_consent_checkbox_if_needed(obs, btn_hwnd)
+        if win32gui.IsWindowEnabled(btn_hwnd):
+            win32gui.PostMessage(btn_hwnd, win32con.BM_CLICK, 0, 0)
+        else:
+            return False
     else:
         win32gui.PostMessage(obs.hwnd, win32con.WM_CLOSE, 0, 0)
 

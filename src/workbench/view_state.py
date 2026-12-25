@@ -376,7 +376,7 @@ def derive_alert_banner(
                 warning_texts.append(disp)
                 warning_tips.append(tip)
 
-    # 2. DEGRADED (部分功能受限): localized UNKNOWN pending or untracked warnings
+    # 2. DEGRADED (部分功能受限): localized UNKNOWN pending, blocking unknown popup, or untracked warnings
     if unknown_contracts:
         joined = ", ".join(unknown_contracts)
         return AlertBannerState(
@@ -389,6 +389,20 @@ def derive_alert_banner(
             can_reconcile_now=not engine_running and tracked_pending > 0,
             can_clear_unknown_orders=False,
             unknown_contracts=tuple(unknown_contracts),
+        )
+
+    last_action = str(wd.get("last_action") or "").strip()
+    if last_action in {"UNKNOWN_POPUP_OBSERVED", "UNEXPECTED_CONFIRM_OBSERVED"}:
+        raw_detail = str(wd.get("last_error") or last_action)
+        detail = format_recovery_detail(raw_detail)
+        return AlertBannerState(
+            visible=True,
+            level="warn",
+            runtime_state="DEGRADED",
+            text=f"下单受阻（终端弹窗）：{detail}，请到文华终端检查并关闭弹窗（关闭后自动恢复）",
+            tooltip=f"{detail} | 原始状态：{raw_detail}" if raw_detail != detail else detail,
+            can_resume_pause=False,
+            can_reconcile_now=False,
         )
 
     if warning_texts:

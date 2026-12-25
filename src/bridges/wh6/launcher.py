@@ -340,10 +340,61 @@ def _collect_dialog_texts(hwnd: int) -> list[str]:
     return texts
 
 
+def _find_dialog_buttons(hwnd: int) -> dict[str, int]:
+    buttons: dict[str, int] = {}
+
+    def _ccb(ch: int, _: Any) -> bool:
+        try:
+            if win32gui.GetClassName(ch) == "Button":
+                txt = read_window_text(ch).strip()
+                if txt:
+                    buttons[txt] = ch
+        except win32gui.error:
+            pass
+        return True
+
+    try:
+        win32gui.EnumChildWindows(hwnd, _ccb, None)
+    except win32gui.error:
+        pass
+    return buttons
+
+
+def _dismiss_disclaimer_dialog(hwnd: int) -> bool:
+    """Tick the WH6 disclaimer consent checkbox (if needed) and click '确定' (never '拒绝')."""
+    buttons = _find_dialog_buttons(hwnd)
+    ok_btn = buttons.get("确定") or buttons.get("关闭")
+    if ok_btn is None or not win32gui.IsWindow(ok_btn):
+        return False
+    if not win32gui.IsWindowEnabled(ok_btn):
+        chk_btn = next((ch for lbl, ch in buttons.items() if "我已知晓并同意" in lbl), None)
+        if chk_btn is not None and win32gui.IsWindow(chk_btn):
+            try:
+                if win32gui.SendMessage(chk_btn, win32con.BM_GETCHECK, 0, 0) != win32con.BST_CHECKED:
+                    win32gui.PostMessage(chk_btn, win32con.BM_CLICK, 0, 0)
+                    wait_until = time.monotonic() + 0.4
+                    while time.monotonic() < wait_until:
+                        if win32gui.IsWindowEnabled(ok_btn):
+                            break
+                        time.sleep(0.03)
+            except win32gui.error:
+                return False
+    if win32gui.IsWindowEnabled(ok_btn):
+        win32gui.PostMessage(ok_btn, win32con.BM_CLICK, 0, 0)
+        time.sleep(0.25)
+        return True
+    return False
+
+
 def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> None:
-    """Dismiss known startup prompts (e.g. crash report) and fail fast on fatal disk errors."""
+    """Dismiss known startup prompts (e.g. crash report, disclaimer) and fail fast on fatal disk errors."""
     for hwnd, cls, title in wins:
-        if cls != "#32770" or title != "提示":
+        if cls != "#32770":
+            continue
+        if "免责声明及隐私政策" in title:
+            _dismiss_disclaimer_dialog(hwnd)
+            continue
+        if title != "提示":
             continue
         joined = "\n".join(_collect_dialog_texts(hwnd))
         if "硬盘可用空间不足" in joined:
@@ -466,9 +517,13 @@ def launch_and_login_wh6(
 
     deadline = time.monotonic() + timeout
     login_submitted = False
+    login_submitted_at = 0.0
+    login_dlg_absent_since = 0.0
     last_hotkey_at = 0.0
+    last_wins: list[tuple[int, str, str]] = []
 
     while time.monotonic() < deadline:
+        now_mono = time.monotonic()
         live_pids = _find_wh6_pids()
         if target_pid is not None:
             if target_pid in live_pids:
@@ -494,15 +549,20 @@ def launch_and_login_wh6(
                     raise BridgeError(str(exc), code="E_WH6_ACCOUNT_MISMATCH") from exc
 
         wins = _enum_visible_windows(pids)
+        last_wins = wins
         _handle_prompt_dialogs(wins)
 
         dlg_hwnd, ctrls = _find_trading_login_dialog(wins)
         if dlg_hwnd is not None:
+            login_dlg_absent_since = 0.0
             if ("Edit", _CAPTCHA_EDIT_ID) in ctrls or ("Static", _CAPTCHA_LABEL_ID) in ctrls:
                 raise BridgeError(
                     "WH6 登录界面出现验证码，请手动完成登录后重试",
                     code="E_CAPTCHA_REQUIRED",
                 )
+            if login_submitted and (now_mono - login_submitted_at) >= 12.0:
+                # Login dialog stayed open without terminal error -> retry submit once server/UI settles.
+                login_submitted = False
             if not login_submitted:
                 acct_hwnd = ctrls.get(("Edit", _ACCT_EDIT_ID))
                 if acct_hwnd is not None:
@@ -512,18 +572,30 @@ def launch_and_login_wh6(
                 time.sleep(0.1)
                 win32gui.PostMessage(ctrls[("Button", _LOGIN_BTN_ID)], win32con.BM_CLICK, 0, 0)
                 login_submitted = True
+                login_submitted_at = time.monotonic()
             else:
                 status_hwnd = ctrls.get(("Static", _STATUS_LABEL_ID))
                 if status_hwnd is not None:
                     status_text = read_window_text(status_hwnd).strip()
                     if any(tok in status_text for tok in ("错误", "失败", "无效")):
                         raise BridgeError(f"WH6 自动登录失败: {status_text}", code="E_WH6_LOGIN_FAILED")
-        elif not login_submitted:
+        elif login_submitted:
+            if login_dlg_absent_since <= 0.0:
+                login_dlg_absent_since = now_mono
+            elif (now_mono - login_dlg_absent_since) >= 5.0:
+                # Dialog closed without completing login -> allow reopening login dialog via Ctrl+~.
+                login_submitted = False
+                login_dlg_absent_since = 0.0
+        else:
             main_hwnd = _find_main_window(wins)
-            if main_hwnd is not None and (time.monotonic() - last_hotkey_at) >= 2.5:
+            if main_hwnd is not None and (now_mono - last_hotkey_at) >= 4.0:
                 _open_trading_login_dialog(main_hwnd)
                 last_hotkey_at = time.monotonic()
 
         time.sleep(0.4)
 
-    raise BridgeError(f"等待 WH6 模拟版登录超时 ({timeout}s)", code="E_WH6_LOGIN_TIMEOUT")
+    extra_dialogs = [
+        title for _h, cls, title in last_wins if cls == "#32770" and title and not ("模拟" in title and "账户" in title)
+    ]
+    diag = f"（当前可见弹窗: {', '.join(extra_dialogs[:3])}）" if extra_dialogs else ""
+    raise BridgeError(f"等待 WH6 模拟版登录超时 ({timeout}s){diag}", code="E_WH6_LOGIN_TIMEOUT")

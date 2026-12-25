@@ -63,6 +63,7 @@ ENTRY_MESSAGES: dict[str, str] = {
     "ENTRY_PRICE_BLOCKED": "开仓限价条件不满足（报价/步长/涨跌停或行情状态异常），禁止回退对手价",
     "TRADING_BREAK": "当前处于休盘时段，暂停发单",
     "REJECT_COOLDOWN": "连续拒单/废单冷却中，暂停开仓",
+    "PRE_SEND_COOLDOWN": "发单前终端异常冷却中，稍后自动重试",
     "PENDING_OCCUPANCY_UNCONFIRMED": "前笔开仓委托尚未反映至账户，暂缓新开仓",
     "ACCOUNT_NOT_READY": "账户资金/风险度/持仓/委托未完整可读，暂停开仓",
     "CLOCK_TASK_NO_FRESH_TICK": "时钟检查无新行情，仅处理退出与撤单",
@@ -277,6 +278,13 @@ def format_recovery_detail(raw: str | None) -> str:
     text = str(raw or "").strip()
     if not text:
         return "正在自动恢复连接与账户状态"
+    if text.startswith("未知弹窗阻塞:"):
+        import re
+
+        m = re.search(r"['\"]title['\"]\s*:\s*['\"]([^'\"]+)['\"]", text)
+        if m and m.group(1).strip():
+            return f"检测到未识别弹窗（{m.group(1).strip()}）"
+        return RECOVERY_ACTION_MESSAGES["UNKNOWN_POPUP_OBSERVED"]
     return RECOVERY_ACTION_MESSAGES.get(text, text)
 
 

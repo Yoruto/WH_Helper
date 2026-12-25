@@ -247,6 +247,20 @@ class WH6RecoveryManager:
         """Reset consecutive launch failure counter after a successful launch/login."""
         self.state.launch_failure_count = 0
 
+    def reset_launch_exhaustion(self) -> None:
+        """Clear automatic launch exhaustion latch on explicit operator retry."""
+        self.state.launch_failure_count = 0
+        self.state.launch_exhausted = False
+        self.state.retry_count = 0
+        self.state.backoff_step = 0
+        self.state.next_retry_at = 0.0
+        if self.state.last_action == "LAUNCH_EXHAUSTED" and not self.state.auth_blocked:
+            self.state.paused = False
+            self.state.requires_manual = False
+            self.state.paused_reason = None
+            self.state.last_error = None
+            self.state.last_action = "NONE"
+
     def record_launch_failure(self, exc: Exception) -> tuple[bool, str]:
         """Record a launch/relaunch failure and latch exhaustion for the workbench lifetime."""
         limit = max(1, int(self.config.max_launch_failures))
@@ -417,7 +431,7 @@ class WH6RecoveryManager:
                 if exhausted:
                     return "LAUNCH_EXHAUSTED"
                 return self._schedule_backoff_retry(
-                    now_mono,
+                    time.monotonic(),
                     action="RELAUNCH_FAILED",
                     error=str(launch_exc),
                     alert=f"WH6 自动重连暂未成功，将按退避策略继续重试: {launch_exc}",
@@ -474,7 +488,7 @@ class WH6RecoveryManager:
                             if exhausted:
                                 return "LAUNCH_EXHAUSTED"
                             return self._schedule_backoff_retry(
-                                now_mono,
+                                time.monotonic(),
                                 action="DISCONNECT_RETRY_SCHEDULED",
                                 error=str(rec_exc),
                                 alert=f"断线重连暂未成功，将继续自动重试: {rec_exc}",

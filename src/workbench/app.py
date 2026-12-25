@@ -32,6 +32,7 @@ from contracts import (
     InstanceLock,
     LaunchableBridge,
     MarketFeed,
+    OrderStatus,
     TradingBridge,
     WatchlistSyncResult,
     activate_holder_window,
@@ -172,6 +173,7 @@ class StrategyWorkbench(QMainWindow):
         self._last_feed_status: dict[str, Any] = {"state": "STOPPED"}
         self._last_logged_reason: dict[str, str] = {}
         self._last_day_stop_state: dict[str, tuple[bool, str | None]] = {}
+        self._last_reject_log: dict[tuple[str, str, str], tuple[float, int]] = {}
         log_cfg = self.config.get("log_file")
         self._log_file: Path | None = (
             resolve_app_path(log_cfg, base=self._config_service.base_dir)
@@ -1513,8 +1515,25 @@ class StrategyWorkbench(QMainWindow):
             exec_res = ev.get("exec_result")
             if exec_res is not None:
                 msg = f"触发执行: {format_reason_text(reason)} -> {translate_exec_result(exec_res.status, exec_res.reason)}"
-                self._record_important_event(cid, msg, event_type=f"exec:{reason}:{exec_res.status.value}")
-                self.append_log(f"[{cid}] {msg} | 原始: {exec_res.status.value} ({exec_res.reason})")
+                if exec_res.status == OrderStatus.REJECTED:
+                    rej_key = (cid, reason, str(exec_res.reason or ""))
+                    now_mono = time.monotonic()
+                    prev = self._last_reject_log.get(rej_key)
+                    if prev is not None and (now_mono - prev[0]) < 60.0:
+                        self._last_reject_log[rej_key] = (prev[0], prev[1] + 1)
+                    else:
+                        suppressed = prev[1] if prev is not None else 0
+                        suffix = f"（过去 60s 内同类拒单已折叠 {suppressed} 次）" if suppressed > 0 else ""
+                        self._last_reject_log[rej_key] = (now_mono, 0)
+                        self._record_important_event(
+                            cid, f"{msg}{suffix}", event_type=f"exec:{reason}:{exec_res.status.value}"
+                        )
+                        self.append_log(f"[{cid}] {msg}{suffix} | 原始: {exec_res.status.value} ({exec_res.reason})")
+                else:
+                    for k in [key for key in self._last_reject_log if key[0] == cid]:
+                        self._last_reject_log.pop(k, None)
+                    self._record_important_event(cid, msg, event_type=f"exec:{reason}:{exec_res.status.value}")
+                    self.append_log(f"[{cid}] {msg} | 原始: {exec_res.status.value} ({exec_res.reason})")
             elif reason == "PROTECTION_ACTIVATED":
                 if self._last_logged_reason.get(cid) != reason:
                     self._last_logged_reason[cid] = reason

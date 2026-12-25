@@ -1754,6 +1754,16 @@ def run_once(
             }
         }, None
 
+    pre_send_cd_until = float(state.get("pre_send_cooldown_until") or 0.0)
+    if wall_dt.timestamp() < pre_send_cd_until:
+        return {
+            "decision": {
+                "reason": "PRE_SEND_COOLDOWN",
+                "pre_send_retry_streak": int(state.get("pre_send_retry_streak") or 0),
+                "warnings": reconcile_warnings,
+            }
+        }, None
+
     eff_open_symbols = open_symbols if open_symbols is not None else len(account.positions or [])
     if not eff_settings.get("participate_auction", False) and session.is_opening_session:
         open_dt = datetime.fromisoformat(eff_open)
@@ -1938,6 +1948,7 @@ def run_once(
             all_states=all_states,
             check_execution_allowed=entry_exec_check,
             on_pre_send_abort=_rollback_entry_reservation,
+            now_ts=wall_dt.timestamp(),
         )
         if res.raw_details and res.raw_details.get("persist_save_error"):
             reconcile_warnings.append(f"STATE_PERSIST_FAILED:{res.raw_details['persist_save_error']}")

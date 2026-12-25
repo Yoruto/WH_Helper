@@ -337,6 +337,9 @@ class AccountService:
                 title="不支持",
                 message="当前 Bridge 未实现一键启动接口",
             )
+        reset_fn = getattr(self.bridge, "reset_launch_exhaustion", None)
+        if callable(reset_fn):
+            reset_fn()
         try:
             status = self.bridge.launch_and_login()
         except BridgeError as exc:

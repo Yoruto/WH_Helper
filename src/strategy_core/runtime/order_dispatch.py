@@ -256,6 +256,7 @@ def _record_order_outcome(
     is_night: bool = False,
     disposition: DispatchDisposition | None = None,
     plan_id: str | None = None,
+    now_ts: float | None = None,
 ) -> None:
     raw = res.raw_details or {}
     err_code = str(raw.get("error_code") or "")
@@ -316,6 +317,23 @@ def _record_order_outcome(
             else None
         )
     )
+
+    if intent.offset == "OPEN":
+        if (
+            eff_disp
+            in {
+                DispatchDisposition.PRE_SEND_RECOVERABLE,
+                DispatchDisposition.PRE_SEND_FATAL_SAFETY,
+            }
+            and err_code != "E_INTENT_EXPIRED"
+        ):
+            streak = int(state.get("pre_send_retry_streak") or 0) + 1
+            state["pre_send_retry_streak"] = streak
+            ts = time.time() if now_ts is None else float(now_ts)
+            state["pre_send_cooldown_until"] = ts + min(30.0, 5.0 * (2 ** (streak - 1)))
+        else:
+            state["pre_send_retry_streak"] = 0
+            state["pre_send_cooldown_until"] = None
 
     if (
         eff_disp
@@ -513,6 +531,7 @@ def _submit_order_with_boundary(
     on_pre_send_abort: Callable[[], None] | None = None,
     plan_id: str | None = None,
     dispatch_pos_qty: int | None = None,
+    now_ts: float | None = None,
 ) -> ExecutionResult:
     """Persist SEND_POSSIBLE before crossing S07 boundary, dispatch order, and classify failures safely."""
     account_baseline_ids = sorted({o.order_id.strip() for o in (account.orders or []) if (o.order_id or "").strip()})
@@ -716,6 +735,7 @@ def _submit_order_with_boundary(
         is_night=is_night,
         disposition=disposition,
         plan_id=eff_plan_id,
+        now_ts=now_ts,
     )
     if on_pre_send_abort is not None and disposition in {
         DispatchDisposition.DRY_RUN,
