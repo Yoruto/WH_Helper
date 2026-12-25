@@ -8,6 +8,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -35,6 +36,10 @@ class DiagnosticsSectionView(QTabWidget):
     export_bundle_requested = Signal()
     dingtalk_save_requested = Signal(dict)
     dingtalk_test_requested = Signal(dict)
+    update_check_requested = Signal()
+    update_restart_requested = Signal()
+    ai_save_requested = Signal(dict)
+    ai_diagnose_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -134,6 +139,83 @@ class DiagnosticsSectionView(QTabWidget):
         dt_outer.addStretch(1)
         self.addTab(dingtalk_page, "钉钉通知")
 
+        # Tab 4: Managed green-package auto-update controls (pure view)
+        update_page = QWidget()
+        upd_outer = QVBoxLayout(update_page)
+        upd_outer.setContentsMargins(0, 8, 0, 0)
+        upd_card = make_card("软件自动更新", upd_outer, stretch=0)
+        self.update_version_label = QLabel("当前版本：--    更新渠道：--")
+        self.update_version_label.setWordWrap(True)
+        upd_card.addWidget(self.update_version_label)
+        self.update_status_label = QLabel("正在读取本地更新状态…")
+        self.update_status_label.setWordWrap(True)
+        upd_card.addWidget(self.update_status_label)
+        upd_btn_row = QHBoxLayout()
+        self.update_check_btn = QPushButton("立即检查更新")
+        self.update_check_btn.clicked.connect(lambda _c=False: self.update_check_requested.emit())
+        self.update_restart_btn = QPushButton("安全更新并重启")
+        self.update_restart_btn.setEnabled(False)
+        self.update_restart_btn.clicked.connect(lambda _c=False: self.update_restart_requested.emit())
+        upd_btn_row.addWidget(self.update_check_btn)
+        upd_btn_row.addWidget(self.update_restart_btn)
+        upd_btn_row.addStretch(1)
+        upd_card.addLayout(upd_btn_row)
+        upd_note = QLabel(
+            "后台下载不会中断行情、委托或持仓保护，也不会覆盖 config/ 与 .local/ 中的账号、参数和状态文件；"
+            "仅在策略停止后由外部启动器执行切换，并在新版启动异常时自动回滚。"
+        )
+        upd_note.setWordWrap(True)
+        upd_card.addWidget(upd_note)
+        upd_outer.addStretch(1)
+        self.addTab(update_page, "软件更新")
+
+        # Tab 5: Optional DeepSeek AI remediation supervisor (pure view, disabled by default)
+        ai_page = QWidget()
+        ai_outer = QVBoxLayout(ai_page)
+        ai_outer.setContentsMargins(0, 8, 0, 0)
+        ai_card = make_card("AI 辅助运维（可选旁路模块，默认关闭）", ai_outer, stretch=1)
+        ai_form = QFormLayout()
+        self.ai_mode_combo = QComboBox()
+        self.ai_mode_combo.addItem("关闭（完全不启用，零网络请求）", "disabled")
+        self.ai_mode_combo.addItem("仅诊断（仅手动点击分析故障）", "diagnose_only")
+        self.ai_mode_combo.addItem("演练模式 Dry-Run（记录建议，不执行恢复/重启）", "dry_run")
+        self.ai_mode_combo.addItem("受控自愈 Active（仅白名单工具，允许兜底重启）", "active")
+        ai_form.addRow("运行模式", self.ai_mode_combo)
+        self.ai_base_url = QLineEdit()
+        self.ai_base_url.setPlaceholderText("https://api.deepseek.com/v1")
+        ai_form.addRow("API Base URL", self.ai_base_url)
+        self.ai_model = QLineEdit()
+        self.ai_model.setPlaceholderText("deepseek-chat")
+        ai_form.addRow("模型名称", self.ai_model)
+        self.ai_api_key = QLineEdit()
+        self.ai_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_api_key.setPlaceholderText("留空表示保持已存凭据或清空（保存在 Windows 凭据管理器）")
+        ai_form.addRow("API Key", self.ai_api_key)
+        ai_card.addLayout(ai_form)
+
+        ai_btn_row = QHBoxLayout()
+        self.ai_save_btn = QPushButton("保存 AI 运维设置")
+        self.ai_save_btn.clicked.connect(lambda _c=False: self.ai_save_requested.emit(self.ai_form_values()))
+        self.ai_diagnose_btn = QPushButton("立即 AI 诊断当前状态")
+        self.ai_diagnose_btn.clicked.connect(lambda _c=False: self.ai_diagnose_requested.emit())
+        ai_btn_row.addWidget(self.ai_save_btn)
+        ai_btn_row.addWidget(self.ai_diagnose_btn)
+        ai_btn_row.addStretch(1)
+        ai_card.addLayout(ai_btn_row)
+
+        self.ai_status_label = QLabel(
+            "未启用（该模块完全可选，缺失或故障均不会阻塞交易与自动更新；物理隔离所有下单与策略权限）"
+        )
+        self.ai_status_label.setWordWrap(True)
+        ai_card.addWidget(self.ai_status_label)
+
+        self.ai_audit_view = QTextEdit()
+        self.ai_audit_view.setReadOnly(True)
+        self.ai_audit_view.setFont(QFont("Consolas", 9))
+        self.ai_audit_view.setPlaceholderText("AI 诊断结果与受控工具调用审计记录将显示在此处…")
+        ai_card.addWidget(self.ai_audit_view, 1)
+        self.addTab(ai_page, "AI 运维(可选)")
+
     def append_log_line(self, line: str) -> None:
         self.log_view.append(line)
 
@@ -172,3 +254,47 @@ class DiagnosticsSectionView(QTabWidget):
 
     def set_dingtalk_status(self, text: str) -> None:
         self.dingtalk_status_label.setText(text)
+
+    def render_update_state(self, state: dict[str, object], *, checking: bool = False) -> None:
+        cur = str(state.get("current_version") or "--")
+        channel_raw = str(state.get("channel") or "--")
+        channel_cn = {"stable": "稳定", "preview": "预览"}.get(channel_raw, channel_raw)
+        pending = state.get("pending_version")
+        pending_text = f"    待安装：{pending}" if pending else ""
+        self.update_version_label.setText(f"当前版本：{cur}    更新渠道：{channel_cn}{pending_text}")
+        self.update_status_label.setText(str(state.get("message") or ""))
+        managed = bool(state.get("managed"))
+        configured = bool(state.get("configured"))
+        self.update_check_btn.setEnabled(managed and configured and not checking)
+        self.update_check_btn.setText("正在检查更新…" if checking else "立即检查更新")
+        self.update_restart_btn.setEnabled(bool(state.get("can_restart_to_update")) and not checking)
+
+    def ai_form_values(self) -> dict[str, object]:
+        return {
+            "mode": str(self.ai_mode_combo.currentData() or "disabled"),
+            "base_url": self.ai_base_url.text().strip(),
+            "model": self.ai_model.text().strip(),
+            "api_key": self.ai_api_key.text().strip(),
+        }
+
+    def set_ai_form_values(self, values: dict[str, object]) -> None:
+        mode = str(values.get("mode") or "disabled")
+        idx = self.ai_mode_combo.findData(mode)
+        self.ai_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.ai_base_url.setText(str(values.get("base_url") or "https://api.deepseek.com/v1"))
+        self.ai_model.setText(str(values.get("model") or "deepseek-chat"))
+        self.ai_api_key.setText("")
+        has_key = bool(values.get("has_api_key"))
+        self.ai_api_key.setPlaceholderText(
+            "已保存 API Key（留空保持不变，输入新值可覆盖）"
+            if has_key
+            else "输入 DeepSeek API Key（存入 Windows 凭据管理器）"
+        )
+
+    def set_ai_status(self, text: str, *, busy: bool = False) -> None:
+        self.ai_status_label.setText(text)
+        self.ai_diagnose_btn.setEnabled(not busy)
+        self.ai_diagnose_btn.setText("正在诊断…" if busy else "立即 AI 诊断当前状态")
+
+    def append_ai_audit_line(self, line: str) -> None:
+        self.ai_audit_view.append(line)

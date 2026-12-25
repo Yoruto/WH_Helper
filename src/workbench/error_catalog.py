@@ -133,6 +133,26 @@ ERROR_CODES: dict[str, ErrorInfo] = {
     "E_FRAME": ErrorInfo("E509", "内部数据帧校验失败", "请查看运行日志详情。"),
     "E_SCHEMA": ErrorInfo("E510", "配置或数据结构不兼容", "请检查配置文件格式是否完整。"),
     "E_VERSION": ErrorInfo("E511", "数据版本不受支持", "请检查状态文件版本或升级软件。"),
+    # --- E6xx: Optional AI supervisor & controlled remediation guardrails ---
+    "E_AI_DISABLED": ErrorInfo("E601", "AI 运维模块未启用", "如需使用请在「AI 运维(可选)」标签页切换运行模式。"),
+    "E_API_KEY_MISSING": ErrorInfo("E602", "未配置 DeepSeek API Key", "请在「AI 运维(可选)」保存有效的 API Key。"),
+    "E_BUSY": ErrorInfo("E603", "AI 诊断任务正在执行中", "请等待当前诊断完成后再试。"),
+    "E_TOOL_NOT_ALLOWED": ErrorInfo("E604", "请求的工具不在白名单内", "已按安全边界硬拦截未授权工具调用。"),
+    "E_SHUTTING_DOWN": ErrorInfo("E605", "工作台正在安全退出", "退出阶段禁止执行 AI 恢复或重启动作。"),
+    "E_UPDATE_IN_PROGRESS": ErrorInfo("E606", "自动更新优先进行中", "更新阶段已静音 AI 恢复与重启动作。"),
+    "E_DIAGNOSE_ONLY": ErrorInfo("E607", "当前为仅诊断模式", "仅允许只读观察，禁止执行恢复或重启。"),
+    "E_BUSY_IN_FLIGHT": ErrorInfo("E608", "存在在途发单边界", "为防止制造未知挂单，已拦截中断或重启动作。"),
+    "E_NON_RESTARTABLE_ERROR": ErrorInfo(
+        "E609", "当前故障不可通过重启修复", "请按告警提示人工处理认证、账号或磁盘/落盘问题。"
+    ),
+    "E_COOLDOWN": ErrorInfo("E610", "AI 处置动作处于冷却期", "短时间内不重复执行同一恢复动作。"),
+    "E_CIRCUIT_BREAKER": ErrorInfo("E611", "AI 自动重启已触发熔断上限", "已停止自动重启，请人工检查现场日志。"),
+    "E_TOOL_ERROR": ErrorInfo("E612", "AI 处置工具执行失败", "已安全隔离错误，不影响主程序运行。"),
+    "E_CTP_RESTART_UNAVAILABLE": ErrorInfo(
+        "E613", "当前无法单独重启行情子进程", "引擎未运行或行情客户端不支持单独重启。"
+    ),
+    "E_RECOVERY_UNAVAILABLE": ErrorInfo("E614", "当前通道不支持单独恢复步骤", "仅 WH6 通道支持确定性终端恢复步骤。"),
+    "E_LAUNCH_UNAVAILABLE": ErrorInfo("E615", "当前通道不支持重启终端", "仅支持可启动的 WH6 模拟终端。"),
 }
 
 EXEC_REASON_MESSAGES: dict[str, str] = {

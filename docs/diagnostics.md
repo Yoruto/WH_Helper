@@ -10,6 +10,8 @@
 | `.local/ctp_worker.log*` / `.local/crash.log` | CTP 行情子进程独立滚动日志与 `faulthandler` / 异常钩子崩溃现场 |
 | 工作台「导出脱敏诊断包」 | 一键导出 ZIP（脱敏配置、状态摘要、诊断快照、日志尾部、UI Map 元数据；严格排除凭证与密钥） |
 | 工作台「钉钉通知」标签页 | 参考 OnlineTrader 实现的钉钉机器人推送（加签、节流、Windows 凭据管理器存储、非阻塞发送） |
+| 工作台「软件更新」标签页 | 受控绿色包后台检查、断点续传下载与安全重启更新入口（非受控/开发模式自动只读跳过） |
+| 工作台「AI 运维(可选)」标签页 | 默认关闭的可选 DeepSeek 旁路诊断与受控白名单恢复入口（纯标准库、独立线程、审计写入 `.local/ai_remediation.log`） |
 | [tools/wh6_inspector/README.md](../tools/wh6_inspector/README.md) | WH6 只读 Win32 / UIA 控件树探测与连续监控工具（输出至 `.local/wh6-inspector/<timestamp>/`） |
 | [scripts/probe_wh6_fast_input.py](../scripts/probe_wh6_fast_input.py) | 快速输入控件定位探测 |
 | `WH_Helper.exe --verify-runtime` | 核验打包资源、依赖、配置及 CTP ASCII flow 目录 |

@@ -6,7 +6,9 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| [release/build_green.py](../release/build_green.py) | **默认客户绿色包**构建、审计与运行时自检脚本（官方 Python Embeddable，无自编译 EXE，解压即用） |
+| [release/build_green.py](../release/build_green.py) | **默认客户绿色包**构建、审计与运行时自检脚本（官方 Python Embeddable，支持 `--managed-updates` 受控多版本结构与 `--update-payload-only` 轻载荷） |
+| [release/bootstrap_updater.py](../release/bootstrap_updater.py) | 受控绿色包纯标准库引导安装器（`active.json` 切换、离线自检、120s `ready` 回滚与退出码 `36`/`37`/`38` 调度） |
+| [release/publish_update.py](../release/publish_update.py) | `app-green` 轻载荷更新包本地审计与 JiHuLab / GitLab Generic Package 发布脚本 |
 | [release/requirements-green.lock](../release/requirements-green.lock) | 绿色包精简运行时锁定依赖清单（`PySide6-Essentials` 等，不含 `WebEngine`/`Pdf`/打包工具） |
 | [release/entry.py](../release/entry.py) | PyInstaller 便携版统一 Windows 引导入口（默认工作台、`--ctp-worker`、`--verify-runtime`、`--init-config`、`--smoke-test`） |
 | [release/WH_Helper.spec](../release/WH_Helper.spec) | PyInstaller `onedir` 打包配置 |

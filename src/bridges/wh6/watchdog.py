@@ -58,6 +58,15 @@ class WH6Watchdog:
         with self._op_lock:
             return self._op_category
 
+    def get_operation_state(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of the active serialized UI operation."""
+        with self._op_lock:
+            return {
+                "operation_in_progress": self._op_name is not None,
+                "current_operation_category": self._op_category if self._op_name is not None else "",
+                "operation_timed_out": bool(self._op_timed_out),
+            }
+
     @staticmethod
     def _infer_op_category(op_name: str) -> str:
         name = (op_name or "").strip().lower()

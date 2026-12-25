@@ -35,6 +35,8 @@ class WorkbenchArchitectureBoundaryTests(unittest.TestCase):
             _WORKBENCH_ROOT / "services" / "main_contract_service.py",
             _WORKBENCH_ROOT / "services" / "dingtalk.py",
             _WORKBENCH_ROOT / "services" / "diagnostics_bundle.py",
+            _WORKBENCH_ROOT / "services" / "update_service.py",
+            *_WORKBENCH_ROOT.joinpath("services", "ai_supervisor").glob("*.py"),
         ]
         for path in pure_files:
             mods = _imported_modules(path)
@@ -66,6 +68,18 @@ class WorkbenchArchitectureBoundaryTests(unittest.TestCase):
                     imported_names.add(alias.name)
         for forbidden in ("StateStore", "reconcile_symbol_state"):
             self.assertNotIn(forbidden, imported_names, f"app.py must not import {forbidden} directly")
+
+    def test_core_and_bridges_never_depend_on_updater_or_ai_supervisor(self) -> None:
+        src_root = _WORKBENCH_ROOT.parent
+        forbidden_prefixes = (
+            "workbench.services.update_service",
+            "workbench.services.ai_supervisor",
+        )
+        for pkg in ("contracts", "strategy_core", "bridges"):
+            for path in (src_root / pkg).rglob("*.py"):
+                mods = _imported_modules(path)
+                bad = [m for m in mods if any(m == p or m.startswith(p + ".") for p in forbidden_prefixes)]
+                self.assertEqual(bad, [], f"{pkg}/{path.name} must not depend on updater/ai_supervisor: {bad}")
 
 
 if __name__ == "__main__":

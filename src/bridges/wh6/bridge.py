@@ -549,6 +549,7 @@ class WH6Bridge:
 
     def get_watchdog_status(self) -> dict[str, Any]:
         st = self._recovery.state
+        op_state = self._watchdog.get_operation_state()
         return {
             "enabled": self._recovery_config.enabled,
             "auto_relaunch_enabled": self._recovery.auto_relaunch_enabled,
@@ -569,8 +570,28 @@ class WH6Bridge:
             "launch_failure_count": st.launch_failure_count,
             "max_launch_failures": self._recovery_config.max_launch_failures,
             "launch_exhausted": st.launch_exhausted,
+            "operation_in_progress": op_state["operation_in_progress"],
+            "current_operation_category": op_state["current_operation_category"],
+            "operation_timed_out": op_state["operation_timed_out"],
             "alerts": list(st.alerts),
         }
+
+    def run_recovery_step(self) -> str:
+        """Invoke one serialized deterministic WH6 recovery step without bypassing UI locks."""
+        return str(self.run_serialized(self._recovery.recover_step, timeout=1.0))
+
+    def get_blocking_dialog_summaries(self) -> list[dict[str, Any]]:
+        """Collect redacted metadata for visible WH6 dialogs (read-only, zero side effects)."""
+        from bridges.wh6.recovery import redact_dialog_summary
+
+        pid = self.pid or self._recovery.pid
+        if pid is None:
+            return []
+        try:
+            dialogs = self._recovery._collect_dialogs(pid)
+        except Exception:
+            return []
+        return [redact_dialog_summary(dlg) for dlg in dialogs]
 
     def run_serialized(self, fn, *args, timeout: float | None = None, **kwargs):
         """Execute any WH6 UI/Win32 operation through the single bridge serialization lock."""

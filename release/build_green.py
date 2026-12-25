@@ -39,6 +39,11 @@ DEFAULT_EMBED_VERSION = "3.12.10"
 DEFAULT_CREDENTIALS_SOURCE = REPO_ROOT / ".local" / "wh6_credentials_release.json"
 LAUNCHER_NAME = "启动WH_Helper.bat"
 GREEN_LAUNCH_SCRIPT_NAME = "launch_green.py"
+BOOTSTRAP_UPDATER_NAME = "bootstrap_updater.py"
+RUNTIME_MANIFEST_NAME = "runtime_manifest.json"
+SITECUSTOMIZE_NAME = "sitecustomize.py"
+UPDATE_PAYLOAD_MARKER = "update-payload.json"
+UPDATE_PAYLOAD_SCHEMA = "WH_HELPER_UPDATE_PAYLOAD/1"
 FORBIDDEN_GREEN_CONFIG_SUBSTRINGS = (
     *build_portable.FORBIDDEN_CONFIG_SUBSTRINGS,
     "D:\\wh6",
@@ -56,6 +61,9 @@ _DISALLOWED_STATE_AND_LOG_NAMES = frozenset(
         "wh6_local.json",
         "dingtalk.json",
         "alerts.json",
+        "ai_supervisor.json",
+        "ai_remediation_state.json",
+        "ai_remediation.log",
         "state.json",
         "workbench_runtime.log",
         "ctp_worker.log",
@@ -192,6 +200,28 @@ def main(argv: list[str] | None = None) -> int:
             warning=True,
         )
         return 2
+
+    managed_bootstrap = app_dir / "runtime" / "bootstrap_updater.py"
+    if (app_dir / "active.json").is_file() and (app_dir / "versions").is_dir() and managed_bootstrap.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location("wh_helper_bootstrap_updater", managed_bootstrap)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"无法加载受控更新引导器: {managed_bootstrap}")
+            boot_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(boot_mod)
+            return int(boot_mod.launch_managed(app_dir, argv))
+        except Exception as exc:
+            log_path = app_dir / ".local" / "green_launch_error.log"
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text(traceback.format_exc(), encoding="utf-8")
+            except Exception:
+                pass
+            _show_message(
+                "WH_Helper 启动失败",
+                f"{type(exc).__name__}: {exc}\\n\\n详细错误日志: {log_path}",
+            )
+            return 2
 
     entry_script = app_dir / "scripts" / "run_wh6_workbench.py"
     try:
@@ -351,7 +381,19 @@ def _audit_green_tree(
     elif allowed_local_dir.exists():
         raise RuntimeError(f"脱敏绿色包严禁包含 .local 目录: {allowed_local_dir}")
 
-    for clean_root in (pkg_dir / "src", pkg_dir / "scripts", pkg_dir / "config"):
+    is_managed = (pkg_dir / "active.json").is_file() and (pkg_dir / "versions").is_dir()
+    if is_managed:
+        active_doc = json.loads((pkg_dir / "active.json").read_text(encoding="utf-8-sig"))
+        active_ver = str(active_doc.get("version") or "").strip()
+        if not active_ver:
+            raise RuntimeError(f"绿色包 active.json 缺少 version 字段: {pkg_dir / 'active.json'}")
+        code_root = pkg_dir / "versions" / active_ver
+        clean_roots = (code_root / "src", code_root / "scripts", pkg_dir / "config")
+    else:
+        code_root = pkg_dir
+        clean_roots = (pkg_dir / "src", pkg_dir / "scripts", pkg_dir / "config")
+
+    for clean_root in clean_roots:
         if not clean_root.is_dir():
             raise RuntimeError(f"绿色包缺少必需目录: {clean_root}")
         for item in clean_root.rglob("*"):
@@ -366,18 +408,40 @@ def _audit_green_tree(
 
     _audit_config_dir(pkg_dir / "config")
 
+    update_source_path = pkg_dir / "update-source.json"
+    if update_source_path.is_file():
+        src_doc = json.loads(update_source_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(src_doc, dict):
+            raise RuntimeError(f"update-source.json 格式无效: {update_source_path}")
+        host = str(src_doc.get("host") or "").strip().lower()
+        if host not in {"jihulab.com", "gitlab.com"}:
+            raise RuntimeError(f"update-source.json 域名不受支持: {host!r}")
+        for forbidden_key in ("publish_token", "write_token", "private_key", "password"):
+            if forbidden_key in src_doc:
+                raise RuntimeError(f"update-source.json 禁止包含敏感发布字段: {forbidden_key}")
+
     runtime_dir = pkg_dir / "runtime"
     pth_path = runtime_dir / f"python{major}{minor}._pth"
-    required_files = (
+    required_files: list[Path] = [
         pkg_dir / LAUNCHER_NAME,
-        pkg_dir / "build_info.json",
-        pkg_dir / "scripts" / "run_wh6_workbench.py",
-        pkg_dir / "src" / "bridges" / "wh6" / "ui_tree" / "wh6_ui_map.json",
+        code_root / "build_info.json",
+        code_root / "scripts" / "run_wh6_workbench.py",
+        code_root / "src" / "bridges" / "wh6" / "ui_tree" / "wh6_ui_map.json",
         runtime_dir / "python.exe",
         runtime_dir / "pythonw.exe",
         runtime_dir / GREEN_LAUNCH_SCRIPT_NAME,
         pth_path,
-    )
+    ]
+    if is_managed:
+        required_files.extend(
+            [
+                pkg_dir / "active.json",
+                code_root / UPDATE_PAYLOAD_MARKER,
+                runtime_dir / BOOTSTRAP_UPDATER_NAME,
+                runtime_dir / RUNTIME_MANIFEST_NAME,
+                runtime_dir / SITECUSTOMIZE_NAME,
+            ]
+        )
     for req in required_files:
         if not req.is_file():
             raise RuntimeError(f"绿色包缺少必需文件: {req}")
@@ -467,7 +531,7 @@ def _install_green_deps(runtime_dir: Path, lock_path: Path, embed_version: str) 
     _sync_pywin32_dlls(runtime_dir)
 
 
-def _verify_green_package(pkg_dir: Path) -> dict[str, object]:
+def _verify_green_package(pkg_dir: Path, *, managed_version_dir: Path | None = None) -> dict[str, object]:
     """Run an offline import/config/IPC check using the bundled Python inside a Chinese/space path."""
     check_code = (
         "import importlib, json, os, shutil, sys\n"
@@ -494,6 +558,11 @@ def _verify_green_package(pkg_dir: Path) -> dict[str, object]:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("WH_HELPER_ROOT", None)
+    env.pop("WH_HELPER_VERSION_DIR", None)
+    if managed_version_dir is not None:
+        env["WH_HELPER_ROOT"] = str(pkg_dir.resolve())
+        env["WH_HELPER_VERSION_DIR"] = str(managed_version_dir.resolve())
+        env["PYTHONPATH"] = str((managed_version_dir / "src").resolve())
     with tempfile.TemporaryDirectory() as tmp:
         cjk_cwd = Path(tmp) / "无关 工作目录"
         cjk_cwd.mkdir()
@@ -513,6 +582,127 @@ def _verify_green_package(pkg_dir: Path) -> dict[str, object]:
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+def _render_sitecustomize_py() -> str:
+    """Ensure embedded Python subprocesses (e.g. --ctp-worker) resolve active versions/<ver>/src."""
+    return (
+        '"""Inject active managed version src/ into sys.path (Python Embeddable ignores PYTHONPATH)."""\n\n'
+        "import os\n"
+        "from pathlib import Path\n"
+        "import sys\n\n"
+        "_ver_dir = os.environ.get('WH_HELPER_VERSION_DIR', '').strip()\n"
+        "if _ver_dir:\n"
+        "    _ver_src = str((Path(_ver_dir) / 'src').resolve())\n"
+        "    if _ver_src not in sys.path:\n"
+        "        sys.path.insert(0, _ver_src)\n"
+    )
+
+
+def _render_runtime_manifest(embed_version: str, lock_path: Path) -> dict[str, str]:
+    major, minor = _embed_major_minor(embed_version)
+    return {
+        "schema_version": "WH_HELPER_RUNTIME_MANIFEST/1",
+        "python_version": embed_version,
+        "python_major_minor": f"{major}.{minor}",
+        "requirements_sha256": build_portable._sha256_file(lock_path),
+    }
+
+
+def _render_payload_marker(version: str, embed_version: str, lock_path: Path) -> dict[str, object]:
+    major, minor = _embed_major_minor(embed_version)
+    return {
+        "schema_version": UPDATE_PAYLOAD_SCHEMA,
+        "payload_kind": "app-green",
+        "version": version,
+        "python_major_minor": f"{major}.{minor}",
+        "requirements_sha256": build_portable._sha256_file(lock_path),
+        "standalone": False,
+        "requires_managed_root": True,
+    }
+
+
+def build_update_payload(
+    *,
+    version_tag: str | None = None,
+    embed_version: str = DEFAULT_EMBED_VERSION,
+    output_dir: Path | None = None,
+    allow_version_mismatch: bool = False,
+) -> dict[str, object]:
+    """Build and audit a lightweight ``app-green`` update payload ZIP (<1 MB, code-only)."""
+    import bootstrap_updater  # noqa: E402
+
+    tag = (version_tag or f"v{APP_VERSION}").strip()
+    version = tag.lstrip("v")
+    _validate_version_alignment(tag, allow_mismatch=allow_version_mismatch)
+    bootstrap_updater.version_key(version)
+
+    lock_path = RELEASE_DIR / "requirements-green.lock"
+    if not lock_path.is_file():
+        raise FileNotFoundError(f"缺少绿色包依赖锁文件: {lock_path}")
+
+    commit = build_portable._git_head()
+    built_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    dist_dir = (output_dir or (REPO_ROOT / "dist")).resolve()
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = dist_dir / f"WH_Helper_v{version}-app-green.zip"
+
+    with tempfile.TemporaryDirectory(dir=dist_dir, prefix=f".stage_payload_{version}_") as tmp:
+        stage_dir = Path(tmp) / "payload"
+        stage_dir.mkdir()
+        _copy_clean_tree(SRC_DIR, stage_dir / "src")
+        scripts_dst = stage_dir / "scripts"
+        scripts_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "scripts" / "run_wh6_workbench.py", scripts_dst / "run_wh6_workbench.py")
+        build_info = {
+            "version": version,
+            "tag": tag,
+            "commit": commit,
+            "built_at": built_at,
+            "python": embed_version,
+            "package_kind": "app-green",
+            "online_trader_ref_sha": build_portable.ONLINE_TRADER_REF_SHA,
+        }
+        (stage_dir / "build_info.json").write_text(
+            json.dumps(build_info, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        marker = _render_payload_marker(version, embed_version, lock_path)
+        (stage_dir / UPDATE_PAYLOAD_MARKER).write_text(
+            json.dumps(marker, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        if zip_path.exists():
+            zip_path.unlink()
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for file_path in sorted(stage_dir.rglob("*")):
+                if file_path.is_file():
+                    arcname = file_path.relative_to(stage_dir).as_posix()
+                    zf.write(file_path, arcname=arcname)
+
+        # Round-trip audit using the stdlib bootstrap extractor.
+        audit_dir = Path(tmp) / "audit"
+        audit_dir.mkdir()
+        bootstrap_updater.extract_and_audit_payload(
+            zip_path,
+            audit_dir,
+            expected_version=version,
+            runtime_manifest=_render_runtime_manifest(embed_version, lock_path),
+        )
+
+    sha = build_portable._sha256_file(zip_path)
+    (dist_dir / f"{zip_path.name}.sha256").write_text(f"{sha}  {zip_path.name}\n", encoding="utf-8")
+    return {
+        "package_kind": "app-green",
+        "version": version,
+        "tag": tag,
+        "commit": commit,
+        "built_at": built_at,
+        "zip_path": str(zip_path),
+        "size": zip_path.stat().st_size,
+        "zip_sha256": sha,
+    }
+
+
 def build_green(
     *,
     version_tag: str | None = None,
@@ -524,8 +714,11 @@ def build_green(
     skip_zip: bool = False,
     skip_verify: bool = False,
     allow_version_mismatch: bool = False,
+    managed_updates: bool = False,
+    update_source_file: Path | None = None,
 ) -> dict[str, object]:
     tag = (version_tag or f"v{APP_VERSION}").strip()
+    version_num = tag.lstrip("v")
     _validate_version_alignment(tag, allow_mismatch=allow_version_mismatch)
 
     cred_source = (credentials_file or DEFAULT_CREDENTIALS_SOURCE).resolve()
@@ -566,8 +759,30 @@ def build_green(
     _install_green_deps(runtime_dir, lock_path, embed_version)
     (runtime_dir / GREEN_LAUNCH_SCRIPT_NAME).write_text(_render_green_launch_py(), encoding="utf-8")
 
-    _copy_clean_tree(SRC_DIR, pkg_dir / "src")
-    scripts_dst = pkg_dir / "scripts"
+    use_managed = bool(managed_updates or update_source_file is not None)
+    if use_managed:
+        shutil.copy2(RELEASE_DIR / BOOTSTRAP_UPDATER_NAME, runtime_dir / BOOTSTRAP_UPDATER_NAME)
+        (runtime_dir / SITECUSTOMIZE_NAME).write_text(_render_sitecustomize_py(), encoding="utf-8")
+        (runtime_dir / RUNTIME_MANIFEST_NAME).write_text(
+            json.dumps(_render_runtime_manifest(embed_version, lock_path), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        code_root = pkg_dir / "versions" / version_num
+        code_root.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "active.json").write_text(
+            json.dumps({"version": version_num, "previous": None}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if update_source_file is not None:
+            resolved_src = update_source_file.resolve()
+            if not resolved_src.is_file():
+                raise FileNotFoundError(f"指定的更新源配置文件不存在: {resolved_src}")
+            shutil.copy2(resolved_src, pkg_dir / "update-source.json")
+    else:
+        code_root = pkg_dir
+
+    _copy_clean_tree(SRC_DIR, code_root / "src")
+    scripts_dst = code_root / "scripts"
     scripts_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO_ROOT / "scripts" / "run_wh6_workbench.py", scripts_dst / "run_wh6_workbench.py")
 
@@ -587,22 +802,29 @@ def build_green(
     (pkg_dir / LAUNCHER_NAME).write_bytes(_render_launcher_bat())
 
     build_info = {
-        "version": tag.lstrip("v"),
+        "version": version_num,
         "tag": tag,
         "commit": commit,
         "built_at": built_at,
         "python": embed_version,
         "package_kind": package_kind,
+        "managed_updates": use_managed,
         "online_trader_ref_sha": build_portable.ONLINE_TRADER_REF_SHA,
     }
-    (pkg_dir / "build_info.json").write_text(
+    (code_root / "build_info.json").write_text(
         json.dumps(build_info, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    if use_managed:
+        (code_root / UPDATE_PAYLOAD_MARKER).write_text(
+            json.dumps(_render_payload_marker(version_num, embed_version, lock_path), ensure_ascii=False, indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
 
     verify_report: dict[str, object] | None = None
     if not skip_verify:
-        verify_report = _verify_green_package(pkg_dir)
+        verify_report = _verify_green_package(pkg_dir, managed_version_dir=code_root if use_managed else None)
     # Audit AFTER offline verification so no verification side-effect artifacts ship unaudited.
     _audit_green_tree(pkg_dir, include_credentials=include_credentials, embed_version=embed_version)
 
@@ -615,6 +837,7 @@ def build_green(
     result: dict[str, object] = {
         "package_dir": str(final_dir),
         "package_kind": package_kind,
+        "managed_updates": use_managed,
         "version": tag,
         "commit": commit,
         "built_at": built_at,
@@ -640,7 +863,7 @@ def build_green(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default=f"v{APP_VERSION}", help="发布版本标记，如 v0.4.0")
+    parser.add_argument("--tag", default=f"v{APP_VERSION}", help="发布版本标记，如 v0.6.0")
     parser.add_argument(
         "--without-credentials",
         action="store_true",
@@ -653,18 +876,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-zip", action="store_true", help="仅生成绿色目录，不压缩 zip")
     parser.add_argument("--skip-verify", action="store_true", help="跳过打包后嵌入式运行时自检")
     parser.add_argument("--allow-version-mismatch", action="store_true", help="允许 --tag 与当前源码版本不一致")
-    args = parser.parse_args(argv)
-    summary = build_green(
-        version_tag=args.tag,
-        include_credentials=not args.without_credentials,
-        credentials_file=args.credentials_file,
-        embed_version=args.embed_version,
-        embed_zip=args.embed_zip,
-        embed_sha256=args.embed_sha256,
-        skip_zip=args.no_zip,
-        skip_verify=args.skip_verify,
-        allow_version_mismatch=args.allow_version_mismatch,
+    parser.add_argument(
+        "--managed-updates",
+        action="store_true",
+        help="生成受控多版本绿色包结构（versions/<ver>/ + active.json + bootstrap_updater.py）",
     )
+    parser.add_argument(
+        "--update-source",
+        type=Path,
+        default=None,
+        help="可选：将只读 update-source.json 写入受控绿色包根目录（自动启用 --managed-updates）",
+    )
+    parser.add_argument(
+        "--update-payload-only",
+        action="store_true",
+        help="仅构建轻量 app-green 更新载荷 ZIP 与 .sha256（不含 runtime/、config/、.local/）",
+    )
+    args = parser.parse_args(argv)
+    if args.update_payload_only:
+        summary = build_update_payload(
+            version_tag=args.tag,
+            embed_version=args.embed_version,
+            allow_version_mismatch=args.allow_version_mismatch,
+        )
+    else:
+        summary = build_green(
+            version_tag=args.tag,
+            include_credentials=not args.without_credentials,
+            credentials_file=args.credentials_file,
+            embed_version=args.embed_version,
+            embed_zip=args.embed_zip,
+            embed_sha256=args.embed_sha256,
+            skip_zip=args.no_zip,
+            skip_verify=args.skip_verify,
+            allow_version_mismatch=args.allow_version_mismatch,
+            managed_updates=args.managed_updates,
+            update_source_file=args.update_source,
+        )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

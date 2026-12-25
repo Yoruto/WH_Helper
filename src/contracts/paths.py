@@ -38,6 +38,14 @@ def app_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def version_root() -> Path | None:
+    """Return the active managed version directory (``versions/<ver>``) when launched via bootstrap."""
+    env_ver = os.environ.get("WH_HELPER_VERSION_DIR", "").strip()
+    if env_ver:
+        return Path(env_ver).resolve()
+    return None
+
+
 def bundle_root() -> Path:
     """Return the directory containing bundled internal package resources (``_internal`` when frozen)."""
     if is_frozen():
@@ -45,6 +53,11 @@ def bundle_root() -> Path:
         if meipass:
             return Path(meipass).resolve()
         return Path(sys.executable).resolve().parent
+    ver_dir = version_root()
+    if ver_dir is not None:
+        ver_src = (ver_dir / "src").resolve()
+        if ver_src.is_dir():
+            return ver_src
     return app_root() / "src"
 
 
@@ -138,12 +151,18 @@ def default_config_path(*, base: Path | None = None) -> Path:
 
 
 def load_build_info() -> dict[str, str]:
-    """Load version and build commit metadata (from bundled ``build_info.json`` when frozen)."""
+    """Load version and build commit metadata (from version dir or bundled ``build_info.json``)."""
     info = {"version": APP_VERSION, "commit": "dev", "built_at": ""}
-    candidates = [
-        bundle_root() / "build_info.json",
-        app_root() / "build_info.json",
-    ]
+    candidates: list[Path] = []
+    ver_dir = version_root()
+    if ver_dir is not None:
+        candidates.append(ver_dir / "build_info.json")
+    candidates.extend(
+        [
+            bundle_root() / "build_info.json",
+            app_root() / "build_info.json",
+        ]
+    )
     for path in candidates:
         if path.is_file():
             try:
