@@ -238,6 +238,8 @@ RECOVERY_ACTION_MESSAGES: dict[str, str] = {
     "RETRY_SCHEDULED": "正在排队自动重试",
     "LAUNCH_EXHAUSTED": "自动拉起终端已达失败上限，请手动检查终端后重启工作台",
     "LAUNCH_LOGIN_OK": "终端启动并登录成功",
+    "CONNECTED": "已连接到已验证的模拟终端",
+    "SAFE_DISMISS_FAILED": "安全弹窗未能自动关闭，正在退避重试",
     "NONE": "正在自动恢复连接与账户状态",
     "BLOCK_AND_ALERT": "检测到阻断弹窗，已停下并告警",
     "CANCEL_BOUNDARY_EXCEPTION": "撤单越过发送边界后异常，已转入自动核对",

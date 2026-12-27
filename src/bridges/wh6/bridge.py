@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import logging
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -25,6 +26,7 @@ from bridges.wh6.guard import (
 from bridges.wh6.launcher import launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
 from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager, _MANUAL_AUTH_ERROR_CODES
+from bridges.wh6.rpa_actor import UiPriority, WH6UiActor
 from bridges.wh6.status import parse_row_filled_qty, parse_wh6_nonneg_int, parse_wh6_order_status
 from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
@@ -415,6 +417,7 @@ class WH6Bridge:
         self._last_snapshot_mono: float = 0.0
         self._watchlist_cache: list[str] = []
         self._ui_lock = WH6_UI_LOCK
+        self._map_lock = threading.Lock()
         self._auto_start_watchdog = auto_start_watchdog
         self._recovery_config = (
             recovery_config
@@ -422,6 +425,7 @@ class WH6Bridge:
             else RecoveryConfig.from_dict(recovery_config)
         )
         self._lock_wait_timeout = max(1.0, min(5.0, float(self._recovery_config.operation_timeout_seconds)))
+        self._actor = WH6UiActor(ui_lock=self._ui_lock, default_timeout=self._lock_wait_timeout)
         self._cached_orders_filter_mode: str | None = None
         self._last_filter_probe_mono: float = 0.0
         self._last_filter_probe_at: str | None = None
@@ -457,8 +461,13 @@ class WH6Bridge:
         )
 
     def refresh_contract_map(self, contract_map: Mapping[str, str]) -> None:
-        """Refresh canonical <-> WH6 contract code maps dynamically."""
-        with self._ui_lock if hasattr(self, "_ui_lock") else WH6_UI_LOCK:
+        """Refresh canonical <-> WH6 contract code maps dynamically without contending for WH6_UI_LOCK."""
+        map_lock = getattr(self, "_map_lock", None)
+        if map_lock is not None:
+            with map_lock:
+                self._contract_map = {k.upper(): v for k, v in contract_map.items()}
+                self._reverse_map = {v.upper(): k for k, v in contract_map.items()}
+        else:
             self._contract_map = {k.upper(): v for k, v in contract_map.items()}
             self._reverse_map = {v.upper(): k for k, v in contract_map.items()}
 
@@ -538,9 +547,18 @@ class WH6Bridge:
                 "Core 尚未完成未确认委托协调，仅读取表格不足以清除恢复标记",
                 code="E_CORE_RECONCILE_PENDING",
             )
-        with self._ui_lock:
+
+        def _confirm() -> AccountSnapshot:
             self.notify_core_reconciled(has_remaining_unknown=False, note=note)
-        return snap
+            return snap
+
+        return self._actor.execute(
+            UiPriority.RECOVERY,
+            "confirm_reconciled",
+            _confirm,
+            category="RECOVERY",
+            wait_timeout=self._lock_wait_timeout,
+        )
 
     def reset_recovery_pause(self) -> None:
         if self._recovery.state.reconcile_required or self._recovery.state.in_flight_uncertain:
@@ -552,8 +570,13 @@ class WH6Bridge:
 
     def reset_launch_exhaustion(self) -> None:
         """Allow an explicit operator launch click to clear prior automatic launch exhaustion."""
-        with self._ui_lock:
-            self._recovery.reset_launch_exhaustion()
+        self._actor.execute(
+            UiPriority.RECOVERY,
+            "reset_launch_exhaustion",
+            self._recovery.reset_launch_exhaustion,
+            category="RECOVERY",
+            wait_timeout=min(2.0, self._lock_wait_timeout),
+        )
 
     def get_watchdog_status(self) -> dict[str, Any]:
         st = self._recovery.state
@@ -562,6 +585,7 @@ class WH6Bridge:
             "enabled": self._recovery_config.enabled,
             "auto_relaunch_enabled": self._recovery.auto_relaunch_enabled,
             "running": self._watchdog.is_running,
+            "phase": st.phase.value,
             "healthy": st.healthy,
             "paused": st.paused,
             "requires_manual": st.requires_manual,
@@ -585,8 +609,19 @@ class WH6Bridge:
         }
 
     def run_recovery_step(self) -> str:
-        """Invoke one serialized deterministic WH6 recovery step without bypassing UI locks."""
-        return str(self.run_serialized(self._recovery.recover_step, timeout=1.0))
+        """Invoke one serialized deterministic WH6 recovery step via the STA RPA actor."""
+        return str(
+            self._actor.execute(
+                UiPriority.RECOVERY,
+                "run_recovery_step",
+                self._recovery.recover_step,
+                category="RECOVERY",
+                wait_timeout=1.0,
+                on_start=self._watchdog.mark_operation_start,
+                on_end=self._watchdog.mark_operation_end,
+                raise_bridge_error=False,
+            )
+        )
 
     def get_blocking_dialog_summaries(self) -> list[dict[str, Any]]:
         """Collect redacted metadata for visible WH6 dialogs (read-only, zero side effects)."""
@@ -602,16 +637,18 @@ class WH6Bridge:
         return [redact_dialog_summary(dlg) for dlg in dialogs]
 
     def run_serialized(self, fn, *args, timeout: float | None = None, **kwargs):
-        """Execute any WH6 UI/Win32 operation through the single bridge serialization lock."""
-        if timeout is None:
-            with self._ui_lock:
-                return fn(*args, **kwargs)
-        if not self._ui_lock.acquire(timeout=timeout):
-            raise TimeoutError(f"WH6 UI lock busy for >{timeout:.2f}s")
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            self._ui_lock.release()
+        """Execute any WH6 UI/Win32 operation through the single STA RPA actor."""
+        wait_t = self._lock_wait_timeout if timeout is None else float(timeout)
+        return self._actor.execute(
+            UiPriority.RECOVERY,
+            getattr(fn, "__name__", "serialized_op"),
+            lambda: fn(*args, **kwargs),
+            category="RECOVERY",
+            wait_timeout=wait_t,
+            on_start=self._watchdog.mark_operation_start,
+            on_end=self._watchdog.mark_operation_end,
+            raise_bridge_error=False,
+        )
 
     def _release_unbound_pid(self) -> None:
         """Clear runtime bound PID when not explicitly pinned so restarted WH6 terminals can be rediscovered."""
@@ -724,7 +761,7 @@ class WH6Bridge:
         return self._reverse_map.get(wh6_contract.upper(), wh6_contract)
 
     def connect(self) -> BridgeStatus:
-        with self._ui_lock:
+        def _do_connect() -> BridgeStatus:
             try:
                 proc = self._verify_expected_process(self.pid)
             except WH6SafetyError as exc:
@@ -746,13 +783,25 @@ class WH6Bridge:
                         self._recovery.state.last_action = "IDLE_WAIT_STRATEGY_START"
                 raise BridgeError(str(exc), code=code) from exc
             self._bind_process(proc)
+            st = self._recovery.state
+            if st.launch_exhausted or st.auth_blocked or st.paused or not st.healthy:
+                self._recovery.mark_terminal_verified_ready(action="CONNECTED")
             if self._auto_start_watchdog and self._recovery_config.enabled:
                 self._watchdog.start()
             return self.get_status()
 
+        return self._actor.execute(
+            UiPriority.RECOVERY,
+            "connect",
+            _do_connect,
+            category="RECOVERY",
+            wait_timeout=self._lock_wait_timeout,
+        )
+
     def launch_and_login(self) -> BridgeStatus:
         """Launch WH6 simulation terminal if not running and log in using local credentials."""
-        with self._ui_lock:
+
+        def _do_launch() -> BridgeStatus:
             if self._recovery.state.launch_exhausted:
                 limit = max(1, int(self._recovery_config.max_launch_failures))
                 msg = self._recovery.state.paused_reason or (
@@ -785,15 +834,20 @@ class WH6Bridge:
                 raise
             self._recovery.record_launch_success()
             self._bind_process(proc)
-            st = self._recovery.state
-            if not (st.paused or st.auth_blocked or st.in_flight_uncertain or st.reconcile_required):
-                st.healthy = True
-                st.auto_recovering = False
-                st.last_error = None
-                st.last_action = "LAUNCH_LOGIN_OK"
+            self._recovery.mark_terminal_verified_ready(action="LAUNCH_LOGIN_OK")
             if self._auto_start_watchdog and self._recovery_config.enabled:
                 self._watchdog.start()
             return self.get_status()
+
+        return self._actor.execute(
+            UiPriority.RECOVERY,
+            "launch_and_login",
+            _do_launch,
+            category="RECOVERY",
+            wait_timeout=max(55.0, self._lock_wait_timeout),
+            on_start=self._watchdog.mark_operation_start,
+            on_end=self._watchdog.mark_operation_end,
+        )
 
     def _reset_orders_filter_cache(self) -> None:
         self._cached_orders_filter_mode = None
@@ -913,6 +967,8 @@ class WH6Bridge:
 
     def disconnect(self, timeout: float = 2.0) -> bool:
         if not self._watchdog.stop(timeout=timeout):
+            return False
+        if not self._actor.stop(timeout=timeout):
             return False
         if not self._ui_lock.acquire(timeout=timeout):
             return False
@@ -1214,6 +1270,7 @@ class WH6Bridge:
                 "version": self._process.wh6_version,
                 "exe_path": self._process.exe_path,
                 "watchdog": self.get_watchdog_status(),
+                "rpa_actor": self._actor.stats(),
                 "orders_filter_mode": getattr(self, "_cached_orders_filter_mode", None),
                 "filter_probe_reason": getattr(self, "_last_filter_probe_reason", "") or None,
                 "last_filter_probe_at": getattr(self, "_last_filter_probe_at", None),
@@ -1413,8 +1470,7 @@ class WH6Bridge:
         return snap
 
     def get_account(self) -> AccountSnapshot:
-        self._acquire_ui_lock_bounded("get_account")
-        try:
+        def _do_get() -> AccountSnapshot:
             self._watchdog.mark_operation_start("get_account", category="READ")
             try:
                 raw = self._read_raw_account()
@@ -1425,8 +1481,16 @@ class WH6Bridge:
                 raw,
                 orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
             )
-        finally:
-            self._ui_lock.release()
+
+        return self._actor.execute(
+            UiPriority.LIGHT_POLL,
+            "get_account",
+            _do_get,
+            category="READ",
+            wait_timeout=max(self._lock_wait_timeout, self._recovery_config.operation_timeout_seconds),
+            queue_timeout=self._lock_wait_timeout,
+            coalesce_key="get_account",
+        )
 
     def get_full_account_with_trades(
         self,
@@ -1447,8 +1511,8 @@ class WH6Bridge:
         now_mono = time.monotonic()
         if not force and self._last_trades_sync_mono > 0.0 and (now_mono - self._last_trades_sync_mono) < interval:
             return self.get_account()
-        self._acquire_ui_lock_bounded("get_full_account_with_trades")
-        try:
+
+        def _do_get_trades() -> AccountSnapshot:
             self._watchdog.mark_operation_start("get_full_account_with_trades", category="READ")
             try:
                 raw = self._read_raw_account(include_trades=True)
@@ -1462,8 +1526,15 @@ class WH6Bridge:
                 raw,
                 orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
             )
-        finally:
-            self._ui_lock.release()
+
+        return self._actor.execute(
+            UiPriority.RECONCILE_PROBE,
+            "get_full_account_with_trades",
+            _do_get_trades,
+            category="READ",
+            wait_timeout=max(self._lock_wait_timeout, self._recovery_config.operation_timeout_seconds),
+            queue_timeout=self._lock_wait_timeout,
+        )
 
     def get_full_orders_account(
         self,
@@ -1488,8 +1559,8 @@ class WH6Bridge:
             or self._last_trades_sync_mono <= 0.0
             or (now_mono - self._last_trades_sync_mono) >= trades_interval
         )
-        self._acquire_ui_lock_bounded("get_full_orders_account")
-        try:
+
+        def _do_get_full_orders() -> AccountSnapshot:
             self._watchdog.mark_operation_start("get_full_orders_account", category="READ")
             try:
                 raw = self._read_raw_account(include_trades=True) if want_trades else self._read_raw_account()
@@ -1542,8 +1613,15 @@ class WH6Bridge:
                 raw,
                 orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
             )
-        finally:
-            self._ui_lock.release()
+
+        return self._actor.execute(
+            UiPriority.RECONCILE_PROBE if urgent else UiPriority.LIGHT_POLL,
+            "get_full_orders_account",
+            _do_get_full_orders,
+            category="READ",
+            wait_timeout=max(self._lock_wait_timeout, self._recovery_config.operation_timeout_seconds),
+            queue_timeout=self._lock_wait_timeout,
+        )
 
     def get_positions(self) -> list[Position]:
         return self.get_account().positions or []
@@ -1571,8 +1649,8 @@ class WH6Bridge:
         check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     ) -> ExecutionResult:
         self._check_manual_auth_gate()
-        self._acquire_ui_lock_bounded(f"submit_order:{intent.contract}")
-        try:
+
+        def _do_submit() -> ExecutionResult:
             self._check_manual_auth_gate()
             executor = self._ensure_connected()
             wh6_contract = self.to_wh6_contract(intent.contract)
@@ -1678,8 +1756,16 @@ class WH6Bridge:
                 contract=intent.contract,
                 raw_details=raw_details,
             )
-        finally:
-            self._ui_lock.release()
+
+        prio = UiPriority.URGENT_CLOSE if intent.offset != "OPEN" else UiPriority.OPEN
+        return self._actor.execute(
+            prio,
+            f"submit_order:{intent.contract}",
+            _do_submit,
+            category="WRITE_PRE_SEND",
+            wait_timeout=max(35.0, float(self._recovery_config.operation_timeout_seconds) + 10.0),
+            queue_timeout=self._lock_wait_timeout,
+        )
 
     def cancel_order(
         self,
@@ -1689,8 +1775,8 @@ class WH6Bridge:
         check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
     ) -> ExecutionResult:
         self._check_manual_auth_gate()
-        self._acquire_ui_lock_bounded(f"cancel_order:{order_id}")
-        try:
+
+        def _do_cancel() -> ExecutionResult:
             self._check_manual_auth_gate()
             executor = self._ensure_connected()
             cancel_boundary_crossed = False
@@ -1763,8 +1849,15 @@ class WH6Bridge:
                 order_id=order_id,
                 raw_details=raw_details,
             )
-        finally:
-            self._ui_lock.release()
+
+        return self._actor.execute(
+            UiPriority.CANCEL,
+            f"cancel_order:{order_id}",
+            _do_cancel,
+            category="WRITE_PRE_SEND",
+            wait_timeout=max(35.0, float(self._recovery_config.operation_timeout_seconds) + 10.0),
+            queue_timeout=self._lock_wait_timeout,
+        )
 
     def get_watchlist(self) -> list[str]:
         self._acquire_ui_lock_bounded("get_watchlist")

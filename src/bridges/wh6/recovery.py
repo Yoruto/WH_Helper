@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 import time
 from typing import Any, Callable
 
@@ -96,10 +97,25 @@ class RecoveryConfig:
         )
 
 
+class TerminalPhase(str, Enum):
+    """Single-source-of-truth lifecycle phase for the WH6 simulation terminal."""
+
+    IDLE_WAIT_START = "IDLE_WAIT_START"
+    DISCONNECTED = "DISCONNECTED"
+    LAUNCHING = "LAUNCHING"
+    AUTH_BLOCKED = "AUTH_BLOCKED"
+    LAUNCH_EXHAUSTED = "LAUNCH_EXHAUSTED"
+    SNAPSHOT_PENDING = "SNAPSHOT_PENDING"
+    DEGRADED_READ = "DEGRADED_READ"
+    DEGRADED_POPUP = "DEGRADED_POPUP"
+    READY = "READY"
+
+
 @dataclass
 class RecoveryState:
     """Mutable health & recovery state exposed by WH6Bridge."""
 
+    phase: TerminalPhase = TerminalPhase.READY
     healthy: bool = True
     paused: bool = False
     requires_manual: bool = False
@@ -119,6 +135,88 @@ class RecoveryState:
     last_retry_at: float = 0.0
     next_retry_at: float = 0.0
     alerts: list[str] = field(default_factory=list)
+
+    def transition(
+        self,
+        new_phase: TerminalPhase,
+        *,
+        action: str | None = None,
+        error: str | None = None,
+        paused_reason: str | None = None,
+        alert: str | None = None,
+        clear_launch_exhausted: bool = False,
+    ) -> None:
+        """Atomically transition lifecycle phase and keep legacy boolean flags strictly consistent.
+
+        Never clears orthogonal order-reconciliation flags (`reconcile_required`, `in_flight_uncertain`).
+        """
+        self.phase = new_phase
+        if new_phase == TerminalPhase.READY:
+            self.healthy = True
+            self.paused = False
+            self.requires_manual = False
+            self.auth_blocked = False
+            self.auto_recovering = False
+            self.snapshot_pending = False
+            self.read_degraded = False
+            self.paused_reason = None
+            self.last_error = None
+            self.retry_count = 0
+            self.backoff_step = 0
+            self.next_retry_at = 0.0
+            if clear_launch_exhausted:
+                self.launch_exhausted = False
+                self.launch_failure_count = 0
+        elif new_phase == TerminalPhase.AUTH_BLOCKED:
+            self.healthy = False
+            self.paused = True
+            self.requires_manual = True
+            self.auth_blocked = True
+            self.auto_recovering = False
+            if paused_reason is not None:
+                self.paused_reason = paused_reason
+                self.last_error = paused_reason
+        elif new_phase == TerminalPhase.LAUNCH_EXHAUSTED:
+            self.healthy = False
+            self.paused = True
+            self.requires_manual = True
+            self.launch_exhausted = True
+            self.auto_recovering = False
+            if paused_reason is not None:
+                self.paused_reason = paused_reason
+                self.last_error = paused_reason
+        elif new_phase == TerminalPhase.SNAPSHOT_PENDING:
+            self.healthy = False
+            self.paused = False
+            self.requires_manual = False
+            self.auth_blocked = False
+            self.paused_reason = None
+            self.snapshot_pending = True
+            self.auto_recovering = True
+            if clear_launch_exhausted:
+                self.launch_exhausted = False
+                self.launch_failure_count = 0
+        elif new_phase == TerminalPhase.DEGRADED_POPUP:
+            self.healthy = False
+            self.auto_recovering = True
+        elif new_phase == TerminalPhase.DEGRADED_READ:
+            self.read_degraded = True
+        elif new_phase == TerminalPhase.DISCONNECTED:
+            self.healthy = False
+            self.auto_recovering = True
+        elif new_phase == TerminalPhase.IDLE_WAIT_START:
+            self.healthy = False
+            self.auto_recovering = False
+        elif new_phase == TerminalPhase.LAUNCHING:
+            self.healthy = False
+            self.auto_recovering = True
+
+        if action is not None:
+            self.last_action = action
+        if error is not None:
+            self.last_error = error
+        if alert:
+            self.record_alert(alert)
 
     def record_alert(self, msg: str) -> None:
         stamp = datetime.now(_BEIJING).strftime("%H:%M:%S")
@@ -192,21 +290,10 @@ class WH6RecoveryManager:
         self.state = RecoveryState()
 
     def reset_pause(self) -> None:
-        """Clear manual pause latch after operator resolves captcha/unknown blocker."""
-        self.state.paused = False
-        self.state.requires_manual = False
-        self.state.auth_blocked = False
-        self.state.auto_recovering = False
-        self.state.snapshot_pending = False
-        self.state.read_degraded = False
+        """Clear manual pause latch after operator resolves captcha/unknown blocker (preserves launch_exhausted)."""
         self.state.reconcile_required = False
         self.state.in_flight_uncertain = False
-        self.state.paused_reason = None
-        self.state.retry_count = 0
-        self.state.backoff_step = 0
-        self.state.next_retry_at = 0.0
-        self.state.last_error = None
-        self.state.healthy = True
+        self.state.transition(TerminalPhase.READY, clear_launch_exhausted=False)
 
     def clear_auth_blocker(self) -> None:
         """Clear manual authentication/account blocker once terminal state is verified valid."""
@@ -217,6 +304,16 @@ class WH6RecoveryManager:
         self.state.retry_count = 0
         self.state.backoff_step = 0
         self.state.next_retry_at = 0.0
+        if self.state.phase == TerminalPhase.AUTH_BLOCKED:
+            self.state.phase = TerminalPhase.DISCONNECTED
+
+    def mark_terminal_verified_ready(self, *, action: str = "HEALTHY") -> None:
+        """Transition terminal lifecycle to READY after a verified live process/login is bound."""
+        self.state.transition(
+            TerminalPhase.READY,
+            action=action,
+            clear_launch_exhausted=True,
+        )
 
     def _schedule_backoff_retry(
         self,
@@ -246,6 +343,7 @@ class WH6RecoveryManager:
     def record_launch_success(self) -> None:
         """Reset consecutive launch failure counter after a successful launch/login."""
         self.state.launch_failure_count = 0
+        self.state.launch_exhausted = False
 
     def reset_launch_exhaustion(self) -> None:
         """Clear automatic launch exhaustion latch on explicit operator retry."""
@@ -260,6 +358,7 @@ class WH6RecoveryManager:
             self.state.paused_reason = None
             self.state.last_error = None
             self.state.last_action = "NONE"
+            self.state.phase = TerminalPhase.DISCONNECTED
 
     def record_launch_failure(self, exc: Exception) -> tuple[bool, str]:
         """Record a launch/relaunch failure and latch exhaustion for the workbench lifetime."""
@@ -270,15 +369,12 @@ class WH6RecoveryManager:
                 f"WH6 自动拉起已连续失败 {self.state.launch_failure_count}/{limit} 次，"
                 f"本次工作台运行期间不再尝试拉起；请检查终端或关闭并重新打开工作台后重试（最后错误: {exc}）"
             )
-            self.state.launch_exhausted = True
-            self.state.healthy = False
-            self.state.auto_recovering = False
-            self.state.paused = True
-            self.state.requires_manual = True
-            self.state.paused_reason = msg
-            self.state.last_action = "LAUNCH_EXHAUSTED"
-            self.state.last_error = msg
-            self.state.record_alert(msg)
+            self.state.transition(
+                TerminalPhase.LAUNCH_EXHAUSTED,
+                action="LAUNCH_EXHAUSTED",
+                paused_reason=msg,
+                alert=msg,
+            )
             return True, msg
         return False, str(exc)
 
@@ -314,40 +410,41 @@ class WH6RecoveryManager:
                     )
                 snapshot_ready = False
                 self.state.last_error = str(exc)
-        self.state.healthy = snapshot_ready
-        self.state.paused = False
-        self.state.requires_manual = False
-        self.state.auth_blocked = False
-        self.state.paused_reason = None
-        self.state.retry_count = 0
-        self.state.launch_failure_count = 0
-        self.state.backoff_step = 0
-        self.state.next_retry_at = 0.0
         if not snapshot_ready:
-            self.state.snapshot_pending = True
-            self.state.auto_recovering = True
-            self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
-            self.state.record_alert("WH6 进程已重绑，账户快照暂未就绪，将继续自动查询")
+            self.state.transition(
+                TerminalPhase.SNAPSHOT_PENDING,
+                action="REBOUND_AWAITING_SNAPSHOT",
+                alert="WH6 进程已重绑，账户快照暂未就绪，将继续自动查询",
+                clear_launch_exhausted=True,
+            )
             return "RECOVERED_SNAPSHOT_PENDING"
-        self.state.snapshot_pending = False
-        self.state.auto_recovering = False
-        self.state.read_degraded = False
-        self.state.last_error = None
-        self.state.last_action = action
-        if alert:
-            self.state.record_alert(alert)
+        self.state.transition(
+            TerminalPhase.READY,
+            action=action,
+            alert=alert,
+            clear_launch_exhausted=True,
+        )
         return "RECOVERED"
 
     def _pause(self, reason: str, *, manual: bool = True, auth_blocked: bool = False) -> str:
-        self.state.healthy = False
-        self.state.paused = True
-        self.state.requires_manual = manual
-        self.state.auth_blocked = auth_blocked
-        self.state.auto_recovering = False
-        self.state.paused_reason = reason
-        self.state.last_error = reason
-        self.state.last_action = "PAUSED"
-        self.state.record_alert(reason)
+        if auth_blocked:
+            self.state.transition(
+                TerminalPhase.AUTH_BLOCKED,
+                action="PAUSED",
+                paused_reason=reason,
+                alert=reason,
+            )
+            self.state.requires_manual = manual
+        else:
+            self.state.healthy = False
+            self.state.paused = True
+            self.state.requires_manual = manual
+            self.state.auth_blocked = False
+            self.state.auto_recovering = False
+            self.state.paused_reason = reason
+            self.state.last_error = reason
+            self.state.last_action = "PAUSED"
+            self.state.record_alert(reason)
         return "PAUSED"
 
     def recover_step(self, *, force_account_tab: bool = False) -> str:
@@ -360,14 +457,17 @@ class WH6RecoveryManager:
 
         # True manual auth blockers (captcha / account mismatch / ambiguous process)
         # do NOT repeat login attempts, but still allow read-only resolution detection.
+        # Benign SAFE_DISMISS dialogs (e.g. update tips / disclaimers) are swept first so they
+        # cannot permanently pin auth_blocked after the operator finishes logging in.
         if self.state.auth_blocked:
             try:
                 proc = self._verify(self.pid)
                 dialogs = self._collect_dialogs(proc.pid)
-                if not dialogs:
-                    self.clear_auth_blocker()
-                else:
-                    return "MANUAL_AUTH_REQUIRED"
+                if dialogs:
+                    decs = self.popup_guard.sweep(dialogs, allow_expected_confirm=False)
+                    if self.popup_guard.has_blocking_alert(decs) is not None:
+                        return "MANUAL_AUTH_REQUIRED"
+                self.clear_auth_blocker()
             except WH6SafetyError:
                 return "MANUAL_AUTH_REQUIRED"
 
@@ -436,6 +536,16 @@ class WH6RecoveryManager:
                     error=str(launch_exc),
                     alert=f"WH6 自动重连暂未成功，将按退避策略继续重试: {launch_exc}",
                 )
+            except Exception as launch_exc:
+                exhausted, _msg = self.record_launch_failure(launch_exc)
+                if exhausted:
+                    return "LAUNCH_EXHAUSTED"
+                return self._schedule_backoff_retry(
+                    time.monotonic(),
+                    action="RELAUNCH_FAILED",
+                    error=str(launch_exc),
+                    alert=f"WH6 自动重连发生异常，将按退避策略继续重试: {launch_exc}",
+                )
 
         # Process verified: sweep popups via L1 PopupGuard
         dialogs = self._collect_dialogs(proc.pid)
@@ -443,6 +553,18 @@ class WH6RecoveryManager:
             decisions = self.popup_guard.sweep(dialogs, allow_expected_confirm=False)
             for dlg, dec in zip(dialogs, decisions):
                 if dec.category == PopupCategory.SAFE_DISMISS:
+                    if dec.dismissed is False or dec.action == "BLOCK_AND_ALERT":
+                        self.state.transition(
+                            TerminalPhase.DEGRADED_POPUP,
+                            action="SAFE_DISMISS_FAILED",
+                            error=dec.reason,
+                            alert=f"安全弹窗未能关闭，将退避重试: {dec.reason}",
+                        )
+                        return self._schedule_backoff_retry(
+                            time.monotonic(),
+                            action="SAFE_DISMISS_FAILED",
+                            error=dec.reason,
+                        )
                     self.state.last_action = f"DISMISSED:{dec.rule_name}"
                     continue
                 if dec.category == PopupCategory.CRITICAL_ALERT:
@@ -493,6 +615,16 @@ class WH6RecoveryManager:
                                 error=str(rec_exc),
                                 alert=f"断线重连暂未成功，将继续自动重试: {rec_exc}",
                             )
+                        except Exception as rec_exc:
+                            exhausted, _msg = self.record_launch_failure(rec_exc)
+                            if exhausted:
+                                return "LAUNCH_EXHAUSTED"
+                            return self._schedule_backoff_retry(
+                                time.monotonic(),
+                                action="DISCONNECT_RETRY_SCHEDULED",
+                                error=str(rec_exc),
+                                alert=f"断线重连发生异常，将继续自动重试: {rec_exc}",
+                            )
                     self.state.record_alert(f"收到关键交易提示: {dec.reason}")
                     self.state.last_error = dec.reason
                     self.state.last_action = "CRITICAL_ALERT_LOGGED"
@@ -520,6 +652,7 @@ class WH6RecoveryManager:
             or not self.state.healthy
             or self.state.auto_recovering
             or self.state.read_degraded
+            or self.state.launch_exhausted
             or self.state.last_action
             in {
                 "UNKNOWN_POPUP_OBSERVED",
@@ -527,31 +660,43 @@ class WH6RecoveryManager:
                 "DISCONNECT_RETRY_SCHEDULED",
                 "REBOUND_AWAITING_SNAPSHOT",
                 "READ_TIMEOUT_DEGRADED",
+                "SAFE_DISMISS_FAILED",
+                "LAUNCH_EXHAUSTED",
                 "COOLDOWN",
             }
         )
         if needs_account_verify and self._verify_account is not None:
+            if self.state.last_action == "REBOUND_AWAITING_SNAPSHOT" and self.state.next_retry_at > now_mono:
+                return "RECOVERED_SNAPSHOT_PENDING"
             try:
                 if bool(self._verify_account(proc.pid)):
-                    self.state.snapshot_pending = False
-                    self.state.auto_recovering = False
-                    self.state.read_degraded = False
-                    self.state.last_error = None
-                    self.state.last_action = "SNAPSHOT_RECOVERED"
+                    self.state.transition(
+                        TerminalPhase.READY,
+                        action="SNAPSHOT_RECOVERED",
+                        clear_launch_exhausted=True,
+                    )
                 else:
-                    self.state.healthy = False
-                    self.state.auto_recovering = True
-                    self.state.snapshot_pending = True
-                    self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
+                    self.state.transition(
+                        TerminalPhase.SNAPSHOT_PENDING,
+                        action="REBOUND_AWAITING_SNAPSHOT",
+                    )
+                    delay = compute_backoff_seconds(self.state.backoff_step, self.config.retry_cooldown_seconds)
+                    self.state.backoff_step = min(self.state.backoff_step + 1, len(_BACKOFF_LADDER) - 1)
+                    self.state.last_retry_at = now_mono
+                    self.state.next_retry_at = now_mono + delay
                     return "RECOVERED_SNAPSHOT_PENDING"
             except (BridgeError, WH6SafetyError) as exc:
                 if isinstance(exc, BridgeError) and exc.code in _MANUAL_AUTH_ERROR_CODES:
                     return self._pause(f"账户校验失败: {exc}", manual=True, auth_blocked=True)
-                self.state.healthy = False
-                self.state.auto_recovering = True
-                self.state.snapshot_pending = True
-                self.state.last_error = str(exc)
-                self.state.last_action = "REBOUND_AWAITING_SNAPSHOT"
+                self.state.transition(
+                    TerminalPhase.SNAPSHOT_PENDING,
+                    action="REBOUND_AWAITING_SNAPSHOT",
+                    error=str(exc),
+                )
+                delay = compute_backoff_seconds(self.state.backoff_step, self.config.retry_cooldown_seconds)
+                self.state.backoff_step = min(self.state.backoff_step + 1, len(_BACKOFF_LADDER) - 1)
+                self.state.last_retry_at = now_mono
+                self.state.next_retry_at = now_mono + delay
                 return "RECOVERED_SNAPSHOT_PENDING"
 
         if force_account_tab:
@@ -572,20 +717,24 @@ class WH6RecoveryManager:
                 self.state.last_action = "NAV_RECOVERY_FAILED"
                 return "NAV_FAILED"
 
-        self.state.healthy = True
-        self.state.auto_recovering = False
-        self.state.read_degraded = False
-        self.state.retry_count = 0
-        self.state.backoff_step = 0
-        self.state.next_retry_at = 0.0
-        self.state.last_error = None
-        if self.state.last_action in {
-            "NONE",
-            "UNKNOWN_POPUP_OBSERVED",
-            "RELAUNCH_FAILED",
-            "DISCONNECT_RETRY_SCHEDULED",
-            "COOLDOWN",
-            "READ_TIMEOUT_DEGRADED",
-        }:
-            self.state.last_action = "HEALTHY"
+        next_action = (
+            "HEALTHY"
+            if self.state.last_action
+            in {
+                "NONE",
+                "UNKNOWN_POPUP_OBSERVED",
+                "RELAUNCH_FAILED",
+                "DISCONNECT_RETRY_SCHEDULED",
+                "COOLDOWN",
+                "READ_TIMEOUT_DEGRADED",
+                "SAFE_DISMISS_FAILED",
+                "LAUNCH_EXHAUSTED",
+            }
+            else None
+        )
+        self.state.transition(
+            TerminalPhase.READY,
+            action=next_action,
+            clear_launch_exhausted=True,
+        )
         return "HEALTHY"

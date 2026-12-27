@@ -12,6 +12,7 @@ import win32gui
 import win32process
 
 from bridges.wh6.guard import read_window_text
+from bridges.wh6.rpa_preflight import get_bounded_uia, is_trading_login_dialog_hwnd, send_message_timeout
 from bridges.wh6.ui_tree.classifier import ScreenClassifier, VisibleWindowSnapshot
 from bridges.wh6.ui_tree.popup_guard import DialogObservation
 from bridges.wh6.ui_tree.schema import UITransition, WH6UIMap
@@ -43,12 +44,16 @@ def collect_visible_windows(pid: int) -> list[VisibleWindowSnapshot]:
     snapshots: list[VisibleWindowSnapshot] = []
 
     def _cb(hwnd: int, _: Any) -> bool:
-        if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+        try:
+            if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+                return True
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            cls = win32gui.GetClassName(hwnd)
+            title = read_window_text(hwnd).strip()
+            enabled = bool(win32gui.IsWindowEnabled(hwnd))
+        except win32gui.error:
             return True
-        if not win32gui.IsWindowVisible(hwnd):
-            return True
-        cls = win32gui.GetClassName(hwnd)
-        title = read_window_text(hwnd).strip()
         ctrl_ids: set[str] = set()
         if cls == "#32770":
 
@@ -73,13 +78,16 @@ def collect_visible_windows(pid: int) -> list[VisibleWindowSnapshot]:
                 title=title,
                 class_name=cls,
                 is_foreground=(hwnd == fg),
-                is_enabled=bool(win32gui.IsWindowEnabled(hwnd)),
+                is_enabled=enabled,
                 visible_control_ids=frozenset(ctrl_ids),
             )
         )
         return True
 
-    win32gui.EnumWindows(_cb, None)
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except win32gui.error:
+        pass
     return snapshots
 
 
@@ -112,6 +120,7 @@ def collect_dialogs(
     *,
     exclude_hwnds: set[int] | None = None,
     include_empty_title: bool = True,
+    include_login_dialog: bool = False,
 ) -> list[DialogObservation]:
     """Collect visible popup `#32770` dialogs belonging to `pid`, excluding main/account screens."""
     excluded = set(exclude_hwnds or ())
@@ -122,6 +131,8 @@ def collect_dialogs(
         if win.class_name != "#32770":
             continue
         if _is_known_screen_window(win, ui_map):
+            continue
+        if not include_login_dialog and is_trading_login_dialog_hwnd(win.hwnd):
             continue
         if not include_empty_title and not win.title:
             continue
@@ -165,8 +176,8 @@ def _check_consent_checkbox_if_needed(obs: DialogObservation, btn_hwnd: int) -> 
     if checkbox_hwnd is None:
         return
     try:
-        checked = win32gui.SendMessage(checkbox_hwnd, win32con.BM_GETCHECK, 0, 0)
-        if checked != win32con.BST_CHECKED:
+        ok_chk, checked = send_message_timeout(checkbox_hwnd, win32con.BM_GETCHECK, 0, 0, timeout_ms=2000)
+        if ok_chk and checked != win32con.BST_CHECKED:
             win32gui.PostMessage(checkbox_hwnd, win32con.BM_CLICK, 0, 0)
             wait_until = time.monotonic() + 0.4
             while time.monotonic() < wait_until:
@@ -232,8 +243,7 @@ def _send_hotkey(action: str) -> None:
 
 
 def _click_tab_by_name(acct_hwnd: int, tab_name: str) -> bool:
-    uia = comtypes.client.GetModule("UIAutomationCore.dll")
-    client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+    uia, client = get_bounded_uia()
     root = client.ElementFromHandle(acct_hwnd)
     cond = client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TabItemControlTypeId)
     tabs = root.FindAll(uia.TreeScope_Descendants, cond)

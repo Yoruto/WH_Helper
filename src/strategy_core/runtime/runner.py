@@ -50,6 +50,7 @@ from strategy_core.execution.types import BrokerOrderState, CancelCapability, Ca
 from strategy_core.market.ctp_adapter import create_ctp_market_client, snapshot_to_dsv_tick
 from strategy_core.runtime.bars import BarAggregator
 from strategy_core.runtime.reconcile_coordinator import (
+    CANCEL_SEND_POSSIBLE_RECHECK_SECONDS,
     evaluate_cancel_recovery,
     is_pending_uncertain as _coord_is_pending_uncertain,
     plan_reconciliation,
@@ -219,14 +220,19 @@ def _auto_cancel_unmatched_open_orders(
     last_cancel_at = float(rec.get("last_cancel_at") or 0.0)
     cur_status = rec.get("status")
     if cur_status == CancelStatus.SEND_POSSIBLE.value:
-        return {
-            "decision": {
-                "reason": "ACTIVE_OPEN_ORDER_EXISTS",
-                "order_id": order_id,
-                "cancel_uncertain": True,
-                "warnings": reconcile_warnings,
-            }
-        }, None
+        if (now_ts - last_cancel_at) >= CANCEL_SEND_POSSIBLE_RECHECK_SECONDS:
+            rec["status"] = CancelStatus.CALL_RETURNED.value
+            cur_status = CancelStatus.CALL_RETURNED.value
+            reconcile_warnings.append(f"EXTERNAL_CANCEL_SEND_POSSIBLE_RECOVERED:{order_id}")
+        else:
+            return {
+                "decision": {
+                    "reason": "ACTIVE_OPEN_ORDER_EXISTS",
+                    "order_id": order_id,
+                    "cancel_uncertain": True,
+                    "warnings": reconcile_warnings,
+                }
+            }, None
     if attempts >= MAX_CANCEL_ATTEMPTS or (now_ts - last_cancel_at) < CANCEL_RETRY_INTERVAL_SECONDS:
         return None
     if check_execution_allowed is not None:
@@ -286,6 +292,20 @@ def _auto_cancel_unmatched_open_orders(
             contract=contract_id,
             raw_details={
                 "error_code": exc.code,
+                "definitely_not_sent": is_not_sent,
+                "send_possible": not is_not_sent,
+            },
+        )
+    except Exception as exc:
+        is_not_sent = not cancel_boundary_crossed
+        res = ExecutionResult(
+            ok=False,
+            status=OrderStatus.REJECTED if is_not_sent else OrderStatus.UNKNOWN,
+            reason=f"撤单发生非预期异常: {type(exc).__name__}: {exc}",
+            order_id=order_id,
+            contract=contract_id,
+            raw_details={
+                "error_code": f"E_UNEXPECTED_{type(exc).__name__}",
                 "definitely_not_sent": is_not_sent,
                 "send_possible": not is_not_sent,
             },
@@ -592,18 +612,25 @@ def run_once(
     if state.get("persist_error"):
         recovered_save = False
         if store is not None and all_states is not None:
+            saved_errors = {
+                cid_k: st_v.pop("persist_error", None)
+                for cid_k, st_v in all_states.items()
+                if isinstance(st_v, dict) and "persist_error" in st_v
+            }
             try:
                 _save_state_with_short_retry(store, all_states)
-                state.pop("persist_error", None)
                 recovered_save = True
             except Exception as exc:
+                for cid_k, prev_err in saved_errors.items():
+                    if prev_err is not None and isinstance(all_states.get(cid_k), dict):
+                        all_states[cid_k]["persist_error"] = prev_err
                 state["persist_error"] = f"状态写盘持续失败: {exc}"
         if not recovered_save:
             persist_err = str(state.get("persist_error") or "STATE_PERSIST_DIRTY")
             reconcile_warnings.append(f"STATE_PERSIST_FAILED:{persist_err}")
             eff_check_execution_allowed = lambda _err=persist_err: (False, f"STATE_PERSIST_DIRTY:{_err}")
 
-    if calendar_unknown:
+    if calendar_unknown and state.get("position") is None and state.get("pending_order") is None:
         return {
             "decision": {
                 "reason": "CALENDAR_COVERAGE_UNKNOWN",
@@ -869,6 +896,20 @@ def run_once(
                         contract=target_contract,
                         raw_details={
                             "error_code": exc.code,
+                            "definitely_not_sent": is_not_sent,
+                            "send_possible": not is_not_sent,
+                        },
+                    )
+                except Exception as exc:
+                    is_not_sent = not cancel_boundary_crossed
+                    res = ExecutionResult(
+                        ok=False,
+                        status=OrderStatus.REJECTED if is_not_sent else OrderStatus.UNKNOWN,
+                        reason=f"撤单发生非预期异常: {type(exc).__name__}: {exc}",
+                        order_id=order_id,
+                        contract=target_contract,
+                        raw_details={
+                            "error_code": f"E_UNEXPECTED_{type(exc).__name__}",
                             "definitely_not_sent": is_not_sent,
                             "send_possible": not is_not_sent,
                         },
@@ -1279,6 +1320,16 @@ def run_once(
                 sched_may_dispatch = sched_decision.may_dispatch
                 sched_verdict = sched_decision.reason
             if sched_may_dispatch and sched_limit > 0:
+                sched_retry_cd = max(0.0, min(5.0, float(eff_settings.get("exit_retry_cooldown_seconds", 2.0) or 2.0)))
+                last_sched_retry = float(state.get("last_scheduled_close_fail_at") or 0.0)
+                if sched_retry_cd > 0 and last_sched_retry > 0.0 and (exit_now_ts - last_sched_retry) < sched_retry_cd:
+                    return {
+                        "decision": {
+                            "reason": "SCHEDULED_CLOSE_COOLDOWN",
+                            "remaining": 0,
+                            "warnings": reconcile_warnings,
+                        }
+                    }, None
                 intents, close_res = _dispatch_close(
                     state=state,
                     contract_id=target_contract,
@@ -1297,6 +1348,10 @@ def run_once(
                     check_execution_allowed=close_exec_check,
                     now_ts=exit_now_ts,
                 )
+                if close_res is not None and not close_res.ok and state.get("pending_order") is None:
+                    state["last_scheduled_close_fail_at"] = exit_now_ts
+                elif close_res is not None and (close_res.ok or state.get("pending_order") is not None):
+                    state.pop("last_scheduled_close_fail_at", None)
                 if close_res is not None and (close_res.raw_details or {}).get("persist_save_error"):
                     reconcile_warnings.append(f"STATE_PERSIST_FAILED:{close_res.raw_details['persist_save_error']}")
                 return {
@@ -1702,6 +1757,15 @@ def run_once(
                 "intents": conv_intents,
                 "warnings": reconcile_warnings,
             }, conv_res
+
+    if calendar_unknown:
+        return {
+            "decision": {
+                "reason": "CALENDAR_COVERAGE_UNKNOWN",
+                "calendar_status": session.calendar_status,
+                "warnings": reconcile_warnings,
+            }
+        }, None
 
     if not allow_entry:
         return {
@@ -2153,6 +2217,7 @@ class MultiSymbolRunner:
         self._quote_reject_log_at: dict[tuple[str, str], float] = {}
         self._last_pending_reconcile_mono: float = 0.0
         self._pending_reconcile_interval: float = 2.0
+        self._last_all_orders_escalation_mono: float = 0.0
         self._last_valid_account: AccountSnapshot | None = None
         self._account_sync_failures: int = 0
         self._account_sync_next_retry_mono: float = 0.0
@@ -2452,7 +2517,12 @@ class MultiSymbolRunner:
 
     def _needs_full_orders_scope(self, snapshot: AccountSnapshot | None = None) -> bool:
         """Return True when pending absence confirmation or 2411 startup fallback requires ALL orders scope."""
-        return plan_reconciliation(self.state_by_symbol, snapshot=snapshot, now_ts=time.time()).need_orders_all_scope
+        return plan_reconciliation(
+            self.state_by_symbol,
+            snapshot=snapshot,
+            now_ts=time.time(),
+            configured_contracts=self.symbols_by_contract.keys(),
+        ).need_orders_all_scope
 
     def _fetch_account_safe(
         self,
@@ -2468,20 +2538,38 @@ class MultiSymbolRunner:
         try:
             full_fetch = getattr(self.bridge, "get_full_orders_account", None)
             trades_fetch = getattr(self.bridge, "get_full_account_with_trades", None)
-            rec_plan = plan_reconciliation(self.state_by_symbol, now_ts=time.time())
+            configured = self.symbols_by_contract.keys()
+            rec_plan = plan_reconciliation(
+                self.state_by_symbol,
+                now_ts=time.time(),
+                configured_contracts=configured,
+            )
             want_all = require_all_orders or rec_plan.need_orders_all_scope
             want_trades = require_trades or rec_plan.need_trades_sync
             if require_all_orders and callable(full_fetch):
                 snap = full_fetch(ensure_all=True, include_trades=want_trades, urgent=rec_plan.urgent)
+                self._last_all_orders_escalation_mono = now_mono
             elif require_trades and callable(trades_fetch) and not want_all:
                 snap = trades_fetch(force=False, min_interval_seconds=5.0 if rec_plan.urgent else None)
             else:
                 snap = self.bridge.get_account()
-                rec_plan = plan_reconciliation(self.state_by_symbol, snapshot=snap, now_ts=time.time())
+                rec_plan = plan_reconciliation(
+                    self.state_by_symbol,
+                    snapshot=snap,
+                    now_ts=time.time(),
+                    configured_contracts=configured,
+                )
                 need_all_now = (require_all_orders or rec_plan.need_orders_all_scope) and not is_orders_scope_all(snap)
                 need_trades_now = (require_trades or rec_plan.need_trades_sync) and not is_trades_complete(snap)
-                if need_all_now and callable(full_fetch):
+                esc_interval = 3.0 if rec_plan.urgent else 15.0
+                esc_due = (
+                    force
+                    or self._last_all_orders_escalation_mono <= 0.0
+                    or (now_mono - self._last_all_orders_escalation_mono) >= esc_interval
+                )
+                if need_all_now and esc_due and callable(full_fetch):
                     snap = full_fetch(ensure_all=True, include_trades=need_trades_now, urgent=rec_plan.urgent)
+                    self._last_all_orders_escalation_mono = now_mono
                 elif need_trades_now and callable(trades_fetch):
                     snap = trades_fetch(force=False, min_interval_seconds=5.0 if rec_plan.urgent else None)
         except BridgeError as exc:
@@ -2567,7 +2655,12 @@ class MultiSymbolRunner:
     def reconcile_now(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """Immediately query account snapshot and reconcile active, pending, or broker-occupied symbols."""
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
-        rec_plan = plan_reconciliation(self.state_by_symbol, now_ts=wall_dt.timestamp(), include_startup_trades=True)
+        rec_plan = plan_reconciliation(
+            self.state_by_symbol,
+            now_ts=wall_dt.timestamp(),
+            include_startup_trades=True,
+            configured_contracts=self.symbols_by_contract.keys(),
+        )
         account, acct_err = self._fetch_account_safe(
             time.monotonic(),
             force=True,
@@ -3022,12 +3115,16 @@ class MultiSymbolRunner:
             if exec_res is not None:
                 account_dirty = True
             decision_obj = outcome.get("decision") if isinstance(outcome, dict) else None
-            if isinstance(decision_obj, dict) and decision_obj.get("reason") in {
-                "HOLD_CLOSE_RESIDUAL_CONFLICT",
-                "HOLD_CLOSE_PLAN_UNALIGNED",
-                "HOLD_CLOSE_CONFLICT",
-            }:
-                account_dirty = True
+            if (
+                isinstance(decision_obj, dict)
+                and decision_obj.get("reason")
+                in {
+                    "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                    "HOLD_CLOSE_PLAN_UNALIGNED",
+                    "HOLD_CLOSE_CONFLICT",
+                }
+                and self._account_sync_failures == 0
+            ):
                 self._last_pending_reconcile_mono = 0.0
             events.append(
                 {
@@ -3165,12 +3262,16 @@ class MultiSymbolRunner:
             if exec_res is not None:
                 account_dirty = True
             decision_obj = outcome.get("decision") if isinstance(outcome, dict) else None
-            if isinstance(decision_obj, dict) and decision_obj.get("reason") in {
-                "HOLD_CLOSE_RESIDUAL_CONFLICT",
-                "HOLD_CLOSE_PLAN_UNALIGNED",
-                "HOLD_CLOSE_CONFLICT",
-            }:
-                account_dirty = True
+            if (
+                isinstance(decision_obj, dict)
+                and decision_obj.get("reason")
+                in {
+                    "HOLD_CLOSE_RESIDUAL_CONFLICT",
+                    "HOLD_CLOSE_PLAN_UNALIGNED",
+                    "HOLD_CLOSE_CONFLICT",
+                }
+                and self._account_sync_failures == 0
+            ):
                 self._last_pending_reconcile_mono = 0.0
             events.append(
                 {
@@ -3278,23 +3379,37 @@ class MultiSymbolRunner:
                     }
                 )
 
-        # M6 scheduling order:
+        # M6 scheduling order with per-symbol bulkhead isolation:
         # 1) Tail-close (without tick, then with tick)
         # 2) Position protection / exit / active order management / convergence
         # 3) Out-of-list broker position auto-convergence
         # 4) Flat symbols that may increase risk (new entries)
+        from strategy_core.state.store import StateStoreError
+
+        def _invoke_isolated(label: str, fn: Callable[[], None]) -> None:
+            try:
+                fn()
+            except StateStoreError:
+                raise
+            except BridgeError as exc:
+                if exc.code == "E_WH6_ACCOUNT_MISMATCH":
+                    raise
+                _logger.exception("Per-symbol step BridgeError isolated (%s): %s", label, exc)
+            except Exception as exc:
+                _logger.exception("Per-symbol step exception isolated (%s): %s", label, exc)
+
         for cid in urgent_close_contracts:
-            _run_due_contract(cid)
+            _invoke_isolated(cid, lambda _c=cid: _run_due_contract(_c))
         for snap in urgent_snaps:
-            _run_snap(snap)
+            _invoke_isolated(snap.contract_id, lambda _s=snap: _run_snap(_s))
         for snap in priority_snaps:
-            _run_snap(snap)
+            _invoke_isolated(snap.contract_id, lambda _s=snap: _run_snap(_s))
         for cid in due_contracts:
-            _run_due_contract(cid)
+            _invoke_isolated(cid, lambda _c=cid: _run_due_contract(_c))
         for out_cid in unconfigured_due:
-            _run_unconfigured_contract(out_cid)
+            _invoke_isolated(out_cid, lambda _c=out_cid: _run_unconfigured_contract(_c))
         for snap in flat_snaps:
-            _run_snap(snap)
+            _invoke_isolated(snap.contract_id, lambda _s=snap: _run_snap(_s))
 
         self._sync_bridge_reconciliation_state(resolved_contracts)
 

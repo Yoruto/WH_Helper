@@ -709,6 +709,34 @@ def _submit_order_with_boundary(
                     "boundary_crossed": boundary_crossed,
                 },
             )
+    except Exception as exc:
+        if boundary_crossed:
+            res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.UNKNOWN,
+                reason=f"下单越界后发生非预期异常: {type(exc).__name__}: {exc}",
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={
+                    "error_code": f"E_UNEXPECTED_{type(exc).__name__}",
+                    "send_possible": True,
+                    "boundary_crossed": True,
+                },
+            )
+        else:
+            proven_not_sent_exc = True
+            res = ExecutionResult(
+                ok=False,
+                status=OrderStatus.REJECTED,
+                reason=f"下单发单前发生非预期异常: {type(exc).__name__}: {exc}",
+                contract=intent.contract,
+                client_order_id=intent.client_order_id,
+                raw_details={
+                    "error_code": f"E_PRE_SEND_{type(exc).__name__}",
+                    "definitely_not_sent": True,
+                    "send_possible": False,
+                },
+            )
 
     eff_boundary_crossed = False if proven_not_sent_exc else boundary_crossed
     disposition = _classify_dispatch_outcome(res, boundary_crossed=eff_boundary_crossed)

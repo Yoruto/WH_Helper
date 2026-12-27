@@ -425,9 +425,13 @@ class SubprocessCtpMarketClient:
         self._sub_retry_attempts = 0
         self._next_sub_retry_mono_ns: int | None = None
         self._failed_sub_insts: set[str] = set()
+        self._invalid_sub_insts: set[str] = set()
         self._batch_unconfirmed_insts: set[str] = set()
         self._batch_sub_failed = False
         self._received_valid_quote = False
+        self._last_worker_activity_mono_ns: int = 0
+        self._worker_heartbeat_seen: bool = False
+        self._liveness_timeout_seconds: float = 45.0
         self._stopped = False
 
     @staticmethod
@@ -530,6 +534,7 @@ class SubprocessCtpMarketClient:
         self._next_sub_retry_mono_ns = None
         self._sub_retry_attempts = 0
         self._failed_sub_insts.clear()
+        self._invalid_sub_insts.clear()
         self._batch_unconfirmed_insts.clear()
         self._batch_sub_failed = False
 
@@ -537,12 +542,13 @@ class SubprocessCtpMarketClient:
         if not bare_inst:
             return
         self._failed_sub_insts.discard(bare_inst)
+        self._invalid_sub_insts.discard(bare_inst)
         self._batch_unconfirmed_insts.discard(bare_inst)
         if not self._failed_sub_insts and not self._batch_unconfirmed_insts:
             self._batch_sub_failed = False
             self._sub_retry_attempts = 0
             self._next_sub_retry_mono_ns = None
-            if self._state == "DEGRADED" and _is_sub_failure_reason(self._reason):
+            if not self._invalid_sub_insts and self._state == "DEGRADED" and _is_sub_failure_reason(self._reason):
                 self._state = "READY"
                 self._reason = None
 
@@ -573,6 +579,8 @@ class SubprocessCtpMarketClient:
         )
         self._worker_epoch += 1
         self._state = "CONNECTING"
+        self._last_worker_activity_mono_ns = self._clock_mono_ns()
+        self._worker_heartbeat_seen = False
         self._reason = None
         self._received_valid_quote = False
         self._reset_sub_failure_locked()
@@ -836,6 +844,7 @@ class SubprocessCtpMarketClient:
             next_reason = msg.get("reason")
             with self._lock:
                 if epoch == self._worker_epoch and next_state in SOURCE_STATES:
+                    self._last_worker_activity_mono_ns = self._clock_mono_ns()
                     self._state = next_state
                     self._reason = next_reason
                     if next_state == "DEGRADED":
@@ -849,27 +858,40 @@ class SubprocessCtpMarketClient:
                             err_id, inst_id, err_msg = parsed
                             if _is_non_retryable_sub_error(err_msg):
                                 if inst_id:
-                                    self._failed_sub_insts.add(inst_id)
-                                self._batch_unconfirmed_insts.clear()
-                                self._batch_sub_failed = False
-                                self._next_sub_retry_mono_ns = None
+                                    self._invalid_sub_insts.add(inst_id)
+                                    self._failed_sub_insts.discard(inst_id)
+                                    self._batch_unconfirmed_insts.discard(inst_id)
+                                else:
+                                    self._batch_unconfirmed_insts.clear()
+                                    self._batch_sub_failed = False
+                                if not self._failed_sub_insts and not self._batch_unconfirmed_insts:
+                                    self._next_sub_retry_mono_ns = None
                                 detail = f"{inst_id}:{err_msg}" if inst_id else err_msg
                                 self._reason = f"CTP_MD_SUB_INVALID_CONTRACT:{err_id}:{detail}"
                             else:
                                 if inst_id:
-                                    self._failed_sub_insts.add(inst_id)
+                                    if inst_id not in self._invalid_sub_insts:
+                                        self._failed_sub_insts.add(inst_id)
                                 else:
                                     self._batch_sub_failed = True
                                     self._batch_unconfirmed_insts.update(
-                                        c.split(".")[-1].strip() for c in self._contracts if c.strip()
+                                        c.split(".")[-1].strip()
+                                        for c in self._contracts
+                                        if c.strip() and c.split(".")[-1].strip() not in self._invalid_sub_insts
                                     )
                                 if self._failed_sub_insts or self._batch_unconfirmed_insts:
-                                    backoff = self.config.reconnect_backoff_seconds
+                                    backoff = self.config.reconnect_backoff_seconds or (1.0,)
                                     delay_s = backoff[min(self._sub_retry_attempts, len(backoff) - 1)]
                                     self._sub_retry_attempts += 1
                                     self._next_sub_retry_mono_ns = self._clock_mono_ns() + int(delay_s * 1_000_000_000)
                     elif next_state in {"CONNECTING", "RECONNECTING", "STOPPED"}:
                         self._reset_sub_failure_locked()
+            return
+        if kind == "HEARTBEAT":
+            with self._lock:
+                if epoch == self._worker_epoch:
+                    self._last_worker_activity_mono_ns = self._clock_mono_ns()
+                    self._worker_heartbeat_seen = True
             return
         if kind == "SUB_ACK":
             inst_id = str(msg.get("instrument_id") or "").strip()
@@ -877,6 +899,7 @@ class SubprocessCtpMarketClient:
                 return
             with self._lock:
                 if epoch == self._worker_epoch:
+                    self._last_worker_activity_mono_ns = self._clock_mono_ns()
                     self._clear_sub_failure_for_inst_locked(inst_id)
             return
         if kind == "QUOTE":
@@ -888,6 +911,7 @@ class SubprocessCtpMarketClient:
             with self._lock:
                 if epoch != self._worker_epoch or contract_id not in self._contracts:
                     return
+                self._last_worker_activity_mono_ns = parent_mono_ns
                 self._recv_seq += 1
                 seq = self._recv_seq
             # Anchor received_mono_ns to the parent process monotonic clock so parent-side
@@ -910,15 +934,20 @@ class SubprocessCtpMarketClient:
                 with self._lock:
                     if epoch == self._worker_epoch:
                         self._received_valid_quote = True
-                        if self._state == "WAITING_FIRST_QUOTE":
+                        if self._state == "WAITING_FIRST_QUOTE" or (
+                            self._state == "DEGRADED"
+                            and isinstance(self._reason, str)
+                            and self._reason.startswith("CTP_MD_RSP_ERROR:")
+                        ):
                             self._state = "READY"
+                            self._reason = None
                         self._reconnect_attempts = 0
                         bare_inst = contract_id.split(".")[-1].strip()
                         self._clear_sub_failure_for_inst_locked(bare_inst)
             self._mailbox.publish(snap)
 
     def _schedule_reconnect_locked(self, reason: str) -> None:
-        backoff = self.config.reconnect_backoff_seconds
+        backoff = self.config.reconnect_backoff_seconds or (1.0,)
         delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
         self._reconnect_attempts += 1
         self._state = "RECONNECTING"
@@ -930,6 +959,19 @@ class SubprocessCtpMarketClient:
         old_handle: _WorkerHandle | None = None
         with self._lock:
             if (
+                not self._stopped
+                and self._worker_heartbeat_seen
+                and self._proc is not None
+                and self._proc.poll() is None
+                and self._state not in {"STOPPED", "RECONNECTING"}
+                and self._liveness_timeout_seconds > 0
+                and self._last_worker_activity_mono_ns > 0
+                and (now_ns - self._last_worker_activity_mono_ns) >= int(self._liveness_timeout_seconds * 1_000_000_000)
+            ):
+                self._schedule_reconnect_locked("CTP_WORKER_LIVENESS_TIMEOUT")
+                self._next_reconnect_mono_ns = None
+                old_handle = self._spawn_worker_locked()
+            elif (
                 not self._stopped
                 and self._state == "RECONNECTING"
                 and self._next_reconnect_mono_ns is not None
@@ -946,17 +988,20 @@ class SubprocessCtpMarketClient:
                 and self._proc.poll() is None
             ):
                 self._next_sub_retry_mono_ns = None
-                if self._contracts and (self._failed_sub_insts or self._batch_unconfirmed_insts):
+                retry_contracts = sorted(
+                    c for c in self._contracts if c.split(".")[-1].strip() not in self._invalid_sub_insts
+                )
+                if retry_contracts and (self._failed_sub_insts or self._batch_unconfirmed_insts):
                     self._enqueue_control_locked(
                         {
                             "protocol": _IPC_PROTOCOL_VERSION,
                             "kind": "SUBSCRIBE",
                             "boot_id": self.boot_id,
                             "worker_epoch": self._worker_epoch,
-                            "contracts": sorted(self._contracts),
+                            "contracts": retry_contracts,
                         }
                     )
-                    backoff = self.config.reconnect_backoff_seconds
+                    backoff = self.config.reconnect_backoff_seconds or (1.0,)
                     delay_s = backoff[min(self._sub_retry_attempts, len(backoff) - 1)]
                     self._sub_retry_attempts += 1
                     self._next_sub_retry_mono_ns = now_ns + int(delay_s * 1_000_000_000)

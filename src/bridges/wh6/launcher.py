@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover
     winreg = None  # type: ignore[assignment]
 
 from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, read_window_text, verify_simulation_process
+from bridges.wh6.rpa_preflight import is_trading_login_dialog_hwnd, send_message_timeout
 from bridges.wh6.window import restore_and_focus
 from contracts import BridgeError, resolve_app_path
 
@@ -316,14 +317,20 @@ def _enum_visible_windows(pids: list[int]) -> list[tuple[int, str, str]]:
     wins: list[tuple[int, str, str]] = []
 
     def _cb(hwnd: int, _: Any) -> bool:
-        if win32process.GetWindowThreadProcessId(hwnd)[1] not in pid_set:
-            return True
-        if not win32gui.IsWindowVisible(hwnd):
-            return True
-        wins.append((hwnd, win32gui.GetClassName(hwnd), read_window_text(hwnd).strip()))
+        try:
+            if win32process.GetWindowThreadProcessId(hwnd)[1] not in pid_set:
+                return True
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            wins.append((hwnd, win32gui.GetClassName(hwnd), read_window_text(hwnd).strip()))
+        except win32gui.error:
+            pass
         return True
 
-    win32gui.EnumWindows(_cb, None)
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except win32gui.error:
+        pass
     return wins
 
 
@@ -331,12 +338,18 @@ def _collect_dialog_texts(hwnd: int) -> list[str]:
     texts: list[str] = []
 
     def _ccb(ch: int, _: Any) -> bool:
-        txt = read_window_text(ch).strip()
-        if txt:
-            texts.append(txt)
+        try:
+            txt = read_window_text(ch).strip()
+            if txt:
+                texts.append(txt)
+        except win32gui.error:
+            pass
         return True
 
-    win32gui.EnumChildWindows(hwnd, _ccb, None)
+    try:
+        win32gui.EnumChildWindows(hwnd, _ccb, None)
+    except win32gui.error:
+        pass
     return texts
 
 
@@ -370,7 +383,8 @@ def _dismiss_disclaimer_dialog(hwnd: int) -> bool:
         chk_btn = next((ch for lbl, ch in buttons.items() if "我已知晓并同意" in lbl), None)
         if chk_btn is not None and win32gui.IsWindow(chk_btn):
             try:
-                if win32gui.SendMessage(chk_btn, win32con.BM_GETCHECK, 0, 0) != win32con.BST_CHECKED:
+                ok_chk, state = send_message_timeout(chk_btn, win32con.BM_GETCHECK, 0, 0, timeout_ms=2000)
+                if ok_chk and state != win32con.BST_CHECKED:
                     win32gui.PostMessage(chk_btn, win32con.BM_CLICK, 0, 0)
                     wait_until = time.monotonic() + 0.4
                     while time.monotonic() < wait_until:
@@ -386,24 +400,52 @@ def _dismiss_disclaimer_dialog(hwnd: int) -> bool:
     return False
 
 
+_TRANSIENT_LOGIN_STATUS_KEYWORDS = ("网络", "连接", "超时", "服务器", "通信", "通讯", "重试")
+
+
 def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> None:
-    """Dismiss known startup prompts (e.g. crash report, disclaimer) and fail fast on fatal disk errors."""
+    """Dismiss known startup prompts (crash report, disclaimer, safe tips) and fail fast on fatal disk errors."""
+    from bridges.wh6.ui_tree import DialogObservation, PopupGuard, dismiss_dialog, load_ui_map
+
+    guard: PopupGuard | None = None
     for hwnd, cls, title in wins:
         if cls != "#32770":
             continue
         if "免责声明及隐私政策" in title:
             _dismiss_disclaimer_dialog(hwnd)
             continue
-        if title != "提示":
+        if title == "提示":
+            joined = "\n".join(_collect_dialog_texts(hwnd))
+            if "硬盘可用空间不足" in joined:
+                raise BridgeError("WH6 提示硬盘可用空间不足，请清理磁盘空间后重试", code="E_WH6_DISK_SPACE")
+            if "没有正确退出" in joined:
+                cancel_btn = win32gui.GetDlgItem(hwnd, win32con.IDCANCEL)
+                if cancel_btn:
+                    win32gui.PostMessage(cancel_btn, win32con.BM_CLICK, 0, 0)
+                    time.sleep(0.3)
+                continue
+        if is_trading_login_dialog_hwnd(hwnd):
             continue
-        joined = "\n".join(_collect_dialog_texts(hwnd))
-        if "硬盘可用空间不足" in joined:
-            raise BridgeError("WH6 提示硬盘可用空间不足，请清理磁盘空间后重试", code="E_WH6_DISK_SPACE")
-        if "没有正确退出" in joined:
-            cancel_btn = win32gui.GetDlgItem(hwnd, win32con.IDCANCEL)
-            if cancel_btn:
-                win32gui.PostMessage(cancel_btn, win32con.BM_CLICK, 0, 0)
-                time.sleep(0.3)
+        if "模拟" in title and "账户" in title:
+            continue
+        try:
+            body_texts = tuple(_collect_dialog_texts(hwnd))
+            buttons = _find_dialog_buttons(hwnd)
+            if not title and not body_texts and not buttons:
+                continue
+            if guard is None:
+                guard = PopupGuard(load_ui_map(), dismiss_fn=dismiss_dialog)
+            obs = DialogObservation(
+                hwnd=hwnd,
+                title=title,
+                class_name=cls,
+                body_texts=body_texts,
+                buttons=buttons,
+                is_modal_blocking=True,
+            )
+            guard.sweep([obs], allow_expected_confirm=False)
+        except Exception:
+            continue
 
 
 def _find_main_window(wins: list[tuple[int, str, str]]) -> int | None:
@@ -417,9 +459,12 @@ def _find_login_dialog_controls(hwnd: int) -> dict[tuple[str, int], int]:
     found: dict[tuple[str, int], int] = {}
 
     def _ccb(ch: int, _: Any) -> bool:
-        cid = win32gui.GetDlgCtrlID(ch)
-        ccls = win32gui.GetClassName(ch)
-        vis = win32gui.IsWindowVisible(ch)
+        try:
+            cid = win32gui.GetDlgCtrlID(ch)
+            ccls = win32gui.GetClassName(ch)
+            vis = win32gui.IsWindowVisible(ch)
+        except win32gui.error:
+            return True
         if vis and ccls == "Edit" and cid in (_ACCT_EDIT_ID, _PWD_EDIT_ID, _CAPTCHA_EDIT_ID):
             found[("Edit", cid)] = ch
         elif vis and ccls == "Button" and cid == _LOGIN_BTN_ID:
@@ -428,7 +473,10 @@ def _find_login_dialog_controls(hwnd: int) -> dict[tuple[str, int], int]:
             found[("Static", cid)] = ch
         return True
 
-    win32gui.EnumChildWindows(hwnd, _ccb, None)
+    try:
+        win32gui.EnumChildWindows(hwnd, _ccb, None)
+    except win32gui.error:
+        pass
     return found
 
 
@@ -578,6 +626,11 @@ def launch_and_login_wh6(
                 if status_hwnd is not None:
                     status_text = read_window_text(status_hwnd).strip()
                     if any(tok in status_text for tok in ("错误", "失败", "无效")):
+                        if any(tok in status_text for tok in _TRANSIENT_LOGIN_STATUS_KEYWORDS):
+                            raise BridgeError(
+                                f"WH6 登录遭遇临时网络/服务异常: {status_text}",
+                                code="E_WH6_LOGIN_TRANSIENT",
+                            )
                         raise BridgeError(f"WH6 自动登录失败: {status_text}", code="E_WH6_LOGIN_FAILED")
         elif login_submitted:
             if login_dlg_absent_since <= 0.0:

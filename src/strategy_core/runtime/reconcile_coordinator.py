@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import time
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from contracts import AccountSnapshot, Order, is_terminal_order_status
 from strategy_core.execution.order_risk import (
@@ -44,7 +44,10 @@ def is_order_cancelable(order: Order | None) -> bool:
     cancelable = getattr(order, "cancelable_quantity", None)
     if cancelable is None:
         return True
-    return int(cancelable) > 0
+    try:
+        return int(cancelable) > 0
+    except (TypeError, ValueError):
+        return True
 
 
 @dataclass(frozen=True)
@@ -59,12 +62,19 @@ class ReconcilePlan:
     contracts_needing_cancel_probe: tuple[str, ...] = ()
 
 
-def should_fetch_trades_for_startup(state_by_symbol: Mapping[str, Any]) -> bool:
-    """Return True when any symbol has not yet completed startup trade verification."""
-    return any(
-        isinstance(st, Mapping) and st.get("startup_inferred_source") not in {"trades", "live_roll", "live_ledger"}
-        for st in state_by_symbol.values()
-    )
+def should_fetch_trades_for_startup(
+    state_by_symbol: Mapping[str, Any],
+    *,
+    configured_contracts: Collection[str] | None = None,
+) -> bool:
+    """Return True when any configured symbol has not yet completed startup trade verification."""
+    allowed = {c.strip().upper() for c in configured_contracts} if configured_contracts is not None else None
+    for cid, st in state_by_symbol.items():
+        if allowed is not None and str(cid).strip().upper() not in allowed:
+            continue
+        if isinstance(st, Mapping) and st.get("startup_inferred_source") not in {"trades", "live_roll", "live_ledger"}:
+            return True
+    return False
 
 
 def plan_reconciliation(
@@ -73,6 +83,7 @@ def plan_reconciliation(
     snapshot: AccountSnapshot | None = None,
     now_ts: float | None = None,
     include_startup_trades: bool = False,
+    configured_contracts: Collection[str] | None = None,
 ) -> ReconcilePlan:
     """Determine the minimal targeted recovery reads needed for active/pending orders."""
     eff_now = time.time() if now_ts is None else float(now_ts)
@@ -123,21 +134,32 @@ def plan_reconciliation(
                 urgent = True
                 _add_tag("BOUND_PENDING_TRADES_CHECK")
 
-            if oid and (
-                cancel_st == CancelStatus.SEND_POSSIBLE.value
-                or int(pending.get("cancel_attempts", 0) or 0) >= MAX_CANCEL_ATTEMPTS
-            ):
+            try:
+                cancel_attempts_val = int(pending.get("cancel_attempts", 0) or 0)
+            except (TypeError, ValueError):
+                cancel_attempts_val = 0
+            if oid and (cancel_st == CancelStatus.SEND_POSSIBLE.value or cancel_attempts_val >= MAX_CANCEL_ATTEMPTS):
                 cancel_probe_cids.append(cid)
 
-        if int(st.get("same_dir_excess_confirm_count") or 0) > 0:
+        try:
+            excess_cnt = int(st.get("same_dir_excess_confirm_count") or 0)
+        except (TypeError, ValueError):
+            excess_cnt = 0
+        if excess_cnt > 0:
             need_all = True
             _add_tag("EXCESS_CONFIRM")
 
-    if include_startup_trades and should_fetch_trades_for_startup(state_by_symbol):
+    if include_startup_trades and should_fetch_trades_for_startup(
+        state_by_symbol, configured_contracts=configured_contracts
+    ):
         need_trades = True
         _add_tag("STARTUP_TRADES_CHECK")
 
-    if snapshot is not None and not is_trades_complete(snapshot) and should_fetch_trades_for_startup(state_by_symbol):
+    if (
+        snapshot is not None
+        and not is_trades_complete(snapshot)
+        and should_fetch_trades_for_startup(state_by_symbol, configured_contracts=configured_contracts)
+    ):
         need_all = True
         _add_tag("STARTUP_ORDERS_FALLBACK")
 
@@ -169,10 +191,16 @@ def evaluate_cancel_recovery(
     if acct_order is None or is_terminal_order_status(acct_order.status) or not is_order_cancelable(acct_order):
         return False, None
     eff_now = time.time() if now_ts is None else float(now_ts)
-    last_cancel = float(pending.get("last_cancel_at") or 0.0)
+    try:
+        last_cancel = float(pending.get("last_cancel_at") or 0.0)
+    except (TypeError, ValueError):
+        last_cancel = 0.0
     elapsed = eff_now - last_cancel
     cancel_st = str(pending.get("cancel_status") or "").upper()
-    attempts = int(pending.get("cancel_attempts", 0) or 0)
+    try:
+        attempts = int(pending.get("cancel_attempts", 0) or 0)
+    except (TypeError, ValueError):
+        attempts = 0
 
     if cancel_st == CancelStatus.SEND_POSSIBLE.value and elapsed >= send_possible_recheck_seconds:
         pending["cancel_status"] = CancelStatus.CALL_RETURNED.value

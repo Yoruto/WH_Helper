@@ -13,6 +13,7 @@ import win32gui
 import win32process
 
 from bridges.wh6.guard import WH6SafetyError, read_window_text
+from bridges.wh6.rpa_preflight import get_bounded_uia
 from bridges.wh6.ui_tree import collect_dialogs, collect_visible_windows
 from bridges.wh6.window import restore_and_focus
 
@@ -67,9 +68,7 @@ def _send_unicode_char(hwnd: int, ch: str) -> None:
 
 
 def _get_uia():
-    uia = comtypes.client.GetModule("UIAutomationCore.dll")
-    client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
-    return uia, client
+    return get_bounded_uia()
 
 
 def _find_child_by_aid(account_hwnd: int, aid: int) -> int | None:

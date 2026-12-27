@@ -45,6 +45,7 @@ from contracts import (
     TradingBridge,
     WatchlistSyncResult,
     activate_holder_window,
+    app_root,
     arm_process_exit_watchdog,
     build_wh6_terminal_lock_identity,
     configure_runtime_logging,
@@ -1613,13 +1614,26 @@ class StrategyWorkbench(QMainWindow):
             self.append_log(f"[INFO] 检测到监控清单外账户持仓，策略启动后将自动平仓: {summary_pos}")
             self._record_important_event("系统", f"清单外持仓将自动平仓: {summary_pos}", event_type="out_of_list_close")
 
+        try:
+            started = bool(self._engine_ctrl.start_engine(self.config, bridge=self._bridge))
+        except Exception as exc:
+            msg = translate_exception(exc)
+            self.append_log(f"[ERROR] 启动策略引擎失败: {msg}")
+            if show_dialogs:
+                QMessageBox.critical(self, "启动失败", msg)
+            self._refresh_alert_banner()
+            return False
+        if not started:
+            self.append_log("[WARN] 策略引擎未能启动（可能已有实例运行或正在关闭）")
+            self._refresh_alert_banner()
+            return False
+
         self._header_bar.set_running_state(True)
         self._workspace_view.set_editing_locked(True)
         self._orders_view.set_editing_locked(True)
         self._strategy_view.set_editing_locked(True)
         self._set_running_theme(True)
 
-        self._engine_ctrl.start_engine(self.config, bridge=self._bridge)
         self._record_important_event(
             "系统",
             f"策略引擎已启动 (实单 · 账户 {report.account_id or '--'})",
@@ -1867,10 +1881,10 @@ class StrategyWorkbench(QMainWindow):
         if ready_marker:
             try:
                 target = Path(ready_marker).resolve()
-                base = self._config_service.base_dir.resolve()
+                allowed_roots = {app_root().resolve(), self._config_service.base_dir.resolve()}
                 if (
                     target.name == "ready"
-                    and target.parent.parent == base
+                    and target.parent.parent in allowed_roots
                     and target.parent.name.startswith(".launch-")
                 ):
                     target.touch()

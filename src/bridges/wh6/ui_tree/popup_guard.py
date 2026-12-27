@@ -29,6 +29,21 @@ class PopupDecision:
     action: str  # DISMISS | LEAVE_FOR_CONFIRM | BLOCK_AND_ALERT
     dismiss_button: str | None = None
     reason: str = ""
+    dismissed: bool | None = None
+
+
+_HIGH_SPECIFICITY_SAFE_RULES = frozenset({"safe_cancel_already_terminal"})
+_FATAL_CRITICAL_KEYWORDS = (
+    "资金不足",
+    "可用资金不足",
+    "保证金不足",
+    "连接断开",
+    "网络断开",
+    "强平",
+    "异地登录",
+    "登录失效",
+    "会话超时",
+)
 
 
 def classify_popup(
@@ -38,6 +53,24 @@ def classify_popup(
     """Classify an observed dialog using WH6UIMap popup rules."""
     title = obs.title.strip()
     body_joined = " | ".join(obs.body_texts)
+    combined = f"{title} | {body_joined}"
+
+    # High-specificity benign terminal notices (e.g. "撤单失败: 该委托已全部成交，不能进行撤单操作")
+    # must not be shadowed by broad "失败" keywords in critical_trading_alert, unless a fatal risk keyword is present.
+    if not any(k in combined for k in _FATAL_CRITICAL_KEYWORDS):
+        for rule in rules:
+            if rule.category == PopupCategory.SAFE_DISMISS and rule.name in _HIGH_SPECIFICITY_SAFE_RULES:
+                if any(k in title for k in rule.title_keywords) or any(k in body_joined for k in rule.body_keywords):
+                    btn = next((b for b in rule.dismiss_buttons if b in obs.buttons), None)
+                    if obs.buttons and btn is None:
+                        continue
+                    return PopupDecision(
+                        category=PopupCategory.SAFE_DISMISS,
+                        rule_name=rule.name,
+                        action="DISMISS",
+                        dismiss_button=btn,
+                        reason=f"命中可自动关闭提示弹窗规则 '{rule.name}': {title}",
+                    )
 
     for rule in rules:
         if rule.category == PopupCategory.CRITICAL_ALERT:
@@ -105,9 +138,32 @@ class PopupGuard:
         for dlg in dialogs:
             dec = classify_popup(dlg, self.ui_map.popup_rules)
             if dec.category == PopupCategory.SAFE_DISMISS:
+                dismissed_ok: bool | None = None
                 if self._dismiss_fn is not None:
-                    self._dismiss_fn(dlg, dec.dismiss_button)
-                decisions.append(dec)
+                    res = self._dismiss_fn(dlg, dec.dismiss_button)
+                    dismissed_ok = True if res is None else bool(res)
+                if dismissed_ok is False:
+                    decisions.append(
+                        PopupDecision(
+                            category=PopupCategory.SAFE_DISMISS,
+                            rule_name=dec.rule_name,
+                            action="BLOCK_AND_ALERT",
+                            dismiss_button=dec.dismiss_button,
+                            reason=f"安全弹窗关闭失败 '{dec.rule_name}': {dlg.title}",
+                            dismissed=False,
+                        )
+                    )
+                else:
+                    decisions.append(
+                        PopupDecision(
+                            category=dec.category,
+                            rule_name=dec.rule_name,
+                            action=dec.action,
+                            dismiss_button=dec.dismiss_button,
+                            reason=dec.reason,
+                            dismissed=dismissed_ok,
+                        )
+                    )
                 continue
             if dec.category == PopupCategory.EXPECTED_CONFIRM:
                 if allow_expected_confirm:

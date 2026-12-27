@@ -234,7 +234,10 @@ class TradingCalendar:
         return [[period.open_utc, period.close_utc] for period in sessions if period.trading_day == trading_day]
 
     def _scope(self, contract_id):
-        identifier(contract_id)
+        try:
+            identifier(contract_id)
+        except TraderError:
+            return None
         return next((sessions for contract, sessions in self._contracts if contract == contract_id), None)
 
     def _references(self):

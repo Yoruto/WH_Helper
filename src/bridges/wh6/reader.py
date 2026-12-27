@@ -25,6 +25,7 @@ from bridges.wh6.guard import (
     read_window_text,
     verify_simulation_process,
 )
+from bridges.wh6.rpa_preflight import get_bounded_uia
 from bridges.wh6.ui_input import _send_message_timeout
 from bridges.wh6.ui_tree.schema import WH6UIMap, load_ui_map
 from bridges.wh6.window import ensure_account_window, find_account_window, restore_and_focus
@@ -53,22 +54,8 @@ def _ctrl_id(ui_map: WH6UIMap, name: str, default: str) -> str:
 
 
 def _get_uia():
-    """Return thread-local UIA module and client after initializing COM on the calling thread."""
-    uia = getattr(_UIA_LOCAL, "uia", None)
-    client = getattr(_UIA_LOCAL, "client", None)
-    if uia is None or client is None:
-        if not getattr(_UIA_LOCAL, "com_initialized", False):
-            try:
-                comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
-            except OSError:
-                # Thread may already be initialized as STA (e.g. Qt main thread); reuse existing apartment.
-                pass
-            _UIA_LOCAL.com_initialized = True
-        uia = comtypes.client.GetModule("UIAutomationCore.dll")
-        client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
-        _UIA_LOCAL.uia = uia
-        _UIA_LOCAL.client = client
-    return uia, client
+    """Return thread-local UIA module and client after initializing COM with bounded timeouts."""
+    return get_bounded_uia()
 
 
 @dataclass

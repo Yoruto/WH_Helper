@@ -95,8 +95,9 @@ class DisclaimerPopupTests(unittest.TestCase):
                 return state["checked"]
             return True
 
-        def _send_msg(h: int, msg: int, _w: int, _l: int) -> int:
-            return 1 if (h == 51 and state["checked"]) else 0
+        def _send_msg(h: int, msg: int, _w: int = 0, _l: int = 0, *, timeout_ms: int = 2000) -> tuple[bool, int]:
+            del msg, _w, _l, timeout_ms
+            return (True, 1 if (h == 51 and state["checked"]) else 0)
 
         def _post_msg(h: int, _msg: int, _w: int, _l: int) -> None:
             state["clicks"].append(h)
@@ -116,7 +117,7 @@ class DisclaimerPopupTests(unittest.TestCase):
             patch("bridges.wh6.ui_tree.win32_adapter.win32gui.IsWindow", side_effect=_is_win),
             patch("bridges.wh6.ui_tree.win32_adapter.win32gui.IsWindowVisible", side_effect=_is_vis),
             patch("bridges.wh6.ui_tree.win32_adapter.win32gui.IsWindowEnabled", side_effect=_is_enabled),
-            patch("bridges.wh6.ui_tree.win32_adapter.win32gui.SendMessage", side_effect=_send_msg),
+            patch("bridges.wh6.ui_tree.win32_adapter.send_message_timeout", side_effect=_send_msg),
             patch("bridges.wh6.ui_tree.win32_adapter.win32gui.PostMessage", side_effect=_post_msg),
         ):
             ok = dismiss_dialog(dlg, "确定")
@@ -142,7 +143,7 @@ class DisclaimerPopupTests(unittest.TestCase):
             ),
             patch("bridges.wh6.launcher.win32gui.IsWindow", return_value=True),
             patch("bridges.wh6.launcher.win32gui.IsWindowEnabled", side_effect=_is_enabled),
-            patch("bridges.wh6.launcher.win32gui.SendMessage", return_value=0),
+            patch("bridges.wh6.launcher.send_message_timeout", return_value=(True, 0)),
             patch("bridges.wh6.launcher.win32gui.PostMessage", side_effect=_post_msg),
             patch("bridges.wh6.launcher.time.sleep"),
         ):

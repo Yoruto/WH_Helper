@@ -544,6 +544,28 @@ def main() -> int:
                         source_instance=str(msg.get("front_profile_id") or "ctp-md-subprocess"),
                     )
                     driver.start(msg.get("contracts") or ())
+                    hb_stop = threading.Event()
+
+                    def _heartbeat_loop(_boot=boot_id, _epoch=worker_epoch, _stop=hb_stop) -> None:
+                        _emit(
+                            {
+                                "protocol": _IPC_PROTOCOL_VERSION,
+                                "kind": "HEARTBEAT",
+                                "boot_id": _boot,
+                                "worker_epoch": _epoch,
+                            }
+                        )
+                        while not _stop.wait(timeout=10.0):
+                            _emit(
+                                {
+                                    "protocol": _IPC_PROTOCOL_VERSION,
+                                    "kind": "HEARTBEAT",
+                                    "boot_id": _boot,
+                                    "worker_epoch": _epoch,
+                                }
+                            )
+
+                    threading.Thread(target=_heartbeat_loop, name="ctp-worker-hb", daemon=True).start()
                 except Exception as exc:
                     if worker_logger is not None:
                         worker_logger.exception("CTP SPI init failed")

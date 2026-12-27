@@ -689,11 +689,13 @@ def launch_managed(
                 continue
 
         if result == RESTART_FOR_UPDATE:
+            extra_args = [a for a in extra_args if a != "--auto-start"]
             recovery_restarted = False
             _wait_for_lease_available(root_path, timeout_seconds=15.0)
             continue
 
         if result == RESTART_FOR_RECOVERY:
+            extra_args = [a for a in extra_args if a != "--auto-start"]
             now = time.monotonic()
             recovery_timestamps = [ts for ts in recovery_timestamps if now - ts <= recovery_window_seconds]
             if len(recovery_timestamps) >= max(0, int(max_recovery_restarts)):

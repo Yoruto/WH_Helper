@@ -37,6 +37,7 @@ ERROR_CODES: dict[str, ErrorInfo] = {
     "E_INVALID_CREDENTIALS": ErrorInfo("E105", "模拟账号凭证无效", "请检查账号和密码是否正确。"),
     "E_CAPTCHA_REQUIRED": ErrorInfo("E106", "登录需要验证码", "请在 WH6 登录窗口手动完成验证码并登录。"),
     "E_WH6_LOGIN_FAILED": ErrorInfo("E107", "WH6 模拟版登录失败", "请检查账号、密码、网络及终端弹窗提示。"),
+    "E_WH6_LOGIN_TRANSIENT": ErrorInfo("E113", "WH6 登录遭遇临时网络/服务异常", "稍后将自动重试登录，无需手动重启。"),
     "E_WH6_LOGIN_TIMEOUT": ErrorInfo("E108", "WH6 模拟版登录超时", "请检查终端窗口是否卡住或网络是否异常，稍后重试。"),
     "E_NOT_CONNECTED": ErrorInfo("E109", "交易连接未建立", "请先确认交易终端已启动并连接成功。"),
     "E_WH6_PAUSED": ErrorInfo("E110", "终端需要人工确认后恢复", "请先处理登录/账号/弹窗提示后再继续。"),

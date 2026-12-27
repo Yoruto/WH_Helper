@@ -528,11 +528,13 @@ class WorkbenchEngineController(QObject):
         if self.engine_worker is not None and self.engine_worker.isRunning():
             self._connect_deferred_close(self.engine_worker)
 
+        if self.engine_worker is not None and self.engine_worker.isRunning():
+            self.engine_worker.request_stop()
+
         if self.account_worker is not None and self.account_worker.isRunning():
             self.account_worker.wait(self.close_account_wait_ms)
 
         if self.engine_worker is not None and self.engine_worker.isRunning():
-            self.engine_worker.request_stop()
             self.engine_worker.wait(self.close_worker_wait_ms)
 
         # Re-check actual liveness AFTER both waits (account_worker may have exited during engine wait).
@@ -541,13 +543,19 @@ class WorkbenchEngineController(QObject):
 
         bridge_stopped = True
         if account_stopped and worker_stopped:
-            disc_res = bridge.disconnect()
-            bridge_stopped = disc_res is not False
+            try:
+                disc_res = bridge.disconnect()
+                bridge_stopped = disc_res is not False
+            except Exception:
+                bridge_stopped = False
         else:
             bridge_stopped = False
             stop_wd = getattr(bridge, "stop_watchdog", None)
             if callable(stop_wd):
-                stop_wd()
+                try:
+                    stop_wd()
+                except Exception:
+                    pass
 
         if account_stopped and worker_stopped and bridge_stopped:
             self.closing_pending = False
@@ -561,7 +569,10 @@ class WorkbenchEngineController(QObject):
         if (not account_stopped or not worker_stopped) and not self.has_active_threads():
             account_stopped = True
             worker_stopped = True
-            disc_res = bridge.disconnect()
+            try:
+                disc_res = bridge.disconnect()
+            except Exception:
+                disc_res = False
             if disc_res is not False:
                 self.closing_pending = False
                 self._closing_bridge = None

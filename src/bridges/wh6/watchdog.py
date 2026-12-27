@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from bridges.wh6.guard import WH6SafetyError, verify_simulation_process
 from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager, is_china_futures_trading_time
-from bridges.wh6.ui_tree import collect_dialogs
+from bridges.wh6.ui_tree import PopupCategory, classify_popup, collect_dialogs
 
 
 class WH6Watchdog:
@@ -132,23 +132,26 @@ class WH6Watchdog:
                 )
             return self._run_serialized(self.recovery.recover_step)
         except TimeoutError:
-            timed_out_op: tuple[str, float] | None = None
+            timed_out_op: tuple[str, float, str] | None = None
             with self._op_lock:
                 if self._op_name is not None and self._op_started_at is not None:
                     elapsed = time.monotonic() - self._op_started_at
                     if elapsed > self.config.operation_timeout_seconds:
                         self._op_timed_out = True
-                        timed_out_op = (self._op_name, elapsed)
+                        timed_out_op = (self._op_name, elapsed, self._op_category)
             if timed_out_op is None:
                 # Lock contention alone does NOT prove a hang; defer this probe cycle cleanly.
                 self.recovery.state.last_action = "LOCK_BUSY_DEFERRED"
                 return "LOCK_BUSY_DEFERRED"
-            op_name, elapsed = timed_out_op
-            msg = f"WH6 操作超时警告: {op_name} 已持续 {elapsed:.1f}s (UI 锁竞争)"
-            self.recovery.state.healthy = False
+            op_name, elapsed, op_category = timed_out_op
+            msg = f"WH6 操作超时警告: {op_name} ({op_category}) 已持续 {elapsed:.1f}s (UI 锁竞争)"
             self.recovery.state.last_action = "OPERATION_TIMEOUT"
             self.recovery.state.last_error = msg
             self.recovery.state.record_alert(msg)
+            if op_category == "READ":
+                self.recovery.state.read_degraded = True
+            else:
+                self.recovery.state.healthy = False
             if self._on_operation_timeout is not None:
                 res = self._on_operation_timeout(op_name, elapsed)
                 if res:
@@ -189,13 +192,16 @@ class WH6Watchdog:
 
         # If manual authentication / account identity resolution is required,
         # keep read-only health monitoring active so recovery resumes once resolved.
+        # Benign SAFE_DISMISS dialogs are delegated to serialized recovery instead of pinning auth_blocked.
         if self.recovery.state.auth_blocked:
             try:
                 proc = self._verify(self.recovery.pid)
                 dialogs = self._collect_dialogs(proc.pid)
                 if not dialogs:
-                    # Blocker resolved externally -> clear auth_blocked and continue.
                     self.recovery.clear_auth_blocker()
+                    return self._invoke_serialized_recovery()
+                rules = self.recovery.ui_map.popup_rules
+                if all(classify_popup(d, rules).category == PopupCategory.SAFE_DISMISS for d in dialogs):
                     return self._invoke_serialized_recovery()
             except WH6SafetyError:
                 pass
@@ -223,7 +229,12 @@ class WH6Watchdog:
         if dialogs:
             return self._invoke_serialized_recovery()
 
-        if self.recovery.state.auto_recovering or self.recovery.state.snapshot_pending:
+        if (
+            self.recovery.state.auto_recovering
+            or self.recovery.state.snapshot_pending
+            or self.recovery.state.launch_exhausted
+            or self.recovery.state.paused
+        ):
             return self._invoke_serialized_recovery()
 
         self.recovery.state.healthy = True

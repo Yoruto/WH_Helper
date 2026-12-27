@@ -29,12 +29,14 @@ Strategy Core (src/strategy_core/)
   │
   ▼  TradingBridge 接口 (src/contracts/bridge.py)
 Bridges (src/bridges/)
-  ├── wh6/                                ──► 文华财经 6 模拟终端桥接（默认生产路径）
-  │     ├── bridge.py                     ──► 统一接口、身份绑定、串行 UI 锁、三类操作超时分类
+  ├── wh6/                                ──► 文华财经 6 模拟终端桥接（RPA 单线程 STA Actor 架构）
+  │     ├── bridge.py                     ──► 统一接口、身份绑定、三类操作超时分类与轻量 _map_lock
+  │     ├── rpa_actor.py                  ──► 单线程 STA COM 工作者、优先级命令队列与 P5 轮询合并去重
+  │     ├── rpa_preflight.py              ──► 有界 SendMessageTimeout、窗口活性探测与 STA UIA 初始化
   │     ├── reader.py                     ──► 资金/持仓/委托/成交/当前合约读取（区分 None 与 []）
   │     ├── executor.py                   ──► 分步 UI 执行、读回校验与发送边界判定
-  │     ├── watchdog.py + recovery.py     ──► 心跳检测、退避重连、进程重绑与恢复调度
-  │     ├── launcher.py + window.py       ──► 终端启动、登录、窗口定位与恢复
+  │     ├── watchdog.py + recovery.py     ──► 心跳检测、TerminalPhase 单一枚举生命周期 FSM 与退避重连
+  │     ├── launcher.py + window.py       ──► 终端启动、登录、窗口定位与防假死恢复
   │     ├── guard.py + watchlist.py       ──► 模拟身份门禁与自选列表同步
   │     └── ui_tree/                      ──► schema / win32_adapter / classifier / popup_guard /
   │                                           router / wh6_ui_map.json

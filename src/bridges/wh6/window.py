@@ -11,6 +11,7 @@ import win32gui
 import win32process
 
 from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
+from bridges.wh6.rpa_preflight import is_window_responsive, safe_show_window_restore
 
 
 def find_account_window(pid: int) -> int | None:
@@ -33,13 +34,15 @@ def find_account_window(pid: int) -> int | None:
 
 
 def restore_and_focus(hwnd: int) -> None:
-    """Restore if minimized and bring the verified window to foreground."""
-    if win32gui.IsIconic(hwnd):
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    """Restore if minimized and bring the verified window to foreground safely (hang-resistant)."""
+    safe_show_window_restore(hwnd)
     fg = win32gui.GetForegroundWindow()
     if fg == hwnd:
         return
-    fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+    if not is_window_responsive(hwnd, timeout_ms=1000):
+        return
+    fg_responsive = bool(fg) and is_window_responsive(fg, timeout_ms=800)
+    fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if (fg and fg_responsive) else 0
     target_tid = win32process.GetWindowThreadProcessId(hwnd)[0]
     cur_tid = win32api.GetCurrentThreadId()
     attached_fg = False

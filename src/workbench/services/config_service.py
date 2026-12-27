@@ -290,7 +290,11 @@ class WorkbenchConfigService:
                     return True
         state_file = self.state_file_path(bridge_name=bridge_name)
         if state_file.exists():
-            saved = StateStore(state_file).load()
+            try:
+                saved = StateStore(state_file).load()
+            except Exception:
+                # Fail-closed when state.json cannot be read so open positions/orders are never modified unsafely.
+                return True
             sym_st = saved.get(contract_id) or next(
                 (v for k, v in saved.items() if k.strip().upper() == target),
                 None,

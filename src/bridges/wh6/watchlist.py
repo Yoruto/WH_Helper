@@ -10,18 +10,16 @@ import win32process
 
 from bridges.wh6.executor import _EN_US_HKL, _WM_INPUTLANGCHANGEREQUEST, _send_unicode_char
 from bridges.wh6.guard import WH6SafetyError, read_window_text, verify_simulation_process
+from bridges.wh6.rpa_preflight import get_bounded_uia
 from bridges.wh6.window import find_account_window, restore_and_focus
 from contracts import WatchlistSyncResult
-
-import comtypes.client
 
 
 def _read_watchlist_codes(main_hwnd: int) -> set[str]:
     """Read visible contract codes/names from the WH6 main watchlist view via UIA (best effort)."""
     codes: set[str] = set()
     try:
-        uia = comtypes.client.GetModule("UIAutomationCore.dll")
-        client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+        uia, client = get_bounded_uia()
         root = client.ElementFromHandle(main_hwnd)
         cond = client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_ListItemControlTypeId)
         items = root.FindAll(uia.TreeScope_Descendants, cond)

@@ -289,6 +289,8 @@ def load_pending_candidate(root: Path, current: str) -> UpdateCandidate | None:
         return None
     if version_key(ver) <= version_key(current) or (cache / f"{ver}.failed").exists():
         return None
+    if not (cache / f"{ver}-{digest}.zip").is_file():
+        return None
     return UpdateCandidate(version=str(ver), size=size, sha256=digest, file_name=file_name)
 
 
@@ -625,7 +627,13 @@ class UpdateService:
 
     def get_local_status(self) -> dict[str, Any]:
         managed = is_managed_installation(self.root)
-        active = load_active_version(self.root) if managed else None
+        active: str | None = None
+        active_err: str | None = None
+        if managed:
+            try:
+                active = load_active_version(self.root)
+            except UpdateError as exc:
+                active_err = str(exc)
         effective_version = active or self.current_version
         configured = (self.root / "update-source.json").is_file()
         channel = None
@@ -635,12 +643,16 @@ class UpdateService:
             except UpdateError:
                 channel = None
 
-        pending = load_pending_candidate(self.root, effective_version) if managed else None
-        saved_stage = "READY"
+        pending = load_pending_candidate(self.root, effective_version) if (managed and active_err is None) else None
+        saved_stage = "FAILED" if active_err else "READY"
         saved_message = (
-            "当前为开发/非受控运行模式（未启用多版本自动更新）"
-            if not managed
-            else ("未配置更新源（update-source.json）" if not configured else "启动后将自动检查更新")
+            f"自动更新元数据异常（已降级，不影响策略运行）: {active_err}"
+            if active_err
+            else (
+                "当前为开发/非受控运行模式（未启用多版本自动更新）"
+                if not managed
+                else ("未配置更新源（update-source.json）" if not configured else "启动后将自动检查更新")
+            )
         )
         status_path = self.root / "updates" / "status.json"
         if status_path.is_file():
@@ -756,7 +768,10 @@ class UpdateService:
     ) -> RestartReadiness:
         if not is_managed_installation(self.root):
             return RestartReadiness(False, "当前非受控绿色包安装，不支持原地重启更新。")
-        active = load_active_version(self.root)
+        try:
+            active = load_active_version(self.root)
+        except UpdateError as exc:
+            return RestartReadiness(False, f"无法读取当前受控版本状态: {exc}")
         if active is None or load_pending_candidate(self.root, active) is None:
             return RestartReadiness(False, "当前没有待安装的已校验更新包。")
         if engine_running:
