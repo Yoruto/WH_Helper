@@ -1144,17 +1144,34 @@ def _count_unnumbered_matching_orders(
     return count
 
 
+def _parse_iso_timestamp_seconds(raw: str | None) -> float | None:
+    """Parse an explicit ISO datetime (never bare HH:MM:SS) to Unix epoch seconds."""
+    text = (raw or "").strip()
+    if not text or _BARE_TIME_RE.match(text):
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.utcoffset() is None:
+            dt = dt.replace(tzinfo=_BEIJING)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
 def _has_matching_trade_for_pending(
     account: AccountSnapshot,
     pending: dict[str, Any],
     *,
     target: str,
     trading_day: str | None = None,
+    fills: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True when a complete trades snapshot shows a matching new trade for pending.
 
     When trades are unavailable (e.g. WH6 account window is on the positions tab so 2412
     is hidden with no headers), return False so TTL expiry is not permanently frozen.
+    Excludes historical fills explicitly stamped earlier than ``pending.submitted_at`` and
+    trades already owned by a different managed client_order_id.
     """
     if not is_trades_complete(account) or not account.trades:
         return False
@@ -1162,6 +1179,24 @@ def _has_matching_trade_for_pending(
     if not isinstance(baseline_ids, (list, tuple, set)):
         return False
     known_before = {str(x).strip() for x in baseline_ids if str(x).strip()}
+    p_cid = str(pending.get("client_order_id") or pending.get("child_order_id") or "").strip()
+    submitted_ts: float | None = None
+    if pending.get("submitted_at") is not None:
+        try:
+            submitted_ts = float(pending["submitted_at"])
+        except (TypeError, ValueError):
+            submitted_ts = None
+    owned_by_other_oids: set[str] = set()
+    if isinstance(fills, list):
+        for f in fills:
+            if not isinstance(f, dict):
+                continue
+            f_oid = str(f.get("order_id") or "").strip()
+            if not f_oid:
+                continue
+            owner = str(f.get("owner_client_order_id") or "").strip()
+            if owner and p_cid and owner != p_cid:
+                owned_by_other_oids.add(f_oid)
     p_eff = str(pending.get("effect") or "").upper()
     p_dir = str(pending.get("direction") or "").upper()
     exp_side = ("BUY" if p_dir == "LONG" else "SELL") if p_eff == "OPEN" else ("SELL" if p_dir == "LONG" else "BUY")
@@ -1171,6 +1206,10 @@ def _has_matching_trade_for_pending(
             continue
         if eff_day and is_other_trading_day(trd.traded_at, eff_day):
             continue
+        if submitted_ts is not None:
+            trd_ts = _parse_iso_timestamp_seconds(trd.traded_at)
+            if trd_ts is not None and trd_ts < (submitted_ts - 2.0):
+                continue
         if trd.side != exp_side:
             continue
         if not ((p_eff == "OPEN" and trd.offset == "OPEN") or (p_eff == "REDUCE" and trd.offset != "OPEN")):
@@ -1178,7 +1217,7 @@ def _has_matching_trade_for_pending(
         if int(trd.quantity or 0) <= 0:
             continue
         trd_oid = (trd.order_id or "").strip()
-        if trd_oid and trd_oid in known_before:
+        if trd_oid and (trd_oid in known_before or trd_oid in owned_by_other_oids):
             continue
         return True
     return False
@@ -1920,6 +1959,7 @@ def reconcile_symbol_state(
                     pending,
                     target=target,
                     trading_day=pending_day,
+                    fills=symbol_state.get("fills"),
                 )
                 if matching_trade_seen:
                     warnings.append(f"PENDING_TRADE_SEEN_BLOCK_TTL:{cid or contract_id}")

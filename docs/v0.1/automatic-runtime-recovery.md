@@ -12,6 +12,8 @@
 > **2026-12-21 OnlineTrader 对齐修订（优先于下文 §6.3 中“未查到一律永久保留”的旧表述）**：经当日 WH6 模拟盘全天实测（`SHFE.au2702` 收盘前 `UNKNOWN` 冻结全下午且 WH6 为空、`INE.sc2702` 遗留孤立多单），按用户决议对齐 OnlineTrader（`dde3f10`）：
 > 1. 仅对**无已绑定 `order_id`**、无多候选歧义且在新鲜完整快照中不可见的未确认委托启用短 TTL 释放（`UNKNOWN`/`SEND_POSSIBLE`/`REDUCE` `8s`，`CALL_RETURNED OPEN` `30s`），以 `local_ttl_expiry=True` 归档并进入防重冷却（`OPEN` `60s` / `REDUCE` `8s`），**严禁伪造 `DEFINITELY_NOT_SENT`**；已绑定 `order_id` 的委托严禁 TTL 释放。迟到委托/成交立即撤销 `local_ttl_expiry` 重绑，迟到 `OPEN` 置 `day_stop=True` 禁追开。
 > 2. 区分目标持仓与事实持仓（WH6 单账号、无人工开仓场景）：策略运行时通过 `CONVERGE_EXCESS_POS` 自动收敛孤立多余/反向持仓，停止时零发单；`MultiSymbolRunner.step()` 优先调度 `SCHEDULED_CLOSE`。详见 [docs/runtime.md §4](../runtime.md)。
+>
+> **2026-12-27 自动对账与筛选恢复加固**：新增独立纯模块 [reconcile_coordinator.py](../../src/strategy_core/runtime/reconcile_coordinator.py) 统一 `step()` / `reconcile_now()` 的 `2411 ALL` 与 `2412` 按需补查；`reader.py` 增强 `2411` 右键探针（复用 `restore_and_focus` + 遮挡/前台强校验 + 原焦点与光标恢复 + 失败原因记录 + 待确认单短退避 `3s→6s→12s→15s`）；`_has_matching_trade_for_pending()` 排除明确早于 `submitted_at - 2s` 的历史旧成交；撤单 `SEND_POSSIBLE` 在 `< 120s` 内继续禁重撤，超过 `CANCEL_RECOVERY_PROBE_INTERVAL_SECONDS`（`120s`）且仍确认 `ALIVE` 可撤后才降级复核。
 
 ## 0. 摘要与执行决议
 

@@ -379,12 +379,15 @@ def derive_alert_banner(
     # 2. DEGRADED (部分功能受限): localized UNKNOWN pending, blocking unknown popup, or untracked warnings
     if unknown_contracts:
         joined = ", ".join(unknown_contracts)
+        tooltip_lines = [f"[W104] 待自动核对合约: {joined}（系统正在自动同步核对，无需人工操作）"]
+        if warning_tips:
+            tooltip_lines.extend(warning_tips[:6])
         return AlertBannerState(
             visible=True,
             level="warn",
             runtime_state="DEGRADED",
             text=f"部分功能受限：[W104] {joined} 有委托待确认，系统正在自动核对（其他合规合约继续运行）",
-            tooltip=f"[W104] 待自动核对合约: {joined}（策略运行中内核会持续自动核对，无需人工操作）",
+            tooltip="\n".join(tooltip_lines),
             can_resume_pause=False,
             can_reconcile_now=not engine_running and tracked_pending > 0,
             can_clear_unknown_orders=False,
@@ -909,6 +912,13 @@ def derive_diagnostics_rows(
         ("Bridge 类型", status.bridge_name),
         ("Bridge 连接状态", f"{'已连接' if status.connected else '未连接'} (ready={status.ready})"),
         ("Watchdog / 隔离状态", wd_state_text),
+        (
+            "委托/成交同步状态",
+            f"filter_mode={(status.details or {}).get('orders_filter_mode') or 'UNPROBED'} | "
+            f"probe_reason={(status.details or {}).get('filter_probe_reason') or '--'} | "
+            f"last_probe={(status.details or {}).get('last_filter_probe_at') or '--'} | "
+            f"last_trades={(status.details or {}).get('last_trades_sync_at') or '--'}",
+        ),
         ("策略输入完整性", input_check_text),
         ("执行模式", "实单执行 (LIVE)"),
         ("行情前置 (ctp_front)", str(config.get("ctp_front", "--"))),

@@ -393,6 +393,10 @@ class AccountService:
                 title="Bridge 拦截",
                 message=str(exc),
             )
+        try:
+            self.bridge.get_account()
+        except Exception:
+            pass
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,
@@ -420,6 +424,10 @@ class AccountService:
                 title="Bridge 拦截",
                 message=str(exc),
             )
+        try:
+            self.bridge.get_account()
+        except Exception:
+            pass
         return ActionResult(
             ok=True,
             level=ActionLevel.INFO,

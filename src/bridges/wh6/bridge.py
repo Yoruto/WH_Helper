@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
 import logging
@@ -50,6 +51,7 @@ from contracts import (
 )
 
 _logger = logging.getLogger("wh_helper.wh6_bridge")
+_BEIJING = timezone(timedelta(hours=8))
 
 
 def _to_int(val: Any, default: int = 0) -> int:
@@ -422,11 +424,17 @@ class WH6Bridge:
         self._lock_wait_timeout = max(1.0, min(5.0, float(self._recovery_config.operation_timeout_seconds)))
         self._cached_orders_filter_mode: str | None = None
         self._last_filter_probe_mono: float = 0.0
+        self._last_filter_probe_at: str | None = None
+        self._last_filter_probe_reason: str = ""
         self._filter_probe_failures: int = 0
         self._filter_probe_next_retry_mono: float = 0.0
         self._filter_probe_min_interval_seconds: float = 15.0
+        self._filter_probe_urgent_base_seconds: float = 3.0
+        self._filter_probe_urgent_max_seconds: float = 15.0
         self._last_trades_sync_mono: float = 0.0
+        self._last_trades_sync_at: str | None = None
         self._trades_sync_min_interval_seconds: float = 15.0
+        self._trades_sync_urgent_min_interval_seconds: float = 5.0
         self._last_pos_tab_restore_mono: float = 0.0
         self._pos_tab_restore_min_interval_seconds: float = 3.0
         self._last_broker_pnl_summary: dict[str, Any] | None = None
@@ -790,6 +798,7 @@ class WH6Bridge:
     def _reset_orders_filter_cache(self) -> None:
         self._cached_orders_filter_mode = None
         self._last_filter_probe_mono = 0.0
+        self._last_filter_probe_reason = ""
         self._filter_probe_failures = 0
         self._filter_probe_next_retry_mono = 0.0
         self._cached_filter_context: tuple[int | None, int | None, str | None] | None = None
@@ -813,6 +822,7 @@ class WH6Bridge:
         expected_pid: int | None = None,
         ensure_all: bool = False,
         force: bool = False,
+        urgent: bool = False,
     ) -> tuple[str | None, bool]:
         """Must be called while holding self._ui_lock."""
         now_mono = time.monotonic()
@@ -825,12 +835,13 @@ class WH6Bridge:
                 and (now_mono - self._last_filter_probe_mono) < self._filter_probe_min_interval_seconds
             ):
                 return self._cached_orders_filter_mode, False
-        from bridges.wh6.reader import ensure_orders_filter_all, probe_orders_filter_mode
+        from bridges.wh6 import reader as wh6_reader
 
         self._last_filter_probe_mono = time.monotonic()
+        self._last_filter_probe_at = datetime.now(_BEIJING).isoformat(timespec="seconds")
         switched = False
         if ensure_all:
-            mode, switched = ensure_orders_filter_all(
+            mode, switched = wh6_reader.ensure_orders_filter_all(
                 orders_hwnd,
                 acct_hwnd=acct_hwnd,
                 expected_pid=expected_pid,
@@ -839,18 +850,33 @@ class WH6Bridge:
             probe_kwargs: dict[str, Any] = {"acct_hwnd": acct_hwnd}
             if expected_pid is not None:
                 probe_kwargs["expected_pid"] = expected_pid
-            mode = probe_orders_filter_mode(orders_hwnd, **probe_kwargs)
+            mode = wh6_reader.probe_orders_filter_mode(orders_hwnd, **probe_kwargs)
+        probe_reason = str(wh6_reader.get_last_filter_probe_reason() or "")
         if mode in {"ALL", "CANCELABLE", "CANCELED"}:
             self._cached_orders_filter_mode = mode
+            self._last_filter_probe_reason = probe_reason or "OK"
             self._filter_probe_failures = 0
             self._filter_probe_next_retry_mono = 0.0
         else:
             self._cached_orders_filter_mode = None
+            self._last_filter_probe_reason = probe_reason or "UNKNOWN"
             self._filter_probe_failures += 1
-            backoff = min(
-                60.0, self._filter_probe_min_interval_seconds * (2 ** min(self._filter_probe_failures - 1, 2))
-            )
+            if urgent:
+                base = float(getattr(self, "_filter_probe_urgent_base_seconds", 3.0))
+                cap = float(getattr(self, "_filter_probe_urgent_max_seconds", 15.0))
+                backoff = min(cap, base * (2 ** min(self._filter_probe_failures - 1, 3)))
+            else:
+                backoff = min(
+                    60.0, self._filter_probe_min_interval_seconds * (2 ** min(self._filter_probe_failures - 1, 2))
+                )
             self._filter_probe_next_retry_mono = time.monotonic() + backoff
+            _logger.warning(
+                "WH6 2411 filter probe failed: reason=%s failures=%s urgent=%s next_retry_s=%.1f",
+                self._last_filter_probe_reason,
+                self._filter_probe_failures,
+                urgent,
+                backoff,
+            )
         return self._cached_orders_filter_mode, switched
 
     def refresh_orders_filter_mode(
@@ -1188,6 +1214,10 @@ class WH6Bridge:
                 "version": self._process.wh6_version,
                 "exe_path": self._process.exe_path,
                 "watchdog": self.get_watchdog_status(),
+                "orders_filter_mode": getattr(self, "_cached_orders_filter_mode", None),
+                "filter_probe_reason": getattr(self, "_last_filter_probe_reason", "") or None,
+                "last_filter_probe_at": getattr(self, "_last_filter_probe_at", None),
+                "last_trades_sync_at": getattr(self, "_last_trades_sync_at", None),
                 "account_connection": (
                     self._last_account_report.state.value
                     if self._last_account_report is not None
@@ -1344,6 +1374,9 @@ class WH6Bridge:
             "trades_complete": trades_complete,
             "order_fill_trades": order_fill_trades,
             "orders_filter_mode": orders_filter_mode,
+            "filter_probe_reason": getattr(self, "_last_filter_probe_reason", "") or None,
+            "last_filter_probe_at": getattr(self, "_last_filter_probe_at", None),
+            "last_trades_sync_at": getattr(self, "_last_trades_sync_at", None),
             "margin_source": margin_source,
             "total_occupied_margin": str(total_occupied) if total_occupied is not None else None,
             "positions_margin_suspect": positions_margin_suspect,
@@ -1424,6 +1457,7 @@ class WH6Bridge:
             self._invalidate_orders_filter_if_context_changed(raw)
             if bool(getattr(raw, "trades_complete", False)):
                 self._last_trades_sync_mono = time.monotonic()
+                self._last_trades_sync_at = datetime.now(_BEIJING).isoformat(timespec="seconds")
             return self._build_account_snapshot(
                 raw,
                 orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
@@ -1431,17 +1465,40 @@ class WH6Bridge:
         finally:
             self._ui_lock.release()
 
-    def get_full_orders_account(self, *, ensure_all: bool = True, force_probe: bool = False) -> AccountSnapshot:
-        """On-demand serialized read that verifies/switches WH6 2411 to '显示全部' and re-reads fresh tables.
+    def get_full_orders_account(
+        self,
+        *,
+        ensure_all: bool = True,
+        force_probe: bool = False,
+        include_trades: bool = False,
+        urgent: bool = False,
+    ) -> AccountSnapshot:
+        """On-demand serialized read that verifies/switches WH6 2411 to '显示全部' and optionally reads 2412.
 
         Never attaches 'ALL' retroactively to a pre-switch table; always re-reads under the same UI lock.
         """
+        trades_interval = (
+            float(getattr(self, "_trades_sync_urgent_min_interval_seconds", 5.0))
+            if urgent
+            else float(getattr(self, "_trades_sync_min_interval_seconds", 15.0))
+        )
+        now_mono = time.monotonic()
+        want_trades = bool(include_trades) and (
+            force_probe
+            or self._last_trades_sync_mono <= 0.0
+            or (now_mono - self._last_trades_sync_mono) >= trades_interval
+        )
         self._acquire_ui_lock_bounded("get_full_orders_account")
         try:
             self._watchdog.mark_operation_start("get_full_orders_account", category="READ")
             try:
-                raw = self._read_raw_account()
+                raw = self._read_raw_account(include_trades=True) if want_trades else self._read_raw_account()
                 self._invalidate_orders_filter_if_context_changed(raw)
+                captured_trades = raw.trades if bool(getattr(raw, "trades_complete", False)) else None
+                captured_trades_complete = bool(getattr(raw, "trades_complete", False))
+                if captured_trades_complete:
+                    self._last_trades_sync_mono = time.monotonic()
+                    self._last_trades_sync_at = datetime.now(_BEIJING).isoformat(timespec="seconds")
                 orders_hwnd = getattr(raw, "orders_hwnd", None)
                 prev_mode = getattr(self, "_cached_orders_filter_mode", None)
                 if (
@@ -1456,11 +1513,29 @@ class WH6Bridge:
                         expected_pid=raw.process.pid,
                         ensure_all=ensure_all,
                         force=force_probe,
+                        urgent=urgent,
                     )
                     if mode == "ALL" and (switched or prev_mode != "ALL"):
                         # Always capture a fresh table AFTER verifying/switching to ALL.
                         raw = self._read_raw_account()
                         self._invalidate_orders_filter_if_context_changed(raw)
+                        if captured_trades_complete and not bool(getattr(raw, "trades_complete", False)):
+                            raw = WH6AccountSnapshot(
+                                captured_at=raw.captured_at,
+                                process=raw.process,
+                                funds=raw.funds,
+                                account_hwnd=raw.account_hwnd,
+                                account_window_minimized=raw.account_window_minimized,
+                                current_contract=raw.current_contract,
+                                positions=raw.positions,
+                                orders=raw.orders,
+                                trades=captured_trades,
+                                positions_complete=raw.positions_complete,
+                                orders_complete=raw.orders_complete,
+                                trades_complete=True,
+                                orders_hwnd=raw.orders_hwnd,
+                                positions_lvm_count=raw.positions_lvm_count,
+                            )
             finally:
                 self._watchdog.mark_operation_end()
             return self._build_account_snapshot(

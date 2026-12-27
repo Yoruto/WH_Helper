@@ -97,7 +97,12 @@
   - **派发裁决单一契约**：`_submit_order_with_boundary()` 统一输出 `DispatchDisposition`（`DRY_RUN` / `PRE_SEND_RECOVERABLE` / `PRE_SEND_FATAL_SAFETY` / `IN_FLIGHT_OR_UNKNOWN` / `FILLED` / `BROKER_TERMINAL_FAIL`）；未越过发送边界且 `definitely_not_sent=True, send_possible=False` 时（含 `S01`–`S06` 恢复耗尽）在落盘前原子回滚预占且不计拒单，已越界点击后弹窗拒单（`send_possible=True`）仍计 `BROKER_TERMINAL_FAIL`。
   - **行情质量与源时间唯一门禁**：`ctp_worker` 与父进程共用 `market_data.derive_ctp_source_time_utc()`（严禁用本机时钟拼夜盘日期；缺 `ActionDay` 时按 `TradingDay` 反推上一交易日自然日）。`MultiSymbolRunner.step()` 与 `run_once()` 共用 `evaluate_quote_admissibility()` 统一核验 `quality`、`reject_reason`、`source_time_utc`、`trading_day` 对齐、未来时间偏差与可选 `max_quote_age_seconds`；未过门禁的行情不覆盖有效缓存、不喂给 `BarAggregator`、不更新 `night_reference`、不触发 `protect()` 或新开仓（仍不阻断 `SCHEDULED_CLOSE`、`EXIT_RETRY` 与持仓收敛）。
   - **夜盘成交归属与去重**：`reconcile_symbol_state()` 与 `sync_account_trades()` 支持可选 `TradingCalendar`/`holidays`，按成交自身时间解析唯一交易日（`resolve_trade_trading_day()`）后再生成 `trade_key`，防止旧表跨日重读导致重复记账。
-  - **保证金传递与 `2412` 按需同步**：常规 1–2s 轮询保持驻留 `2410` 不切页；仅在账户连接检查与「立即核对」（`reconcile_now()`）时通过冷却门控后台切页至 `2412` 读取当日逐笔/盯市盈亏与手续费，并在 `finally` 中切回 `2410`。单合约实测保证金传入 `symbol_margin` 与 `margin_per_lot`；`2410` 缺少保证金列时明确置 `margin=None, frozen_margin=None`（在 `extra["total_occupied_margin"]` 保留总占用），不将冻结保证金伪造为 `0`。
+  - **保证金传递与 `2412` 按需同步**：常规 1–2s 轮询保持驻留 `2410` 不切页；由独立的纯协调模块 [reconcile_coordinator.py](../src/strategy_core/runtime/reconcile_coordinator.py)（`plan_reconciliation()`）统一调度 `step()`、`reconcile_now()` 与 `reconcile_pending_orders_once()`：
+    - 存在无 `order_id` 的待确认委托时，触发 `2411 ALL` 筛选核验与切换（`reader.py` 复用 `restore_and_focus()`、右键前校验前台归属与 `WindowFromPoint` 未遮挡，操作后恢复用户原窗口与鼠标位置；失败按 `3s → 6s → 12s → 15s` 短退避自愈并记录明确原因），并在超过 `3s` 仍未命中时同时按冷却补拉 `2412`（`get_full_orders_account(include_trades=True, urgent=True)`，同锁内保留已抓 `2412` 成交）。
+    - 存在已绑定 `order_id` 且 `sync_missing=True`、`UNKNOWN` 或撤单态未明的待确认委托时，按 `5s` 冷却自动补拉 `2412` 以便 `PENDING_TERMINAL_BY_TRADES` 自动结清。
+    - `_has_matching_trade_for_pending()` 排除带完整时间戳且早于 `pending.submitted_at - 2s` 的历史旧成交及已归属其他 `client_order_id` 的成交，避免当日旧平仓误挡 TTL；裸时间/缺失时间戳仍保守阻断。
+    - 撤单进入 `SEND_POSSIBLE` 后短期内（`< 120s`）严格禁止盲目重撤；仅当超过 `CANCEL_RECOVERY_PROBE_INTERVAL_SECONDS`（`120s`）且新快照仍确认原委托 `ALIVE` 可撤时，降级为 `CALL_RETURNED` 恢复重试；达到 `MAX_CANCEL_ATTEMPTS`（4 次）后按 `120s` 低频继续探测。
+    - 单合约实测保证金传入 `symbol_margin` 与 `margin_per_lot`；`2410` 缺少保证金列时明确置 `margin=None, frozen_margin=None`（在 `extra["total_occupied_margin"]` 保留总占用），不将冻结保证金伪造为 `0`。
 - **局部限制而非全局冻结**：存在 `UNKNOWN` 开仓委托的合约按最大可能剩余占用计入风控并限制冲突动作；无关合约在账户身份、必要数据与风险额度明确时继续正常执行。
 - **Bridge 与 Core 恢复同步**：Core 完成协调后通知 Bridge 自动清除对应恢复标记，无需用户点击二次确认或重启软件。
 

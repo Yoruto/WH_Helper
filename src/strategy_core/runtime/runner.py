@@ -49,6 +49,11 @@ from strategy_core.execution.policy import select_price
 from strategy_core.execution.types import BrokerOrderState, CancelCapability, CancelStatus, SendState
 from strategy_core.market.ctp_adapter import create_ctp_market_client, snapshot_to_dsv_tick
 from strategy_core.runtime.bars import BarAggregator
+from strategy_core.runtime.reconcile_coordinator import (
+    evaluate_cancel_recovery,
+    is_pending_uncertain as _coord_is_pending_uncertain,
+    plan_reconciliation,
+)
 from strategy_core.runtime.context_helpers import (
     _DEFAULT_SYMBOL_SPEC,
     _DEFAULT_TRADE_SETTINGS,
@@ -754,6 +759,21 @@ def run_once(
                 if order_id
                 else None
             )
+            cancel_recovery_due, cancel_recovery_tag = evaluate_cancel_recovery(
+                pending,
+                acct_order=acct_pending_order,
+                now_ts=time.time(),
+            )
+            if cancel_recovery_due:
+                if cancel_recovery_tag:
+                    reconcile_warnings.append(cancel_recovery_tag)
+                risk = order_risk(pending, sync_missing=sync_missing)
+                cancel_state_now = pending.get("cancel_status")
+                cancel_uncertain = cancel_state_now in {
+                    CancelStatus.SEND_POSSIBLE.value,
+                    CancelStatus.UNKNOWN.value,
+                }
+                can_cancel = risk.cancel_capability == CancelCapability.READY.value or risk.cancel_retry_eligible
             broker_zero_cancelable = (
                 acct_pending_order is not None
                 and not is_terminal_order_status(acct_pending_order.status)
@@ -767,13 +787,18 @@ def run_once(
             ):
                 reconcile_warnings.append(f"CANCEL_SKIPPED_ZERO_CANCELABLE:{order_id}")
 
+            cancel_attempt_allowed = attempts < MAX_CANCEL_ATTEMPTS or cancel_recovery_tag == "CANCEL_RECOVERY_PROBE"
+            cancel_interval_ok = (
+                cancel_recovery_tag == "CANCEL_RECOVERY_PROBE"
+                or (time.time() - last_cancel) >= CANCEL_RETRY_INTERVAL_SECONDS
+            )
             if (
                 order_id
                 and (age_sec >= ttl_sec or force_cancel_open_for_exit)
                 and can_cancel
                 and not broker_zero_cancelable
-                and attempts < MAX_CANCEL_ATTEMPTS
-                and (time.time() - last_cancel) >= CANCEL_RETRY_INTERVAL_SECONDS
+                and cancel_attempt_allowed
+                and cancel_interval_ok
             ):
                 # FIX-R03: Auto-cancel respects stop-strategy execution permission
                 if eff_check_execution_allowed is not None:
@@ -1979,9 +2004,7 @@ class ReconcilePendingResult:
 def _is_pending_uncertain(pending: Any) -> bool:
     if not isinstance(pending, dict):
         return False
-    if order_risk(pending).send_uncertain:
-        return True
-    return str(pending.get("cancel_status") or "").upper() in {"SEND_POSSIBLE", "UNKNOWN"}
+    return _coord_is_pending_uncertain(pending) or order_risk(pending).send_uncertain
 
 
 def _notify_bridge_core_reconciled(
@@ -2032,22 +2055,26 @@ def reconcile_pending_orders_once(
             error_stage="load",
             error_message=str(exc),
         )
-    has_unnumbered_pending = any(
-        isinstance(st, dict)
-        and isinstance(st.get("pending_order"), dict)
-        and not str(st["pending_order"].get("order_id") or st["pending_order"].get("native_id") or "").strip()
-        for st in states.values()
-    )
+    rec_plan = plan_reconciliation(states, snapshot=snapshot, now_ts=now_ts)
     if (
-        has_unnumbered_pending
-        and not is_orders_scope_all(snapshot)
-        and bridge is not None
-        and callable(getattr(bridge, "get_full_orders_account", None))
-    ):
+        (rec_plan.need_orders_all_scope and not is_orders_scope_all(snapshot))
+        or (rec_plan.need_trades_sync and not is_trades_complete(snapshot))
+    ) and bridge is not None:
+        full_fn = getattr(bridge, "get_full_orders_account", None)
+        trades_fn = getattr(bridge, "get_full_account_with_trades", None)
         try:
-            full_snap = bridge.get_full_orders_account(ensure_all=True)  # type: ignore[attr-defined]
-            if is_positions_complete(full_snap) and is_orders_complete(full_snap):
-                snapshot = full_snap
+            if rec_plan.need_orders_all_scope and not is_orders_scope_all(snapshot) and callable(full_fn):
+                full_snap = full_fn(
+                    ensure_all=True,
+                    include_trades=rec_plan.need_trades_sync and not is_trades_complete(snapshot),
+                    urgent=rec_plan.urgent,
+                )
+                if is_positions_complete(full_snap) and is_orders_complete(full_snap):
+                    snapshot = full_snap
+            elif rec_plan.need_trades_sync and not is_trades_complete(snapshot) and callable(trades_fn):
+                full_snap = trades_fn(force=False, min_interval_seconds=5.0 if rec_plan.urgent else None)
+                if is_positions_complete(full_snap) and is_orders_complete(full_snap):
+                    snapshot = full_snap
         except Exception:
             pass
     before_json = json.dumps(states, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -2425,23 +2452,7 @@ class MultiSymbolRunner:
 
     def _needs_full_orders_scope(self, snapshot: AccountSnapshot | None = None) -> bool:
         """Return True when pending absence confirmation or 2411 startup fallback requires ALL orders scope."""
-        for st in self.state_by_symbol.values():
-            if not isinstance(st, dict):
-                continue
-            pending = st.get("pending_order")
-            if isinstance(pending, dict) and not str(pending.get("order_id") or pending.get("native_id") or "").strip():
-                return True
-            if int(st.get("same_dir_excess_confirm_count") or 0) > 0:
-                return True
-        if snapshot is not None and not is_trades_complete(snapshot):
-            for st in self.state_by_symbol.values():
-                if isinstance(st, dict) and st.get("startup_inferred_source") not in {
-                    "trades",
-                    "live_roll",
-                    "live_ledger",
-                }:
-                    return True
-        return False
+        return plan_reconciliation(self.state_by_symbol, snapshot=snapshot, now_ts=time.time()).need_orders_all_scope
 
     def _fetch_account_safe(
         self,
@@ -2457,14 +2468,22 @@ class MultiSymbolRunner:
         try:
             full_fetch = getattr(self.bridge, "get_full_orders_account", None)
             trades_fetch = getattr(self.bridge, "get_full_account_with_trades", None)
+            rec_plan = plan_reconciliation(self.state_by_symbol, now_ts=time.time())
+            want_all = require_all_orders or rec_plan.need_orders_all_scope
+            want_trades = require_trades or rec_plan.need_trades_sync
             if require_all_orders and callable(full_fetch):
-                snap = full_fetch(ensure_all=True)
-            elif require_trades and callable(trades_fetch):
-                snap = trades_fetch(force=False)
+                snap = full_fetch(ensure_all=True, include_trades=want_trades, urgent=rec_plan.urgent)
+            elif require_trades and callable(trades_fetch) and not want_all:
+                snap = trades_fetch(force=False, min_interval_seconds=5.0 if rec_plan.urgent else None)
             else:
                 snap = self.bridge.get_account()
-                if callable(full_fetch) and not is_orders_scope_all(snap) and self._needs_full_orders_scope(snap):
-                    snap = full_fetch(ensure_all=True)
+                rec_plan = plan_reconciliation(self.state_by_symbol, snapshot=snap, now_ts=time.time())
+                need_all_now = (require_all_orders or rec_plan.need_orders_all_scope) and not is_orders_scope_all(snap)
+                need_trades_now = (require_trades or rec_plan.need_trades_sync) and not is_trades_complete(snap)
+                if need_all_now and callable(full_fetch):
+                    snap = full_fetch(ensure_all=True, include_trades=need_trades_now, urgent=rec_plan.urgent)
+                elif need_trades_now and callable(trades_fetch):
+                    snap = trades_fetch(force=False, min_interval_seconds=5.0 if rec_plan.urgent else None)
         except BridgeError as exc:
             if exc.code == "E_WH6_ACCOUNT_MISMATCH":
                 raise
@@ -2548,16 +2567,12 @@ class MultiSymbolRunner:
     def reconcile_now(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """Immediately query account snapshot and reconcile active, pending, or broker-occupied symbols."""
         wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
-        needs_all_orders = self._needs_full_orders_scope()
-        needs_trades = any(
-            isinstance(st, dict) and st.get("startup_inferred_source") not in {"trades", "live_roll", "live_ledger"}
-            for st in self.state_by_symbol.values()
-        )
+        rec_plan = plan_reconciliation(self.state_by_symbol, now_ts=wall_dt.timestamp(), include_startup_trades=True)
         account, acct_err = self._fetch_account_safe(
             time.monotonic(),
             force=True,
-            require_all_orders=needs_all_orders,
-            require_trades=needs_trades and not needs_all_orders,
+            require_all_orders=rec_plan.need_orders_all_scope,
+            require_trades=rec_plan.need_trades_sync,
         )
         account = self._apply_positions_suspect_guard(account)
         resolved_contracts: list[str] = []

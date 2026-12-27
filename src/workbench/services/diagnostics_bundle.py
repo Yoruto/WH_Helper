@@ -191,6 +191,16 @@ def _summarize_state(state_path: Path) -> dict[str, Any]:
                     "position_target_max_qty": pos.get("target_max_qty", pos.get("owned")) if has_pos else None,
                     "has_pending_order": has_pending,
                     "pending_status": str(pending.get("status") or "UNKNOWN") if has_pending else None,
+                    "pending_order_id": str(pending.get("order_id") or pending.get("native_id") or "").strip() or None
+                    if has_pending
+                    else None,
+                    "pending_send_state": pending.get("send_state") if has_pending else None,
+                    "pending_cancel_status": pending.get("cancel_status") if has_pending else None,
+                    "pending_sync_missing": bool(pending.get("sync_missing", False)) if has_pending else False,
+                    "pending_ttl_absent_confirm_count": int(pending.get("ttl_absent_confirm_count") or 0)
+                    if has_pending
+                    else 0,
+                    "pending_cancel_attempts": int(pending.get("cancel_attempts") or 0) if has_pending else 0,
                     "close_plan_status": cp_status,
                     "startup_inferred_day": st.get("startup_inferred_day"),
                     "startup_inferred_source": st.get("startup_inferred_source"),

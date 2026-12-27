@@ -27,13 +27,14 @@ from bridges.wh6.guard import (
 )
 from bridges.wh6.ui_input import _send_message_timeout
 from bridges.wh6.ui_tree.schema import WH6UIMap, load_ui_map
-from bridges.wh6.window import ensure_account_window, find_account_window
+from bridges.wh6.window import ensure_account_window, find_account_window, restore_and_focus
 
 _BEIJING = timezone(timedelta(hours=8))
 _logger = logging.getLogger("wh_helper.wh6_reader")
 _LVM_GETITEMCOUNT = 0x1004
 
 _UIA_LOCAL = threading.local()
+_FILTER_PROBE_LOCAL = threading.local()
 _UI_MAP: WH6UIMap | None = None
 _UPPER_TAB_X_CACHE: dict[tuple[int, int, str], int] = {}
 _UPPER_TAB_CTRL_ID = 1516
@@ -365,39 +366,138 @@ def _dismiss_verified_menu() -> None:
         pass
 
 
+def get_last_filter_probe_reason() -> str:
+    """Return the reason code from the most recent WH6 2411 filter probe on this thread."""
+    return str(getattr(_FILTER_PROBE_LOCAL, "last_reason", "") or "")
+
+
+def _set_filter_probe_reason(reason: str) -> None:
+    _FILTER_PROBE_LOCAL.last_reason = reason
+
+
+def _capture_user_focus_and_cursor() -> tuple[int | None, tuple[int, int] | None]:
+    prev_fg: int | None = None
+    prev_cursor: tuple[int, int] | None = None
+    try:
+        fg = int(win32gui.GetForegroundWindow() or 0)
+        prev_fg = fg if fg > 0 else None
+    except Exception:
+        prev_fg = None
+    try:
+        pos = win32api.GetCursorPos()
+        prev_cursor = (int(pos[0]), int(pos[1]))
+    except Exception:
+        prev_cursor = None
+    return prev_fg, prev_cursor
+
+
+def _restore_user_focus_and_cursor(
+    prev_fg: int | None,
+    prev_cursor: tuple[int, int] | None,
+) -> None:
+    if prev_cursor is not None:
+        try:
+            win32api.SetCursorPos(prev_cursor)
+        except Exception:
+            pass
+    if prev_fg is not None:
+        try:
+            if win32gui.IsWindow(prev_fg) and win32gui.IsWindowVisible(prev_fg):
+                cur_fg = int(win32gui.GetForegroundWindow() or 0)
+                if cur_fg != prev_fg:
+                    restore_and_focus(prev_fg)
+        except Exception:
+            pass
+
+
+def _is_point_owned_by_pid(x: int, y: int, expected_pid: int) -> bool:
+    try:
+        pt_hwnd = int(win32gui.WindowFromPoint((int(x), int(y))) or 0)
+        if not pt_hwnd:
+            return False
+        _tid, pt_pid = win32process.GetWindowThreadProcessId(pt_hwnd)
+        return pt_pid == expected_pid
+    except Exception:
+        return False
+
+
+def _pick_unoccluded_orders_point(
+    rect: tuple[int, int, int, int],
+    expected_pid: int,
+) -> tuple[int, int] | None:
+    left, top, right, bottom = rect
+    candidates = [
+        (min(right - 40, left + 150), min(bottom - 50, top + 120)),
+        ((left + right) // 2, min(bottom - 50, max(top + 60, (top + bottom) // 2))),
+        (min(right - 40, left + 80), min(bottom - 50, top + 70)),
+    ]
+    seen: set[tuple[int, int]] = set()
+    for rx, ry in candidates:
+        pt = (int(rx), int(ry))
+        if pt in seen:
+            continue
+        seen.add(pt)
+        if left < pt[0] < right and top < pt[1] < bottom and _is_point_owned_by_pid(pt[0], pt[1], expected_pid):
+            return pt
+    return None
+
+
 def _open_orders_context_menu(
     orders_hwnd: int,
     *,
     acct_hwnd: int | None = None,
     expected_pid: int | None = None,
 ) -> tuple[int | None, int | None]:
-    """Right-click the verified 2411 orders list body and return (menu_hwnd, owner_pid) if owned by WH6."""
+    """Right-click the verified, unoccluded 2411 orders list body and return (menu_hwnd, owner_pid)."""
     if not orders_hwnd or not win32gui.IsWindow(orders_hwnd) or not win32gui.IsWindowVisible(orders_hwnd):
+        _set_filter_probe_reason("NO_ORDERS_HWND")
         return None, None
     try:
         orders_tid, orders_pid = win32process.GetWindowThreadProcessId(orders_hwnd)
     except Exception:
+        _set_filter_probe_reason("NO_ORDERS_HWND")
         return None, None
     if expected_pid is not None and orders_pid != expected_pid:
+        _set_filter_probe_reason("PID_MISMATCH")
         return None, None
     left, top, right, bottom = win32gui.GetWindowRect(orders_hwnd)
     if right - left < 80 or bottom - top < 80:
+        _set_filter_probe_reason("RECT_TOO_SMALL")
         return None, None
-    # Target the list body well away from the horizontal scrollbar at the bottom edge.
-    rx = min(right - 40, left + 150)
-    ry = min(bottom - 50, top + 120)
     fg = acct_hwnd or win32gui.GetParent(orders_hwnd)
     if fg:
         try:
-            win32gui.SetForegroundWindow(fg)
+            restore_and_focus(fg)
         except Exception:
-            pass
-        time.sleep(0.05)
+            _set_filter_probe_reason("FOREGROUND_BLOCKED")
+            return None, None
+        time.sleep(0.06)
+    try:
+        cur_fg = int(win32gui.GetForegroundWindow() or 0)
+        if cur_fg:
+            _fg_tid, cur_fg_pid = win32process.GetWindowThreadProcessId(cur_fg)
+            if cur_fg_pid != orders_pid:
+                _set_filter_probe_reason("FOREGROUND_BLOCKED")
+                return None, None
+        else:
+            _set_filter_probe_reason("FOREGROUND_BLOCKED")
+            return None, None
+    except Exception:
+        _set_filter_probe_reason("FOREGROUND_BLOCKED")
+        return None, None
+
+    target_pt = _pick_unoccluded_orders_point((left, top, right, bottom), orders_pid)
+    if target_pt is None:
+        _set_filter_probe_reason("OCCLUDED")
+        return None, None
+    rx, ry = target_pt
     win32api.SetCursorPos((rx, ry))
     win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, rx, ry, 0, 0)
     win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, rx, ry, 0, 0)
     time.sleep(0.25)
     menu_hwnd = _find_owned_popup_menu(orders_pid, orders_tid)
+    if not menu_hwnd:
+        _set_filter_probe_reason("MENU_NOT_FOUND")
     return menu_hwnd, orders_pid
 
 
@@ -408,6 +508,12 @@ def probe_orders_filter_mode(
     expected_pid: int | None = None,
 ) -> str | None:
     """Read-only on-demand probe of WH6 2411 filter checkmark via verified Win32 MN_GETHMENU."""
+    depth = int(getattr(_FILTER_PROBE_LOCAL, "focus_depth", 0) or 0)
+    prev_fg: int | None = None
+    prev_cursor: tuple[int, int] | None = None
+    if depth == 0:
+        prev_fg, prev_cursor = _capture_user_focus_and_cursor()
+    _FILTER_PROBE_LOCAL.focus_depth = depth + 1
     menu_hwnd: int | None = None
     try:
         menu_hwnd, _owner_pid = _open_orders_context_menu(
@@ -419,14 +525,21 @@ def probe_orders_filter_mode(
             return None
         _hmenu, entries = _read_popup_menu_entries(menu_hwnd)
         if not entries:
+            _set_filter_probe_reason("EMPTY_MENU")
             return None
-        return parse_orders_filter_menu_items([(text, checked) for _, text, checked in entries])
-    except Exception:
+        mode = parse_orders_filter_menu_items([(text, checked) for _, text, checked in entries])
+        _set_filter_probe_reason("OK" if mode is not None else "UNVERIFIED_MENU")
+        return mode
+    except Exception as exc:
+        _set_filter_probe_reason(f"EXCEPTION:{type(exc).__name__}")
         return None
     finally:
         # Never send VK_ESCAPE unless a popup menu verified to belong to the target WH6 PID was opened.
         if menu_hwnd:
             _dismiss_verified_menu()
+        _FILTER_PROBE_LOCAL.focus_depth = depth
+        if depth == 0:
+            _restore_user_focus_and_cursor(prev_fg, prev_cursor)
 
 
 def ensure_orders_filter_all(
@@ -440,6 +553,12 @@ def ensure_orders_filter_all(
     Returns ``(verified_mode, switched)``. Never clicks unverified menus or sends ESC to
     foreign windows; always re-probes after clicking to confirm the checkmark moved to '显示全部'.
     """
+    depth = int(getattr(_FILTER_PROBE_LOCAL, "focus_depth", 0) or 0)
+    prev_fg: int | None = None
+    prev_cursor: tuple[int, int] | None = None
+    if depth == 0:
+        prev_fg, prev_cursor = _capture_user_focus_and_cursor()
+    _FILTER_PROBE_LOCAL.focus_depth = depth + 1
     menu_hwnd: int | None = None
     clicked = False
     owner_pid: int | None = None
@@ -453,17 +572,21 @@ def ensure_orders_filter_all(
             return None, False
         hmenu, entries = _read_popup_menu_entries(menu_hwnd)
         if not hmenu or not entries:
+            _set_filter_probe_reason("EMPTY_MENU")
             return None, False
         current_mode = parse_orders_filter_menu_items([(text, checked) for _, text, checked in entries])
         if current_mode == "ALL":
+            _set_filter_probe_reason("OK")
             return "ALL", False
         target_idx = _is_verified_orders_filter_menu(entries)
         if target_idx is None:
+            _set_filter_probe_reason("UNVERIFIED_MENU")
             return current_mode, False
         rect = wintypes.RECT()
         user32 = ctypes.windll.user32
         ok_rect = bool(user32.GetMenuItemRect(0, hmenu, target_idx, ctypes.byref(rect)))
         if not ok_rect:
+            _set_filter_probe_reason("RECT_FAILED")
             return current_mode, False
         m_left, m_top, m_right, m_bottom = win32gui.GetWindowRect(menu_hwnd)
         if (
@@ -474,6 +597,7 @@ def ensure_orders_filter_all(
             or rect.top < m_top
             or rect.bottom > m_bottom
         ):
+            _set_filter_probe_reason("RECT_FAILED")
             return current_mode, False
         cx = (rect.left + rect.right) // 2
         cy = (rect.top + rect.bottom) // 2
@@ -482,15 +606,28 @@ def ensure_orders_filter_all(
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, cx, cy, 0, 0)
         clicked = True
         time.sleep(0.15)
-    except Exception:
+    except Exception as exc:
+        _set_filter_probe_reason(f"EXCEPTION:{type(exc).__name__}")
         return None, False
     finally:
         if menu_hwnd and not clicked:
             _dismiss_verified_menu()
+            _FILTER_PROBE_LOCAL.focus_depth = depth
+            if depth == 0:
+                _restore_user_focus_and_cursor(prev_fg, prev_cursor)
 
     # Read back the checkmark in a fresh verified probe to confirm the switch took effect.
-    verified_mode = probe_orders_filter_mode(orders_hwnd, acct_hwnd=acct_hwnd, expected_pid=owner_pid)
-    return verified_mode, verified_mode == "ALL"
+    try:
+        verified_mode = probe_orders_filter_mode(orders_hwnd, acct_hwnd=acct_hwnd, expected_pid=owner_pid)
+        if verified_mode == "ALL":
+            _set_filter_probe_reason("OK")
+        elif not get_last_filter_probe_reason():
+            _set_filter_probe_reason("SWITCH_FAILED")
+        return verified_mode, verified_mode == "ALL"
+    finally:
+        _FILTER_PROBE_LOCAL.focus_depth = depth
+        if depth == 0:
+            _restore_user_focus_and_cursor(prev_fg, prev_cursor)
 
 
 def _find_upper_tab_hwnd(acct_hwnd: int, expected_pid: int) -> int | None:
