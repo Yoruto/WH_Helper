@@ -70,6 +70,7 @@ _DISALLOWED_STATE_AND_LOG_NAMES = frozenset(
         "ai_popup_suggestions.jsonl",
         "ai_backups",
         "ai_reports",
+        "recovery_resume_token.json",
         "state.json",
         "workbench_runtime.log",
         "ctp_worker.log",

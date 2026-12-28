@@ -115,7 +115,7 @@ flowchart TD
 21. `rollback_last_ai_config_change(backup_id)`：原子回滚 AI 最近一次文件修改并热重载。
 
 ### 域 E：兜底、代码缺陷工单与人工协同（3 个）
-22. `request_workbench_restart(reason)` / `request_workbench_shutdown(reason)`（保留退出码 `37`/`38` 与熔断）
+22. `request_workbench_restart(reason)` / `request_workbench_shutdown(reason)`（保留退出码 `37`/`38` 与熔断；**运行态故障重启安全自动续跑**：仅当重启前策略处于用户已授权运行中时，签发 120s 一次性 `.local/recovery_resume_token.json`，支持受控绿色包 `bootstrap_updater.py` 及独立启动入口 `scripts/run_wh6_workbench.py` 自动拉起，重启后核验模拟终端并通过全部启动安全门禁后自动恢复策略运行；用户主动停止、正常冷启动或自动更新重启绝不自动开启策略）
 23. `export_code_fix_report(...)`：自动调用 `diagnostics_bundle.py` 生成脱敏诊断包，并附带 `AI_CODE_FIX_REPORT.md`（故障指纹、已试步骤与回执、日志/堆栈片段、脱敏弹窗/UI 快照、疑似源码模块与修复方向），同步推送钉钉与工作台卡片。
 24. `notify_operator(severity, category, summary, advice)`：区分 `SELF_HEALED_SUMMARY` / `NEEDS_OPERATOR` / `NEEDS_CODE_FIX`。
 

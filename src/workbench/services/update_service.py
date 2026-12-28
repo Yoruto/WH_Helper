@@ -64,6 +64,7 @@ _FORBIDDEN_MEMBER_NAMES = frozenset(
         "ai_popup_suggestions.jsonl",
         "ai_backups",
         "ai_reports",
+        "recovery_resume_token.json",
         "state.json",
         "workbench_runtime.log",
         "ctp_worker.log",

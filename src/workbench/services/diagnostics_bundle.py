@@ -25,6 +25,7 @@ _FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"alerts\.json$", re.IGNORECASE),
     re.compile(r"ai_supervisor(?:_release)?\.(?:json|tmp.*)$", re.IGNORECASE),
     re.compile(r"ai_remediation_state\.(?:json|tmp.*)$", re.IGNORECASE),
+    re.compile(r"recovery_resume_token\.(?:json|tmp.*)$", re.IGNORECASE),
     re.compile(r"\.(?:key|pem|pfx|p12)$", re.IGNORECASE),
 )
 _SENSITIVE_KEY_SUBSTRINGS = (

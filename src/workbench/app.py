@@ -43,6 +43,9 @@ from contracts import (
     MarketFeed,
     OrderStatus,
     TradingBridge,
+    clear_recovery_resume_token,
+    consume_recovery_resume_token,
+    write_recovery_resume_token,
     WatchlistSyncResult,
     activate_holder_window,
     app_root,
@@ -722,6 +725,8 @@ class StrategyWorkbench(QMainWindow):
         self._ai_action_signal.connect(self._on_ai_action_requested)
         self._ai_sync_call_signal.connect(self._on_ai_sync_call)
         self._consecutive_account_refresh_failures: int = 0
+        self._recovery_restarted: bool = False
+        self._pending_recovery_resume_token: dict[str, Any] | None = None
         self._dingtalk = DingTalkNotifier(
             fallback_path=resolve_app_path(".local/dingtalk.json", base=self._config_service.base_dir),
             on_result=lambda ok, info, test: self._dingtalk_result_signal.emit(ok, info, test),
@@ -2089,6 +2094,7 @@ class StrategyWorkbench(QMainWindow):
         return True
 
     def stop_engine(self) -> None:
+        clear_recovery_resume_token(resolve_app_path(".local", base=self._config_service.base_dir))
         was_running = self._engine_ctrl.is_running()
         if self._engine_ctrl.stop_engine():
             if not was_running:
@@ -2313,6 +2319,8 @@ class StrategyWorkbench(QMainWindow):
             return
         res = self._engine_ctrl.request_shutdown(self._bridge)
         if res.completed:
+            if self._exit_code != RESTART_FOR_RECOVERY:
+                clear_recovery_resume_token(resolve_app_path(".local", base=self._config_service.base_dir))
             self._closed_cleanly = True
             self._release_instance_locks()
             super().closeEvent(event)
@@ -2343,8 +2351,23 @@ class StrategyWorkbench(QMainWindow):
         if os.environ.pop(ENV_UPDATE_DEFERRED, ""):
             reason = os.environ.pop(ENV_UPDATE_DEFERRED_REASON, "").strip()
             self.append_log(f"[WARN] 上次自动更新已暂缓，已继续使用当前版本: {reason or '安装条件不足'}")
-        if os.environ.pop(ENV_RECOVERY_RESTARTED, ""):
-            self.append_log("[系统] 工作台已完成故障恢复重启（策略默认保持待机，请核对后决定是否启动）")
+        local_dir = resolve_app_path(".local", base=self._config_service.base_dir)
+        raw_recovery_env = bool(os.environ.pop(ENV_RECOVERY_RESTARTED, ""))
+        # Always consume any existing token file immediately so stale tokens never linger on normal starts.
+        consumed_token = consume_recovery_resume_token(
+            local_dir,
+            expected_bridge=self._config_service.active_bridge_name,
+        )
+        self._recovery_restarted = raw_recovery_env
+        if raw_recovery_env:
+            if consumed_token is not None:
+                self._pending_recovery_resume_token = consumed_token
+                reason_hint = redact_sensitive_text(str(consumed_token.get("reason") or "AI 故障恢复"))
+                self.append_log(
+                    f"[系统] 检测到运行态故障恢复重启（原因：{reason_hint}），将在核验模拟终端与全部安全门禁后自动续跑策略…"
+                )
+            else:
+                self.append_log("[系统] 工作台已完成故障恢复重启（策略默认保持待机，请核对后决定是否启动）")
 
         upd_state = self._update_service.get_local_status()
         self._diagnostics_view.render_update_state(upd_state, checking=False)
@@ -2822,6 +2845,19 @@ class StrategyWorkbench(QMainWindow):
                 self.append_log("[AI 运维] 检测到在途发单边界，已拦截工作台重启请求")
                 return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "检测到在途发单边界，已拦截重启"}
             reason = redact_sensitive_text(payload or "AI 判定持续阻塞")
+            local_dir = resolve_app_path(".local", base=self._config_service.base_dir)
+            was_running = bool(self._engine_ctrl.desired_running or self._engine_ctrl.is_running())
+            if was_running:
+                write_recovery_resume_token(
+                    local_dir,
+                    bridge_name=self._config_service.active_bridge_name,
+                    reason=reason,
+                )
+                self.append_log(
+                    "[AI 运维] 故障前策略处于用户已授权运行中，已签发 120s 一次性恢复续跑令牌（重启并通过全部安全门禁后自动续跑）"
+                )
+            else:
+                clear_recovery_resume_token(local_dir)
             self.append_log(f"[AI 运维] 执行兜底方案：安全退出并由外部启动器重启工作台（原因：{reason}）")
             self._dingtalk.notify("AI_RECOVERY_RESTART", "WH_Helper", f"即将安全重启工作台：{reason}")
             self._exit_code = RESTART_FOR_RECOVERY
@@ -2829,6 +2865,7 @@ class StrategyWorkbench(QMainWindow):
             return {
                 "ok": True,
                 "action": "request_workbench_restart",
+                "resume_token_issued": was_running,
                 "message": f"已触发工作台安全重启（退出码 {RESTART_FOR_RECOVERY}）",
             }
         if action == "request_workbench_shutdown":
@@ -2836,6 +2873,7 @@ class StrategyWorkbench(QMainWindow):
                 self.append_log("[AI 运维] 检测到在途发单边界，已拦截工作台关闭请求")
                 return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "检测到在途发单边界，已拦截关闭"}
             reason = redact_sensitive_text(payload or "AI 判定需人工介入")
+            clear_recovery_resume_token(resolve_app_path(".local", base=self._config_service.base_dir))
             self.append_log(f"[AI 运维] 执行兜底方案：安全关闭工作台并通知人工介入（原因：{reason}）")
             self._dingtalk.notify("AI_RECOVERY_SHUTDOWN", "WH_Helper", f"即将安全关闭工作台：{reason}")
             self._exit_code = SHUTDOWN_FOR_RECOVERY
@@ -2992,6 +3030,37 @@ def launch_workbench(
                 win.start_engine(interactive=False)
 
             QTimer.singleShot(800, _auto_prepare_and_start)
+        elif win._pending_recovery_resume_token is not None:
+
+            def _auto_resume_after_recovery() -> None:
+                tok = win._pending_recovery_resume_token
+                win._pending_recovery_resume_token = None
+                if tok is None or win._is_closing():
+                    return
+                report = win.check_account_connection(attempt_connect=True, blocking=True)
+                if not report.account_connected and isinstance(win._bridge, LaunchableBridge):
+                    win.append_log("[系统] 故障恢复续跑：正在重新拉起并登录 WH6 模拟终端...")
+                    win.launch_terminal(refresh=False)
+                ensure_res = win._account_service.ensure_wh6_account_window_if_applicable(timeout=6.0)
+                if ensure_res is not None and ensure_res.log_line:
+                    win.append_log(ensure_res.log_line)
+                started = win.start_engine(interactive=False)
+                if started:
+                    win.append_log("[系统] 故障恢复重启完成，策略已通过全部安全门禁并自动恢复运行。")
+                    win._dingtalk.notify(
+                        "AI_RECOVERY_RESUMED",
+                        "WH_Helper",
+                        "故障恢复重启完成，策略已通过全部安全门禁并自动恢复运行。",
+                    )
+                else:
+                    win.append_log("[WARN] 故障恢复重启完成，但策略启动安全门禁未通过，已保持待机，请人工核对。")
+                    win._dingtalk.notify(
+                        "AI_RECOVERY_RESUME_BLOCKED",
+                        "WH_Helper",
+                        "故障恢复重启完成，但安全门禁未通过（如账户/验证码/清单外委托），策略已保持待机，请人工核对。",
+                    )
+
+            QTimer.singleShot(1200, _auto_resume_after_recovery)
         rc = app.exec()
         return win._exit_code if win._exit_code != EXIT_OK else rc
     finally:

@@ -205,6 +205,7 @@ class M4ReleaseAuditTests(unittest.TestCase):
             "ai_popup_suggestions.jsonl",
             "ai_backups",
             "ai_reports",
+            "recovery_resume_token.json",
         ):
             self.assertTrue(build_portable._is_forbidden_packaged_name(bad_name), f"{bad_name} must be forbidden")
 
@@ -295,6 +296,112 @@ class M4DiagnosticsViewAISignalsTests(unittest.TestCase):
         self.assertEqual(rolled_back, [True])
         self.assertEqual(opened, [True])
         view.close()
+
+
+class M4RecoveryResumeTokenTests(unittest.TestCase):
+    def test_one_time_token_ttl_bridge_isolation_and_revocation(self) -> None:
+        from contracts.lifecycle import (
+            RECOVERY_RESUME_TOKEN_FILENAME,
+            clear_recovery_resume_token,
+            consume_recovery_resume_token,
+            write_recovery_resume_token,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp)
+            now = [10_000.0]
+
+            # 1. Valid one-time consume deletes token immediately
+            p = write_recovery_resume_token(
+                local,
+                bridge_name="wh6",
+                reason="AI deadlock recovery",
+                ttl_seconds=120.0,
+                clock=lambda: now[0],
+            )
+            self.assertTrue(p.is_file())
+            tok = consume_recovery_resume_token(local, expected_bridge="wh6", clock=lambda: now[0] + 30.0)
+            assert tok is not None
+            self.assertEqual(tok["bridge_name"], "wh6")
+            self.assertFalse((local / RECOVERY_RESUME_TOKEN_FILENAME).exists())
+            self.assertIsNone(consume_recovery_resume_token(local, expected_bridge="wh6", clock=lambda: now[0] + 31.0))
+
+            # 2. Expired token returns None and still deletes stale file
+            write_recovery_resume_token(local, bridge_name="wh6", ttl_seconds=60.0, clock=lambda: now[0])
+            self.assertIsNone(consume_recovery_resume_token(local, expected_bridge="wh6", clock=lambda: now[0] + 90.0))
+            self.assertFalse((local / RECOVERY_RESUME_TOKEN_FILENAME).exists())
+
+            # 3. Cross-bridge mismatch (mock vs wh6) is rejected and deleted
+            write_recovery_resume_token(local, bridge_name="mock", ttl_seconds=120.0, clock=lambda: now[0])
+            self.assertIsNone(consume_recovery_resume_token(local, expected_bridge="wh6", clock=lambda: now[0] + 5.0))
+            self.assertFalse((local / RECOVERY_RESUME_TOKEN_FILENAME).exists())
+
+            # 4. Manual stop revocation removes token
+            write_recovery_resume_token(local, bridge_name="wh6", ttl_seconds=120.0, clock=lambda: now[0])
+            clear_recovery_resume_token(local)
+            self.assertFalse((local / RECOVERY_RESUME_TOKEN_FILENAME).exists())
+
+    def test_workbench_only_arms_auto_resume_when_recovery_env_and_token_both_present(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from unittest.mock import patch
+
+        from PySide6.QtWidgets import QApplication
+
+        from contracts.lifecycle import ENV_RECOVERY_RESTARTED, write_recovery_resume_token
+        from workbench.app import StrategyWorkbench
+
+        app = QApplication.instance() or QApplication([])
+        del app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config"
+            local_dir = root / ".local"
+            cfg_dir.mkdir()
+            local_dir.mkdir()
+            rt = cfg_dir / "runtime.json"
+            rt.write_text(
+                json.dumps(
+                    {
+                        "bridge": "mock",
+                        "ctp_front": "",
+                        "broker_id": "9999",
+                        "state_file": ".local/mock-bridge/state.json",
+                        "trade_file": "config/trade.json",
+                        "symbols_file": "config/symbols.json",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (cfg_dir / "trade.json").write_text("{}", encoding="utf-8")
+            (cfg_dir / "symbols.json").write_text("[]", encoding="utf-8")
+
+            # Case A: Normal startup (no ENV_RECOVERY_RESTARTED) consumes and discards stray token
+            write_recovery_resume_token(local_dir, bridge_name="mock", reason="stray")
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(ENV_RECOVERY_RESTARTED, None)
+                wb_normal = StrategyWorkbench(config_path=rt, bridge_name="mock", auto_refresh_ms=0)
+                try:
+                    self.assertIsNone(wb_normal._pending_recovery_resume_token)
+                finally:
+                    wb_normal.close()
+
+            # Case B: Recovery restart WITH valid token arms _pending_recovery_resume_token
+            write_recovery_resume_token(local_dir, bridge_name="mock", reason="AI_RECOVERY")
+            with patch.dict(os.environ, {ENV_RECOVERY_RESTARTED: "1"}, clear=False):
+                wb_rec = StrategyWorkbench(config_path=rt, bridge_name="mock", auto_refresh_ms=0)
+                try:
+                    self.assertIsNotNone(wb_rec._pending_recovery_resume_token)
+                finally:
+                    wb_rec.close()
+
+            # Case C: Recovery restart WITHOUT token (strategy was stopped) stays standby
+            with patch.dict(os.environ, {ENV_RECOVERY_RESTARTED: "1"}, clear=False):
+                wb_idle = StrategyWorkbench(config_path=rt, bridge_name="mock", auto_refresh_ms=0)
+                try:
+                    self.assertIsNone(wb_idle._pending_recovery_resume_token)
+                finally:
+                    wb_idle.close()
 
 
 if __name__ == "__main__":

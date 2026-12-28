@@ -28,7 +28,7 @@
 | `0` | `EXIT_OK` | 正常退出 |
 | `3` | `EXIT_INSTANCE_CONFLICT` | 单实例锁冲突退出 |
 | `36` | `RESTART_FOR_UPDATE` | 安全更新并重启（外部启动器获取排他租约 → 离线自检 → 切换 `active.json` → 120s `ready` 校验，失败自动回滚 `previous` 并熔断坏版本） |
-| `37` | `RESTART_FOR_RECOVERY` | AI/守护触发的故障恢复重启（优先检查是否存在待安装更新；受启动器侧二次重启上限保护；重启后策略默认保持待机） |
+| `37` | `RESTART_FOR_RECOVERY` | AI/守护触发的故障恢复重启（优先检查是否存在待安装更新；受启动器侧二次重启上限保护；v0.7 起：若重启前策略处于用户已授权运行中，将凭 120s 一次性 `recovery_resume_token.json` 在通过全部安全门禁后自动续跑，否则保持待机） |
 | `38` | `SHUTDOWN_FOR_RECOVERY` | 不可自愈异常的安全关闭（不自动拉起，退出前推送钉钉告警） |
 
 ---
