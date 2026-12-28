@@ -1834,11 +1834,12 @@ class StrategyWorkbench(QMainWindow):
         self._apply_account_connection_report(rep, st)
         self._refresh_diagnostics()
         self._consecutive_account_refresh_failures += 1
-        if self._consecutive_account_refresh_failures >= 3:
+        if self._engine_ctrl.is_running() and self._consecutive_account_refresh_failures in {3, 15, 60}:
             self._emit_ai_event(
                 "ACCOUNT_REFRESH_FAILED",
                 f"连续 {self._consecutive_account_refresh_failures} 次账户快照刷新失败: {message}",
                 severity="WARN",
+                fingerprint="ACCOUNT_REFRESH_FAILED",
             )
 
     def refresh_account_snapshot(
@@ -2730,7 +2731,14 @@ class StrategyWorkbench(QMainWindow):
         self.append_log(f"[AI 运维] {redact_sensitive_text(log_note)}")
         return {"ok": True, "reloaded": True}
 
-    def _emit_ai_event(self, event_type: str, summary: str, *, severity: str = "WARN") -> None:
+    def _emit_ai_event(
+        self,
+        event_type: str,
+        summary: str,
+        *,
+        severity: str = "WARN",
+        fingerprint: str = "",
+    ) -> None:
         if not _AI_SUPERVISOR_AVAILABLE or SupervisorEvent is None:
             return
         sup = getattr(self, "_ai_supervisor", None)
@@ -2743,6 +2751,7 @@ class StrategyWorkbench(QMainWindow):
                     event_type=event_type,
                     summary=redact_sensitive_text(str(summary or "")[:200]),
                     severity=severity,
+                    fingerprint=fingerprint or event_type,
                 )
             )
         except Exception:

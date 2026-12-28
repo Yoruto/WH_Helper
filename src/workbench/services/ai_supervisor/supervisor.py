@@ -256,6 +256,7 @@ class AISupervisor:
         self._event_lock = threading.Lock()
         self._event_queue: deque[SupervisorEvent] = deque(maxlen=32)
         self._last_event_at_by_key: dict[str, float] = {}
+        self._budget_logged_day: str = ""
         self._thread: threading.Thread | None = None
         self._stall_since: float | None = None
         self._last_incident_at: float = 0.0
@@ -315,23 +316,30 @@ class AISupervisor:
         self._stop_event.set()
         self._wakeup_event.set()
 
+    @staticmethod
+    def _event_dedup_key(event: SupervisorEvent) -> str:
+        if event.fingerprint.strip():
+            return f"{event.event_type}:{event.fingerprint.strip()}"
+        # Strip fluctuating numbers (e.g., "连续 3 次" vs "连续 4 次") so counters cannot defeat dedup.
+        norm_summary = re.sub(r"\d+", "#", event.summary[:60])
+        return f"{event.event_type}:{norm_summary}"
+
     def notify_event(self, event: SupervisorEvent) -> None:
         """Push a real-time fault event to wake the supervisor immediately (non-blocking)."""
         if not self.config.auto_monitor_enabled:
             return
         if self._shutdown_paused.is_set() or self._update_paused.is_set():
             return
-        key = f"{event.event_type}:{event.fingerprint or event.summary[:40]}"
+        key = self._event_dedup_key(event)
         now = self._monotonic()
         with self._event_lock:
             # Coalesce identical queued events to avoid storming the queue.
             for existing in self._event_queue:
-                existing_key = f"{existing.event_type}:{existing.fingerprint or existing.summary[:40]}"
-                if existing_key == key:
+                if self._event_dedup_key(existing) == key:
                     return
-            # Light debounce for repeated identical non-ERROR events.
+            # Debounce repeated identical events (respect global cooldown for non-ERROR events).
             last_ts = self._last_event_at_by_key.get(key, 0.0)
-            min_gap = 15.0 if event.severity.upper() == "ERROR" else 45.0
+            min_gap = 30.0 if event.severity.upper() == "ERROR" else max(60.0, float(self.config.cooldown_seconds))
             if last_ts > 0 and now - last_ts < min_gap:
                 return
             self._event_queue.append(event)
@@ -351,8 +359,7 @@ class AISupervisor:
                     best_idx = idx
             chosen = self._event_queue[best_idx]
             del self._event_queue[best_idx]
-            key = f"{chosen.event_type}:{chosen.fingerprint or chosen.summary[:40]}"
-            self._last_event_at_by_key[key] = self._monotonic()
+            self._last_event_at_by_key[self._event_dedup_key(chosen)] = self._monotonic()
             return chosen
 
     def _record_audit(self, entry: dict[str, Any]) -> None:
@@ -759,13 +766,16 @@ class AISupervisor:
 
         incident_budget = self._guardrails.evaluate_incident_budget()
         if not incident_budget.allowed:
-            self._record_audit(
-                {
-                    "event": "BUDGET_EXCEEDED",
-                    "trigger": trigger_reason,
-                    "summary": incident_budget.reason,
-                }
-            )
+            today_str = datetime.now(_BEIJING).strftime("%Y-%m-%d")
+            if self._budget_logged_day != today_str:
+                self._budget_logged_day = today_str
+                self._record_audit(
+                    {
+                        "event": "BUDGET_EXCEEDED",
+                        "trigger": trigger_reason,
+                        "summary": incident_budget.reason,
+                    }
+                )
             return RemediationOutcome(
                 ok=False,
                 mode=self.config.mode,
@@ -1078,6 +1088,13 @@ class AISupervisor:
             return None
         ev = self._pop_next_event()
         if ev is None:
+            return None
+        now = self._monotonic()
+        if (
+            ev.severity.upper() != "ERROR"
+            and self._last_incident_at > 0
+            and now - self._last_incident_at < self.config.cooldown_seconds
+        ):
             return None
         trigger = f"EVENT:{ev.event_type}:{ev.summary[:120]}"
         return self.diagnose_once(

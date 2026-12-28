@@ -452,6 +452,46 @@ class M1DailyQuotaAndTieredRoutingTests(unittest.TestCase):
             self.assertFalse(second.ok)
             self.assertEqual(second.error, "E_DAILY_INCIDENT_BUDGET")
             self.assertEqual(second.triage, TRIAGE_DEGRADED)
+            # Calling again after budget exceeded must not spam BUDGET_EXCEEDED audit lines
+            sup.diagnose_once(trigger_reason="T3")
+            sup.diagnose_once(trigger_reason="T4")
+            audit_lines = (local_dir / "ai_remediation.log").read_text(encoding="utf-8").splitlines()
+            budget_lines = [l for l in audit_lines if "BUDGET_EXCEEDED" in l]
+            self.assertEqual(len(budget_lines), 1)
+
+    def test_event_dedup_coalesces_incrementing_counters_and_enforces_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp)
+            host = _MutableFakeHost()
+            mono = [1000.0]
+            cfg = AISupervisorConfig.parse(
+                mode="active_full",
+                api_key="sk-dedup1234567890abcdef",
+                cooldown_seconds=120.0,
+            )
+            client = _TieredScriptedClient(
+                [
+                    LLMResponse(content="[TRIAGE:NEEDS_OPERATOR] 第一次处理"),
+                    LLMResponse(content="[TRIAGE:NEEDS_OPERATOR] 第二次处理"),
+                ]
+            )
+            sup = AISupervisor(
+                config=cfg,
+                host=host,
+                local_dir=local_dir,
+                client=client,
+                monotonic=lambda: mono[0],
+            )
+            sup.notify_event(SupervisorEvent("ACCOUNT_REFRESH_FAILED", "连续 3 次刷新失败", severity="WARN"))
+            sup.notify_event(SupervisorEvent("ACCOUNT_REFRESH_FAILED", "连续 4 次刷新失败", severity="WARN"))
+            sup.notify_event(SupervisorEvent("ACCOUNT_REFRESH_FAILED", "连续 5 次刷新失败", severity="WARN"))
+            first = sup.poll_once()
+            self.assertIsNotNone(first)
+            # Queue coalesced all three into 1; subsequent event within cooldown is suppressed
+            mono[0] += 10.0
+            sup.notify_event(SupervisorEvent("ACCOUNT_REFRESH_FAILED", "连续 6 次刷新失败", severity="WARN"))
+            self.assertIsNone(sup.poll_once())
+            self.assertEqual(len(client.called_models), 1)
 
 
 if __name__ == "__main__":
