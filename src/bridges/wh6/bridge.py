@@ -1339,12 +1339,21 @@ class WH6Bridge:
         cached = self.get_cached_account(max_age_seconds=max_cache_age)
         if cached is not None:
             return cached
-        if not self._ui_lock.acquire(timeout=timeout):
-            return None
+        wait = max(0.05, float(timeout))
         try:
-            return self.get_account()
-        finally:
-            self._ui_lock.release()
+            return self._actor.execute(
+                UiPriority.LIGHT_POLL,
+                "get_account",
+                self._do_get_account,
+                category="READ",
+                wait_timeout=wait,
+                queue_timeout=wait,
+                coalesce_key="get_account",
+            )
+        except BridgeError as exc:
+            if exc.code == "E_WH6_LOCK_TIMEOUT":
+                return None
+            raise
 
     def _build_account_snapshot(self, raw: WH6AccountSnapshot, *, orders_filter_mode: str | None) -> AccountSnapshot:
         now_mono = time.monotonic()
@@ -1469,23 +1478,23 @@ class WH6Bridge:
         # Core automatic reconciliation invokes notify_core_reconciled() after verifying outcomes.
         return snap
 
-    def get_account(self) -> AccountSnapshot:
-        def _do_get() -> AccountSnapshot:
-            self._watchdog.mark_operation_start("get_account", category="READ")
-            try:
-                raw = self._read_raw_account()
-            finally:
-                self._watchdog.mark_operation_end()
-            self._invalidate_orders_filter_if_context_changed(raw)
-            return self._build_account_snapshot(
-                raw,
-                orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
-            )
+    def _do_get_account(self) -> AccountSnapshot:
+        self._watchdog.mark_operation_start("get_account", category="READ")
+        try:
+            raw = self._read_raw_account()
+        finally:
+            self._watchdog.mark_operation_end()
+        self._invalidate_orders_filter_if_context_changed(raw)
+        return self._build_account_snapshot(
+            raw,
+            orders_filter_mode=getattr(self, "_cached_orders_filter_mode", None),
+        )
 
+    def get_account(self) -> AccountSnapshot:
         return self._actor.execute(
             UiPriority.LIGHT_POLL,
             "get_account",
-            _do_get,
+            self._do_get_account,
             category="READ",
             wait_timeout=max(self._lock_wait_timeout, self._recovery_config.operation_timeout_seconds),
             queue_timeout=self._lock_wait_timeout,

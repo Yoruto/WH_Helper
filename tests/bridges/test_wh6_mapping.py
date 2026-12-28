@@ -215,6 +215,52 @@ class WH6BridgeMappingTests(unittest.TestCase):
         release.set()
         t_hold.join()
 
+    def test_try_get_account_cold_cache_does_not_self_deadlock(self) -> None:
+        import threading
+        from unittest.mock import patch
+        from bridges.wh6.bridge import WH6AccountSnapshot, WH6ProcessInfo
+
+        bridge = WH6Bridge()
+        bridge._last_snapshot = None
+        bridge._last_snapshot_mono = 0.0
+        bridge._lock_wait_timeout = 1.0
+        read_threads: list[int] = []
+
+        def _fake_read_raw() -> WH6AccountSnapshot:
+            read_threads.append(threading.get_ident())
+            return WH6AccountSnapshot(
+                captured_at="2026-12-28T10:00:00+08:00",
+                process=WH6ProcessInfo(
+                    pid=1234,
+                    exe_path="D:\\wh6模拟版\\mytrader_wh.exe",
+                    main_hwnd=1,
+                    wh6_version="6.8.964",
+                    masked_account="151*****896",
+                    caption="wh6 － Ver6.8.964 文华模拟 - 151*****896",
+                ),
+                funds={"equity": "100000", "available": "100000", "margin": "0", "risk_ratio": "0"},
+                account_hwnd=2,
+                account_window_minimized=False,
+                current_contract="y2705",
+                positions=[],
+                orders=[],
+                trades=[],
+                positions_complete=True,
+                orders_complete=True,
+                trades_complete=True,
+            )
+
+        caller_tid = threading.get_ident()
+        try:
+            with patch.object(bridge, "_read_raw_account", side_effect=_fake_read_raw):
+                snap = bridge.try_get_account(timeout=0.5, max_cache_age=0.0)
+            self.assertIsNotNone(snap)
+            self.assertEqual(len(read_threads), 1)
+            # Must execute on the STA actor thread (not deadlocked against caller holding _ui_lock).
+            self.assertNotEqual(read_threads[0], caller_tid)
+        finally:
+            bridge.disconnect(timeout=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
