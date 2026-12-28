@@ -362,6 +362,20 @@ def format_warning_text(
         display = f"[{code}] {cid} {label}{extra}"
     elif prefix == "STARTUP_INFERRED":
         display = f"[{code}] {cid} {label}（{raw.split(':', 1)[1] if ':' in raw else raw}）"
+    elif prefix == "UNMATCHED_OPEN_CANCEL":
+        oid = parts[1].strip() if len(parts) >= 2 else ""
+        oid_part = f"（合同号 {oid}）" if oid else ""
+        cancel_status = parts[2].strip().upper() if len(parts) >= 3 else ""
+        if cancel_status == "REJECTED":
+            display = f"[{code}] {cid} 尝试撤除未匹配的开仓委托被拒绝{oid_part}"
+        elif cancel_status == "UNKNOWN":
+            display = f"[{code}] {cid} 未匹配的开仓委托撤单结果待核对{oid_part}"
+        elif cancel_status == "FILLED":
+            display = f"[{code}] {cid} 未匹配的开仓委托已成交，无需撤单{oid_part}"
+        elif cancel_status == "CANCELED":
+            display = f"[{code}] {cid} {label}{oid_part}"
+        else:
+            display = f"[{code}] {cid} {label}{oid_part}" if cid else f"[{code}] {label}{oid_part}"
     else:
         display = f"[{code}] {cid} {label}" if cid else f"[{code}] {label}"
 

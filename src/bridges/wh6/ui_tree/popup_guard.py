@@ -62,7 +62,7 @@ def classify_popup(
             if rule.category == PopupCategory.SAFE_DISMISS and rule.name in _HIGH_SPECIFICITY_SAFE_RULES:
                 if any(k in title for k in rule.title_keywords) or any(k in body_joined for k in rule.body_keywords):
                     btn = next((b for b in rule.dismiss_buttons if b in obs.buttons), None)
-                    if obs.buttons and btn is None:
+                    if obs.buttons and btn is None and not rule.allow_wm_close:
                         continue
                     return PopupDecision(
                         category=PopupCategory.SAFE_DISMISS,
@@ -96,7 +96,7 @@ def classify_popup(
         if rule.category == PopupCategory.SAFE_DISMISS:
             if any(k in title for k in rule.title_keywords) or any(k in body_joined for k in rule.body_keywords):
                 btn = next((b for b in rule.dismiss_buttons if b in obs.buttons), None)
-                if obs.buttons and btn is None:
+                if obs.buttons and btn is None and not rule.allow_wm_close:
                     # Only non-confirming buttons are allowed; never auto-click an unapproved button (e.g. '确定').
                     continue
                 return PopupDecision(

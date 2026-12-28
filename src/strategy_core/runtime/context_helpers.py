@@ -329,6 +329,8 @@ def _roll_day_if_needed(
     state["reject_cooldown_until"] = None
     state["pre_send_retry_streak"] = 0
     state["pre_send_cooldown_until"] = None
+    state["reduce_pre_send_retry_streak"] = 0
+    state["reduce_pre_send_cooldown_until"] = None
     state["opening_observation_start"] = None
     state["open_half_reached"] = False
     state["need_hyst"] = False

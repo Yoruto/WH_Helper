@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
-from contracts.instruments import validate_symbol_metadata
+from contracts.instruments import validate_symbol_metadata, validate_symbol_min_open_volume
 from strategy_core.runtime.context_helpers import default_trade_settings
 from strategy_core.scheduling.calendar import TradingCalendar
 
@@ -167,6 +167,31 @@ def diagnose_config_combinations(
                 "message": f"检测到合约规格与交易所标准不一致（已保留原配置，请核对）：{details_text}",
                 "contracts": mismatch_contracts,
                 "mismatches": meta_mismatches,
+            }
+        )
+
+    # 7) Exchange minimum opening order volume check (e.g. GFEX.ps requires >= 5 lots to open).
+    below_min_open: list[dict[str, Any]] = []
+    for sym in symbols:
+        if not sym.get("enabled", True):
+            continue
+        item = validate_symbol_min_open_volume(sym)
+        if item is not None:
+            below_min_open.append(item)
+    if below_min_open:
+        contracts = sorted({str(m["contract_id"]) for m in below_min_open})
+        details_text = "；".join(
+            f"{m['contract_id']}(配置={m['configured']}手, 最小开仓={m['min_open_volume']}手)" for m in below_min_open
+        )
+        diags.append(
+            {
+                "code": "ORDER_VOLUME_BELOW_EXCHANGE_MIN",
+                "level": "warning",
+                "message": (
+                    f"以下合约固定开仓手数低于交易所最小开仓下限，开仓时将自动按最小开仓手数提交"
+                    f"（请确认资金与风险上限充足）：{details_text}"
+                ),
+                "contracts": contracts,
             }
         )
 

@@ -153,11 +153,35 @@ CHINA_FUTURES_HOLIDAYS_BY_YEAR: MappingProxyType[int, frozenset[date]] = Mapping
 )
 
 _QUALIFIED_CONTRACT_RE = re.compile(r"([A-Za-z]{2,8})\.([A-Za-z]{1,16})([0-9]{3,4})\Z")
+_UNQUALIFIED_CONTRACT_RE = re.compile(r"([A-Za-z]{1,16})([0-9]{3,4})\Z")
+_UNIQUE_PRODUCT_TO_EXCHANGE: MappingProxyType[str, tuple[str, str]] = MappingProxyType(
+    {
+        key.split(".", 1)[1].lower(): (key.split(".", 1)[0], key.split(".", 1)[1])
+        for key in PRODUCT_SPECS
+        if sum(1 for other in PRODUCT_SPECS if other.split(".", 1)[1].lower() == key.split(".", 1)[1].lower()) == 1
+    }
+)
 _SUPPORTED_EXCHANGES = frozenset({"CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"})
 _UPPER_EXCHANGES = frozenset({"CFFEX", "CZCE"})
 _CFFEX_INDEX_PRODUCTS = frozenset({"IF", "IH", "IC", "IM"})
 _CFFEX_BOND_PRODUCTS = frozenset({"T", "TF", "TS", "TL"})
 _PREV_MONTH_LAST_TRADING_DAY_PRODUCTS = frozenset({"SHFE.fu", "INE.sc", "INE.lu"})
+
+
+def qualify_contract_id(raw_code: str) -> str:
+    """Infer ``EXCHANGE.productYYMM`` for an unambiguous bare futures contract code (e.g. ``y2705 -> DCE.y2705``)."""
+    text = str(raw_code or "").strip()
+    if not text or "." in text:
+        return text
+    m = _UNQUALIFIED_CONTRACT_RE.fullmatch(text)
+    if m is None:
+        return text
+    raw_prod, digits = m.group(1), m.group(2)
+    resolved = _UNIQUE_PRODUCT_TO_EXCHANGE.get(raw_prod.lower())
+    if resolved is None:
+        return text
+    exchange, canonical_product = resolved
+    return f"{exchange}.{canonical_product}{digits}"
 
 
 def validate_iso_expiry_date(raw: Any) -> str | None:
@@ -313,6 +337,58 @@ def _dec_equal(a: Any, b: Any) -> bool:
         return Decimal(str(a).strip()) == Decimal(str(b).strip())
     except (InvalidOperation, ValueError, AttributeError):
         return False
+
+
+# Verified exchange minimum opening order volumes (lots).
+MIN_OPEN_VOLUME: MappingProxyType[str, int] = MappingProxyType(
+    {
+        "GFEX.ps": 5,
+    }
+)
+
+
+def get_min_open_volume(contract_id: str | None) -> int:
+    """Return verified exchange minimum opening order volume in lots (default 1)."""
+    if not isinstance(contract_id, str):
+        return 1
+    cid = contract_id.strip()
+    if not cid:
+        return 1
+    parsed = parse_contract_identity(cid)
+    if parsed is None:
+        return 1
+    exchange, product, _year, _month = parsed
+    return int(MIN_OPEN_VOLUME.get(f"{exchange}.{product}", 1))
+
+
+def validate_symbol_min_open_volume(spec: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return a non-mutating warning dict when configured positive fixed order_volume is below exchange minimum."""
+    cid = str(spec.get("contract_id") or spec.get("ctp_code") or "").strip()
+    if not cid:
+        return None
+    raw_vol = spec.get("order_volume")
+    if raw_vol is None or raw_vol == "":
+        return None
+    try:
+        vol = int(raw_vol)
+    except (TypeError, ValueError):
+        return None
+    if vol <= 0:
+        return None
+    parsed = parse_contract_identity(cid)
+    if parsed is None:
+        return None
+    exchange, product, _year, _month = parsed
+    product_key = f"{exchange}.{product}"
+    min_open = MIN_OPEN_VOLUME.get(product_key)
+    if min_open is None or vol >= min_open:
+        return None
+    return {
+        "contract_id": cid,
+        "product_key": product_key,
+        "configured": vol,
+        "min_open_volume": min_open,
+    }
 
 
 def validate_symbol_metadata(spec: Mapping[str, Any]) -> list[dict[str, Any]]:

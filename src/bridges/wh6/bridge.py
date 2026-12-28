@@ -31,6 +31,7 @@ from bridges.wh6.status import parse_row_filled_qty, parse_wh6_nonneg_int, parse
 from bridges.wh6.watchdog import WH6Watchdog
 from bridges.wh6.watchlist import sync_wh6_watchlist
 from bridges.wh6.window import ensure_account_window
+from contracts.instruments import qualify_contract_id
 from contracts import (
     AccountConnectionReport,
     AccountConnectionState,
@@ -145,7 +146,7 @@ def normalize_wh6_positions(
         raw_contract = (r.get("合约") or "").strip()
         if not raw_contract:
             return None
-        contract = rev.get(raw_contract.upper(), raw_contract)
+        contract = rev.get(raw_contract.upper()) or qualify_contract_id(raw_contract)
         raw_dir = (r.get("方向") or r.get("买卖") or "").strip()
         if raw_dir in {"多", "买", "LONG"}:
             direction: PositionDirection = "LONG"
@@ -256,7 +257,7 @@ def normalize_wh6_orders(
         qty = parse_wh6_nonneg_int(raw_qty)
         if qty is None:
             return None
-        contract = rev.get(raw_contract.upper(), raw_contract)
+        contract = rev.get(raw_contract.upper()) or qualify_contract_id(raw_contract)
         parsed_filled = parse_row_filled_qty(r)
         filled = 0 if parsed_filled is None else parsed_filled
         filled_known = parsed_filled is not None
@@ -311,7 +312,7 @@ def derive_trades_from_wh6_orders(
         if side is None or offset is None:
             continue
         order_id = (r.get("合同号") or r.get("委托号") or "").strip()
-        contract = rev.get(raw_contract.upper(), raw_contract)
+        contract = rev.get(raw_contract.upper()) or qualify_contract_id(raw_contract)
         result.append(
             Trade(
                 trade_id=f"ordfill-{order_id or idx}",
@@ -357,7 +358,7 @@ def normalize_wh6_trades(
         qty = parse_wh6_nonneg_int(raw_qty)
         if qty is None:
             return None
-        contract = rev.get(raw_contract.upper(), raw_contract)
+        contract = rev.get(raw_contract.upper()) or qualify_contract_id(raw_contract)
         price = _to_decimal(r.get("成交价格") or r.get("成交价") or r.get("价格")) or Decimal("0")
         trade_id = (r.get("成交号") or r.get("成交编号") or r.get("主场号") or "").strip() or f"wh6-trd-{idx}"
         close_profit_by_trade = _to_decimal(r.get("平仓盈亏(逐笔)") or r.get("平仓盈亏（逐笔）"))
@@ -758,7 +759,7 @@ class WH6Bridge:
         return contract.split(".", 1)[-1]
 
     def to_canonical_contract(self, wh6_contract: str) -> str:
-        return self._reverse_map.get(wh6_contract.upper(), wh6_contract)
+        return self._reverse_map.get(wh6_contract.upper()) or qualify_contract_id(wh6_contract)
 
     def connect(self) -> BridgeStatus:
         def _do_connect() -> BridgeStatus:

@@ -334,6 +334,22 @@ def _record_order_outcome(
         else:
             state["pre_send_retry_streak"] = 0
             state["pre_send_cooldown_until"] = None
+    else:
+        if (
+            eff_disp
+            in {
+                DispatchDisposition.PRE_SEND_RECOVERABLE,
+                DispatchDisposition.PRE_SEND_FATAL_SAFETY,
+            }
+            and err_code != "E_INTENT_EXPIRED"
+        ):
+            streak = int(state.get("reduce_pre_send_retry_streak") or 0) + 1
+            state["reduce_pre_send_retry_streak"] = streak
+            ts = time.time() if now_ts is None else float(now_ts)
+            state["reduce_pre_send_cooldown_until"] = ts + min(30.0, 5.0 * (2 ** (streak - 1)))
+        else:
+            state["reduce_pre_send_retry_streak"] = 0
+            state["reduce_pre_send_cooldown_until"] = None
 
     if (
         eff_disp
@@ -971,6 +987,9 @@ def _dispatch_close(
     reduce_cd_until = float(state.get("ttl_reduce_cooldown_until") or 0.0)
     if eff_now < reduce_cd_until:
         return [], None
+    reduce_pre_send_cd_until = float(state.get("reduce_pre_send_cooldown_until") or 0.0)
+    if eff_now < reduce_pre_send_cd_until:
+        return [], None
     side: Side = "SELL" if direction == "LONG" else "BUY"
     routes = _plan_close_offsets(
         state=state,
@@ -1048,6 +1067,7 @@ def _dispatch_close(
             check_execution_allowed=check_execution_allowed,
             plan_id=plan_id,
             dispatch_pos_qty=eff_dispatch_pos,
+            now_ts=eff_now,
         )
         remaining_budget = max(0, int(remaining_budget) - qty)
         if not last_res.ok or not is_terminal_order_status(last_res.status):

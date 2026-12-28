@@ -1,6 +1,7 @@
 """Ordinary-session decisions for the DSV round contract."""
 
 from datetime import datetime, timedelta, timezone
+from contracts.instruments import get_min_open_volume
 from strategy_core.dsv.business_statistics import daily_loss_stop_evaluation
 from strategy_core.dsv.entry_rules import (
     continuation_direction,
@@ -46,8 +47,17 @@ def _lots(market, settings, spec, active_symbols):
             return None
         per_lot = price_value(market["tick"]["last"]) * multiplier * 0.15
     limit = settings["max_volume"]
+    contract_id = spec.get("contract_id") or spec.get("ctp_code") or market.get("contract_id")
+    min_open = max(
+        1,
+        int(market.get("min_order_qty") or 1),
+        int(market.get("open_min_order_qty") or 1),
+        get_min_open_volume(contract_id),
+    )
     if spec["order_volume"]:
-        return min(spec["order_volume"], limit, margin_lots(available, per_lot))
+        desired = max(int(spec["order_volume"]), min_open)
+        affordable = min(limit, margin_lots(available, per_lot))
+        return desired if desired <= affordable else 0
 
     keys = ("equity", "risk_ratio", "margin", "frozen_margin", "pending_margin", "symbol_margin")
     if multiplier is None or any(market.get(key) is None for key in keys):
@@ -68,8 +78,10 @@ def _lots(market, settings, spec, active_symbols):
         risk_enabled=ratio > 0,
         risk_quantity=risk_quantity,
     )
-    if allowed == 0 and settings["min_one_lot_fallback"] and min(available, all_budget) >= per_lot:
-        return 1
+    if allowed == 0 and settings["min_one_lot_fallback"]:
+        return min_open if (min_open <= limit and margin_lots(min(available, all_budget), per_lot) >= min_open) else 0
+    if 0 < allowed < min_open:
+        return min_open if (min_open <= limit and margin_lots(min(available, all_budget), per_lot) >= min_open) else 0
     return allowed
 
 

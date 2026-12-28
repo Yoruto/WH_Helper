@@ -118,6 +118,14 @@
       "dismiss_buttons": ["确定", "关闭"]
     },
     {
+      "name": "safe_cpu_status_report",
+      "category": "SAFE_DISMISS",
+      "title_keywords": ["CPU状态报告"],
+      "body_keywords": [],
+      "dismiss_buttons": [],
+      "allow_wm_close": true
+    },
+    {
       "name": "safe_cancel_already_terminal",
       "category": "SAFE_DISMISS",
       "title_keywords": [],

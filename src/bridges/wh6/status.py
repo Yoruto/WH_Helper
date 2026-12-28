@@ -23,6 +23,7 @@ _EXACT_STATUS_MAP: dict[str, OrderStatus] = {
     "部分成交": OrderStatus.PARTIAL,
     "已报": OrderStatus.SUBMITTED,
     "已发": OrderStatus.SUBMITTED,
+    "报送": OrderStatus.SUBMITTED,
     "全挂": OrderStatus.SUBMITTED,
     "待报": OrderStatus.SUBMITTED,
     "未成交": OrderStatus.SUBMITTED,

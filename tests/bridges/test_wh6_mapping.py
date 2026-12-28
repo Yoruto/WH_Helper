@@ -30,7 +30,8 @@ class WH6BridgeMappingTests(unittest.TestCase):
         self.assertEqual(bridge.to_wh6_contract("CFFEX.IF2612"), "IF2612")
         self.assertEqual(bridge.to_wh6_contract("DCE.y2701"), "y2701")
         self.assertEqual(bridge.to_canonical_contract("IF2612"), "CFFEX.IF2612")
-        self.assertEqual(bridge.to_canonical_contract("y2701"), "y2701")
+        self.assertEqual(bridge.to_canonical_contract("y2701"), "DCE.y2701")
+        self.assertEqual(bridge.to_canonical_contract("ZZZ999"), "ZZZ999")
 
     def test_status_and_action_mapping(self) -> None:
         self.assertEqual(map_wh6_order_status("全成"), OrderStatus.FILLED)

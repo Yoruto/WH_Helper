@@ -54,6 +54,7 @@ class PopupRule:
     title_keywords: tuple[str, ...] = ()
     body_keywords: tuple[str, ...] = ()
     dismiss_buttons: tuple[str, ...] = ()
+    allow_wm_close: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,7 @@ def load_ui_map(path: str | Path | None = None) -> WH6UIMap:
             title_keywords=tuple(r.get("title_keywords") or ()),
             body_keywords=tuple(r.get("body_keywords") or ()),
             dismiss_buttons=tuple(r.get("dismiss_buttons") or ()),
+            allow_wm_close=bool(r.get("allow_wm_close", False)),
         )
         for r in (raw.get("popup_rules") or ())
     )

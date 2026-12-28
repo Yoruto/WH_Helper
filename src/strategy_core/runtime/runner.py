@@ -499,6 +499,14 @@ def run_once(
     is_night = is_night_session(datetime.fromisoformat(eff_open))
     calendar_unknown = session.from_calendar and session.calendar_status != "COMPLETE"
     in_break = session.is_break or (not session.from_calendar and is_in_trading_break(target_contract, wall_dt))
+    auction_blocked = False
+    if not eff_settings.get("participate_auction", False) and session.is_opening_session:
+        try:
+            _open_dt = datetime.fromisoformat(eff_open)
+            _gap_to_open = (_open_dt - wall_dt).total_seconds()
+            auction_blocked = 0 < _gap_to_open <= 300
+        except (TypeError, ValueError):
+            auction_blocked = False
     can_roll_day = (not in_break) and (not calendar_unknown) and session.trading_day_confirmed
 
     _roll_day_if_needed(state, session.trading_day, allow_reset=can_roll_day, is_live_roll=is_live_roll)
@@ -1552,6 +1560,25 @@ def run_once(
                         },
                         "warnings": reconcile_warnings,
                     }, None
+                reduce_pre_send_cd = float(state.get("reduce_pre_send_cooldown_until") or 0.0)
+                if now_ts < reduce_pre_send_cd:
+                    return {
+                        "decision": {
+                            "reason": "EXIT_RETRY_COOLDOWN",
+                            "remaining": retry_target,
+                            "cooldown_until": reduce_pre_send_cd,
+                            "pre_send_retry_streak": int(state.get("reduce_pre_send_retry_streak") or 0),
+                        },
+                        "warnings": reconcile_warnings,
+                    }, None
+                if auction_blocked:
+                    return {
+                        "decision": {
+                            "reason": "AUCTION_DISABLED",
+                            "remaining": retry_target,
+                        },
+                        "warnings": reconcile_warnings,
+                    }, None
                 if retry_cooldown > 0 and (now_ts - last_retry) < retry_cooldown and retry_decision.gross_qty > 0:
                     return {
                         "decision": {
@@ -1642,6 +1669,23 @@ def run_once(
                 out_of_list=out_of_list,
             )
             if conv_decision.may_converge and conv_decision.direction is not None and conv_decision.limit_qty > 0:
+                if auction_blocked:
+                    return {
+                        "decision": {
+                            "reason": "AUCTION_DISABLED",
+                            "warnings": reconcile_warnings,
+                        }
+                    }, None
+                reduce_pre_send_cd = float(state.get("reduce_pre_send_cooldown_until") or 0.0)
+                if exit_now_ts < reduce_pre_send_cd:
+                    return {
+                        "decision": {
+                            "reason": "EXIT_RETRY_COOLDOWN",
+                            "cooldown_until": reduce_pre_send_cd,
+                            "pre_send_retry_streak": int(state.get("reduce_pre_send_retry_streak") or 0),
+                            "warnings": reconcile_warnings,
+                        }
+                    }, None
                 if not getattr(bridge, "dry_run", False):
                     state["last_converge_retry_at"] = exit_now_ts
                     if conv_decision.excess_kind == "SAME_DIR":
@@ -1726,6 +1770,23 @@ def run_once(
                 }
             }, None
         if conv_flat.may_converge and conv_flat.direction is not None and conv_flat.limit_qty > 0:
+            if auction_blocked:
+                return {
+                    "decision": {
+                        "reason": "AUCTION_DISABLED",
+                        "warnings": reconcile_warnings,
+                    }
+                }, None
+            reduce_pre_send_cd = float(state.get("reduce_pre_send_cooldown_until") or 0.0)
+            if exit_now_ts < reduce_pre_send_cd:
+                return {
+                    "decision": {
+                        "reason": "EXIT_RETRY_COOLDOWN",
+                        "cooldown_until": reduce_pre_send_cd,
+                        "pre_send_retry_streak": int(state.get("reduce_pre_send_retry_streak") or 0),
+                        "warnings": reconcile_warnings,
+                    }
+                }, None
             if not getattr(bridge, "dry_run", False):
                 state["last_converge_retry_at"] = exit_now_ts
             conv_intents, conv_res = _dispatch_close(
@@ -1854,16 +1915,13 @@ def run_once(
         }, None
 
     eff_open_symbols = open_symbols if open_symbols is not None else len(account.positions or [])
-    if not eff_settings.get("participate_auction", False) and session.is_opening_session:
-        open_dt = datetime.fromisoformat(eff_open)
-        gap_to_open = (open_dt - wall_dt).total_seconds()
-        if 0 < gap_to_open <= 300:
-            return {
-                "decision": {
-                    "reason": "AUCTION_DISABLED",
-                    "warnings": reconcile_warnings,
-                }
-            }, None
+    if auction_blocked:
+        return {
+            "decision": {
+                "reason": "AUCTION_DISABLED",
+                "warnings": reconcile_warnings,
+            }
+        }, None
 
     decision: dict[str, Any] | None = None
     if eff_settings.get("continuation_entry", False):
