@@ -581,6 +581,51 @@ def _wait_for_lease_available(root: Path, timeout_seconds: float = 10.0) -> None
             time.sleep(0.2)
 
 
+def _run_default_startup_update_check(root: Path, python_exe: Path, current: str) -> None:
+    """Invoke the isolated startup update progress dialog subprocess (best-effort, non-blocking on error)."""
+    if os.environ.get("WH_HELPER_SKIP_STARTUP_UPDATE") == "1":
+        return
+    if not (root / "update-source.json").is_file():
+        return
+    if _pending_candidate_exists(root, current):
+        return
+    ver_dir = (root / "versions" / current).resolve()
+    startup_script = ver_dir / "src" / "workbench" / "startup_update.py"
+    if not startup_script.is_file():
+        return
+    env = dict(os.environ)
+    env["WH_HELPER_ROOT"] = str(root)
+    env["WH_HELPER_VERSION_DIR"] = str(ver_dir)
+    env["PYTHONPATH"] = str((ver_dir / "src").resolve())
+    try:
+        subprocess.run(
+            [
+                str(python_exe),
+                "-X",
+                "utf8",
+                "-m",
+                "workbench.startup_update",
+                "--root",
+                str(root),
+                "--version",
+                str(current),
+            ],
+            cwd=str(root),
+            env=env,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+
+
+def _pending_candidate_exists(root: Path, current: str) -> bool:
+    try:
+        return pending_candidate(root, current, quarantine_corrupt=True) is not None
+    except Exception:
+        return False
+
+
 def launch_managed(
     root: Path,
     argv: list[str] | None = None,
@@ -591,6 +636,8 @@ def launch_managed(
     recovery_window_seconds: float = 1800.0,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     offline_check_fn: Callable[[Path, Path, str], None] | None = None,
+    check_on_launch: bool = True,
+    startup_check_fn: Callable[[Path, str], None] | None = None,
 ) -> int:
     """Supervise managed version selection, update application, rollback, and recovery restarts."""
     root_path = Path(root).resolve()
@@ -598,11 +645,29 @@ def launch_managed(
     exe = _resolve_launcher_python(root_path, python_exe)
     recovery_timestamps: list[float] = []
     recovery_restarted = False
+    first_launch = True
 
     while True:
         current = active_version(root_path)
         deferred = False
         deferred_reason = ""
+
+        # OnlineTrader-style startup update check & download before applying pending updates.
+        if (
+            first_launch
+            and check_on_launch
+            and not recovery_restarted
+            and (root_path / "update-source.json").is_file()
+            and not _pending_candidate_exists(root_path, current)
+        ):
+            try:
+                if startup_check_fn is not None:
+                    startup_check_fn(root_path, current)
+                else:
+                    _run_default_startup_update_check(root_path, exe, current)
+            except Exception:
+                pass
+        first_launch = False
 
         # Update always takes priority over recovery restarts.
         try:

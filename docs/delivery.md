@@ -22,7 +22,7 @@
 ## 2. 构建默认客户绿色包（推荐，解压即用）
 
 > [!IMPORTANT]
-> **面向电脑新手的默认交付约定**：终端客户默认交付产物为 **`dist/WH_Helper_v<version>-green-with-sim-account.zip`**（附带 `.sha256`），采用官方 Python Windows Embeddable + 精简依赖 + 源码与默认配置，**不含**自编译 `WH_Helper.exe`、`使用说明.txt`、`排查故障.bat` 或 `README.txt`，解压后双击 `启动WH_Helper.bat` 即可运行。
+> **面向电脑新手的默认交付约定**：终端客户默认交付产物为 **`dist/WH_Helper_v<version>-green-with-sim-account.zip`**（附带 `.sha256`），采用官方 Python Windows Embeddable + 精简依赖 + 源码与默认配置 + 极简无黑框原生启动器 **`WH_Helper.exe`**（由 Windows 内置 `csc.exe` 编译，仅数 KB，**不含** `启动WH_Helper.bat`、`使用说明.txt`、`排查故障.bat` 或 `README.txt`），解压后双击 `WH_Helper.exe` 即可无黑框启动，受控包启动阶段自动弹出进度条检查并下载 `app-green` 轻载荷更新。
 >
 > 默认包内置 **WH6 模拟版**测试账号（`.local/wh6_credentials_release.json` → `.local/wh6_credentials.json`），仅经由获准私有渠道分发；严禁将 `wh6_credentials_release.json` 与 `dist/` 提交到 Git，严禁使用实盘账号。
 
@@ -36,7 +36,7 @@ python -X utf8 release/build_green.py --tag v0.5.0
 
 ```text
 WH_Helper_v0.5.0/
-├─ 启动WH_Helper.bat        # 唯一双击入口（纯 ASCII，兼容中文/空格路径）
+├─ WH_Helper.exe            # 唯一双击入口（无黑框原生启动器，兼容中文/空格路径）
 ├─ config/                  # 默认配置（5 个标准文件，首次启动自动探测 WH6 路径）
 ├─ .local/                  # 仅客户包包含：wh6_credentials.json（WH6 模拟版默认账号）
 ├─ runtime/                 # 官方 Python Embeddable、精简 site-packages、python312._pth、launch_green.py
@@ -53,7 +53,7 @@ WH_Helper_v0.5.0/
 
 `release/build_green.py` 自动执行以下审计与防护：
 1. **版本与账号前置校验**：核对 `--tag`、`APP_VERSION` 与 `pyproject.toml` 一致；含账号模式下校验 `wh6_credentials_release.json` 存在、含非空 `wh6_account`/`wh6_password`、未标记为实盘、且 `exe_path` 不含开发机硬编码路径（不打印任何明文）。
-2. **结构与缓存审计**：禁止根节点残留 `WH_Helper.exe`、`README.txt`、`使用说明.txt`、`排查故障.bat`；禁止 `src/`、`scripts/`、`config/` 残留 `__pycache__`/`*.pyc`/`*.pyo`；校验 `runtime/python312._pth` 含 `../src` 与 `import site`；校验 `wh6_ui_map.json`、`build_info.json` 与 5 个标准配置齐全。
+2. **结构与缓存审计**：禁止根节点残留 `启动WH_Helper.bat`、`README.txt`、`使用说明.txt`、`排查故障.bat`；禁止 `src/`、`scripts/`、`config/` 残留 `__pycache__`/`*.pyc`/`*.pyo`；校验 `runtime/python312._pth` 含 `../src` 与 `import site`；校验 `wh6_ui_map.json`、`build_info.json` 与 5 个标准配置齐全。
 3. **隐私/状态与路径审计**：禁止日志、状态文件、`wh6_credentials_release.json`、`dingtalk.json`、`alerts.json`、`*.bak` 与开发机硬编码路径（`D:\wh6`、`D:\wh6模拟版`、`E:\online-trader`、`E:\WH_Helper`）；含账号模式下 `.local/` **只允许存在 `wh6_credentials.json` 一个文件**，脱敏模式下严禁存在任何 `.local/` 或凭证文件。
 4. **运行保护与自检**：`runtime/launch_green.py` 在压缩包预览临时目录直接双击或目录不可写时弹出中文提示，并在启动异常时记录日志并弹窗；构建末尾默认用包内 `runtime\python.exe -B -X utf8` 在无关中文/空格工作目录验证依赖导入、UI 映射、配置加载、`pythonw.exe`→`python.exe` 子进程回退与 ASCII flow 目录创建。
 

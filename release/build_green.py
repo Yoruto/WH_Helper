@@ -2,7 +2,8 @@
 
 Unlike ``build_portable.py`` (PyInstaller ``onedir``), this script ships an official
 Python Windows Embeddable runtime plus minimal dependencies, source code, default
-configs, and a single double-click launcher (``启动WH_Helper.bat``) with no custom EXE.
+configs, and a tiny native windowless ``WH_Helper.exe`` launcher stub (compiled via
+Windows built-in ``csc.exe``) that keeps ``app-green`` lightweight hot updates intact.
 
 By default, builds the private customer delivery package containing the WH6 simulation
 default account (``.local/wh6_credentials_release.json`` -> ``.local/wh6_credentials.json``).
@@ -37,7 +38,8 @@ from contracts.paths import APP_VERSION  # noqa: E402
 
 DEFAULT_EMBED_VERSION = "3.12.10"
 DEFAULT_CREDENTIALS_SOURCE = REPO_ROOT / ".local" / "wh6_credentials_release.json"
-LAUNCHER_NAME = "启动WH_Helper.bat"
+LAUNCHER_NAME = "WH_Helper.exe"
+LEGACY_LAUNCHER_BAT_NAME = "启动WH_Helper.bat"
 GREEN_LAUNCH_SCRIPT_NAME = "launch_green.py"
 BOOTSTRAP_UPDATER_NAME = "bootstrap_updater.py"
 RUNTIME_MANIFEST_NAME = "runtime_manifest.json"
@@ -49,7 +51,7 @@ FORBIDDEN_GREEN_CONFIG_SUBSTRINGS = (
     "D:\\wh6",
 )
 FORBIDDEN_DOC_AND_HELPER_NAMES = (
-    "WH_Helper.exe",
+    LEGACY_LAUNCHER_BAT_NAME,
     "README.txt",
     "使用说明.txt",
     "排查故障.bat",
@@ -96,18 +98,128 @@ def _render_pth_content(major: int, minor: int) -> str:
     )
 
 
-def _render_launcher_bat() -> bytes:
-    """Return pure-ASCII CRLF batch launcher compatible with Chinese/space paths."""
-    lines = (
-        "@echo off",
-        "setlocal",
-        'set "APP_DIR=%~dp0"',
-        'if "%APP_DIR:~-1%"=="\\" set "APP_DIR=%APP_DIR:~0,-1%"',
-        'set "WH_HELPER_ROOT=%APP_DIR%"',
-        'cd /d "%APP_DIR%"',
-        f'start "" "%APP_DIR%\\runtime\\pythonw.exe" -X utf8 "%APP_DIR%\\runtime\\{GREEN_LAUNCH_SCRIPT_NAME}" %*',
+def _render_launcher_cs() -> str:
+    """Return minimal native WinExe C# source launching runtime\\pythonw.exe without any console window."""
+    return f'''using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+internal static class WHHelperLauncher
+{{
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
+
+    private static string QuoteArg(string arg)
+    {{
+        if (arg == null) return "\\"\\"";
+        if (arg.Length > 0 && arg.IndexOfAny(new[] {{ ' ', '\\t', '\\n', '\\v', '"' }}) == -1)
+            return arg;
+        var sb = new StringBuilder();
+        sb.Append('"');
+        int bs = 0;
+        foreach (char c in arg)
+        {{
+            if (c == '\\\\') {{ bs++; }}
+            else if (c == '"') {{ sb.Append('\\\\', bs * 2 + 1).Append('"'); bs = 0; }}
+            else {{ if (bs > 0) {{ sb.Append('\\\\', bs); bs = 0; }} sb.Append(c); }}
+        }}
+        if (bs > 0) sb.Append('\\\\', bs * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }}
+
+    [STAThread]
+    private static int Main(string[] args)
+    {{
+        string appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\\\', '/');
+        string pyw = Path.Combine(appDir, "runtime", "pythonw.exe");
+        string script = Path.Combine(appDir, "runtime", "{GREEN_LAUNCH_SCRIPT_NAME}");
+        if (!File.Exists(pyw) || !File.Exists(script))
+        {{
+            MessageBoxW(
+                IntPtr.Zero,
+                "未找到运行环境（runtime\\\\pythonw.exe 或 runtime\\\\{GREEN_LAUNCH_SCRIPT_NAME}）。\\n请先将压缩包完整解压到 D:\\\\WH_Helper 等普通文件夹后再双击 WH_Helper.exe。",
+                "WH_Helper 启动失败",
+                0x30u
+            );
+            return 2;
+        }}
+        var sb = new StringBuilder("-X utf8 ");
+        sb.Append(QuoteArg(script));
+        foreach (string a in args)
+        {{
+            sb.Append(' ').Append(QuoteArg(a));
+        }}
+        var psi = new ProcessStartInfo
+        {{
+            FileName = pyw,
+            Arguments = sb.ToString(),
+            WorkingDirectory = appDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        }};
+        psi.EnvironmentVariables["WH_HELPER_ROOT"] = appDir;
+        try
+        {{
+            Process.Start(psi);
+            return 0;
+        }}
+        catch (Exception ex)
+        {{
+            MessageBoxW(IntPtr.Zero, "启动 WH_Helper 失败: " + ex.Message, "WH_Helper 启动失败", 0x10u);
+            return 2;
+        }}
+    }}
+}}
+'''
+
+
+def _find_csc_compiler() -> Path:
+    win_dir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+    candidates = sorted(
+        (win_dir / "Microsoft.NET" / "Framework64").glob("v4*/csc.exe"),
+        reverse=True,
+    ) + sorted(
+        (win_dir / "Microsoft.NET" / "Framework").glob("v4*/csc.exe"),
+        reverse=True,
     )
-    return ("\r\n".join(lines) + "\r\n").encode("ascii")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError("未找到 Windows 内置 C# 编译器 (csc.exe)，无法生成 WH_Helper.exe 启动器")
+
+
+def _build_launcher_exe(output_path: Path) -> Path:
+    """Compile the tiny windowless WH_Helper.exe launcher stub using Windows built-in csc.exe."""
+    csc = _find_csc_compiler()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="wh_launcher_cs_") as tmp:
+        cs_path = Path(tmp) / "WHHelperLauncher.cs"
+        # UTF-8 BOM guarantees csc.exe parses Chinese literals cleanly under any system code page.
+        cs_path.write_text(_render_launcher_cs(), encoding="utf-8-sig")
+        res = subprocess.run(
+            [
+                str(csc),
+                "/nologo",
+                "/target:winexe",
+                "/optimize+",
+                "/platform:anycpu",
+                f"/out:{output_path}",
+                str(cs_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if res.returncode != 0 or not output_path.is_file():
+            raise RuntimeError(
+                f"编译 WH_Helper.exe 启动器失败 (exit={res.returncode}): {res.stdout.strip()} {res.stderr.strip()}"
+            )
+    return output_path
 
 
 def _render_green_launch_py() -> str:
@@ -185,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         _show_message(
             "请先解压 WH_Helper",
             "检测到您正在压缩包预览窗口中直接运行。\\n"
-            "请先将整个压缩包完整解压到 D:\\\\WH_Helper 等普通文件夹，再双击 启动WH_Helper.bat。",
+            "请先将整个压缩包完整解压到 D:\\\\WH_Helper 等普通文件夹，再双击 WH_Helper.exe。",
             warning=True,
         )
         return 2
@@ -799,7 +911,7 @@ def build_green(
         local_dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(cred_source, local_dst / "wh6_credentials.json")
 
-    (pkg_dir / LAUNCHER_NAME).write_bytes(_render_launcher_bat())
+    _build_launcher_exe(pkg_dir / LAUNCHER_NAME)
 
     build_info = {
         "version": version_num,

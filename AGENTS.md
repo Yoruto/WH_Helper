@@ -82,9 +82,9 @@ python -X utf8 -c "import contracts, strategy_core, bridges.mock, bridges.wh6, w
 
 ### 5.3 交付与审计
 
-1. **默认客户交付绿色包（面向电脑新手，解压即用，必带模拟版默认账号，无自编译 EXE）**：
+1. **默认客户交付绿色包（面向电脑新手，解压即用，必带模拟版默认账号，无黑框 `WH_Helper.exe` 启动器）**：
    - 经由 `release/build_green.py`（依赖锁文件 `release/requirements-green.lock` + 官方 Python Windows Embeddable）生成 `dist/WH_Helper_v<version>-green-with-sim-account.zip` 与 `.sha256`；
-   - 维持现有扁平根目录结构（`启动WH_Helper.bat`、`runtime/`、`src/`、`scripts/`、`config/`、`.local/`、`build_info.json`），**不附带** `使用说明.txt`、`排查故障.bat`、`README.txt` 或自编译 `WH_Helper.exe`；
+   - 维持现有扁平根目录结构（`WH_Helper.exe`、`runtime/`、`src/`、`scripts/`、`config/`、`.local/`、`build_info.json`），其中 `WH_Helper.exe` 为 Windows 内置 `csc.exe` 编译的极简无黑框启动器（直接拉起 `runtime\pythonw.exe runtime\launch_green.py`，**保留 `app-green` 轻载荷热更新**，启动阶段自动检查/下载更新并弹出进度条），**不附带** `启动WH_Helper.bat`、`使用说明.txt`、`排查故障.bat` 或 `README.txt`；
    - 构建前强制确认版本号一致、`.local/wh6_credentials_release.json` 存在且含有效字段（**仅限 WH6 模拟版测试账号**，严禁实盘、严禁打印明文、严禁提交到 Git），写入包内 `.local/wh6_credentials.json`，并审计 `.local/` 仅含该文件、无任何状态/日志/备份/缓存与开发机硬编码路径；
    - **默认交付给客户的文件固定为 `dist/WH_Helper_v<version>-green-with-sim-account.zip`**（仅限获准私有渠道分发）；若需无凭证脱敏绿色包，显式传入 `--without-credentials` 输出 `dist/WH_Helper_v<version>-green-win64.zip`。
 2. **脱敏 PyInstaller 便携包（无凭证底层包）**必须经由 `release/build_portable.py`，自动执行以下审计：

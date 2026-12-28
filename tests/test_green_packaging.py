@@ -47,7 +47,7 @@ def _make_minimal_green_tree(root: Path, *, include_credentials: bool, embed_ver
     (root / "config").mkdir(parents=True, exist_ok=True)
     for fname in bg.build_portable.ALLOWED_CONFIG_FILES:
         (root / "config" / fname).write_text('{"exe_path": ""}\n', encoding="utf-8")
-    (root / bg.LAUNCHER_NAME).write_bytes(bg._render_launcher_bat())
+    (root / bg.LAUNCHER_NAME).write_bytes(b"MZ_STUB")
     (root / "build_info.json").write_text('{"version": "0.3.0"}\n', encoding="utf-8")
     if include_credentials:
         (root / ".local").mkdir(parents=True, exist_ok=True)
@@ -96,19 +96,26 @@ class PythonwWorkerPreferenceTests(unittest.TestCase):
 
 
 class GreenPackagingTests(unittest.TestCase):
-    def test_render_pth_and_ascii_launcher_and_launch_guard(self) -> None:
+    def test_render_pth_and_native_exe_launcher_and_launch_guard(self) -> None:
         bg = _load_build_green()
         pth = bg._render_pth_content(3, 12)
         self.assertIn("../src", pth.splitlines())
         self.assertIn("Lib/site-packages", pth.splitlines())
         self.assertIn("import site", pth.splitlines())
 
-        bat_bytes = bg._render_launcher_bat()
-        bat_text = bat_bytes.decode("ascii")
-        self.assertIn("\r\n", bat_text)
-        self.assertIn("runtime\\pythonw.exe", bat_text)
-        self.assertIn("runtime\\launch_green.py", bat_text)
-        self.assertIn("WH_HELPER_ROOT", bat_text)
+        self.assertEqual(bg.LAUNCHER_NAME, "WH_Helper.exe")
+        self.assertIn("启动WH_Helper.bat", bg.FORBIDDEN_DOC_AND_HELPER_NAMES)
+        cs_src = bg._render_launcher_cs()
+        self.assertIn("runtime", cs_src)
+        self.assertIn("pythonw.exe", cs_src)
+        self.assertIn("launch_green.py", cs_src)
+        self.assertIn("WH_HELPER_ROOT", cs_src)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = Path(tmp) / "WH_Helper.exe"
+            bg._build_launcher_exe(exe_path)
+            self.assertTrue(exe_path.is_file())
+            self.assertEqual(exe_path.read_bytes()[:2], b"MZ")
+            self.assertLess(exe_path.stat().st_size, 64 * 1024)
 
         guard_src = bg._render_green_launch_py()
         compile(guard_src, "launch_green.py", "exec")

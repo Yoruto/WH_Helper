@@ -408,6 +408,60 @@ class UpdateServiceTests(unittest.TestCase):
             meta = verify_payload_zip(zip_path, expected_version=bg.APP_VERSION)
             self.assertEqual(meta["payload_kind"], "app-green")
 
+    def test_startup_update_check_runs_once_before_apply_and_skips_when_pending(self) -> None:
+        from workbench.startup_update import should_prompt_startup_update
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ver_dir = root / "versions" / "0.6.0"
+            (ver_dir / "scripts").mkdir(parents=True)
+            (ver_dir / "scripts" / "run_wh6_workbench.py").write_text("# stub\n", encoding="utf-8")
+            (root / "active.json").write_text(json.dumps({"version": "0.6.0"}), encoding="utf-8")
+            (root / "update-source.json").write_text(
+                json.dumps({"host": "jihulab.com", "project_id": 123, "channel": "stable"}),
+                encoding="utf-8",
+            )
+            self.assertTrue(should_prompt_startup_update(root, "0.6.0"))
+            self.assertFalse(should_prompt_startup_update(root, "0.6.1"))
+
+            calls: list[tuple[str, str]] = []
+
+            def _fake_check(r: Path, cur: str) -> None:
+                calls.append((str(r), cur))
+
+            class _FakeProc:
+                def __init__(self, codes: list[int]) -> None:
+                    self._code = codes.pop(0)
+
+                def poll(self):
+                    return self._code
+
+                def wait(self) -> int:
+                    return self._code
+
+            exit_codes = [bu.RESTART_FOR_UPDATE, 0]
+            rc = bu.launch_managed(
+                root,
+                [],
+                python_exe=Path(sys.executable),
+                popen_fn=lambda *a, **kw: _FakeProc(exit_codes),
+                startup_check_fn=_fake_check,
+            )
+            self.assertEqual(rc, 0)
+            # Runs only on initial launch, not on RESTART_FOR_UPDATE re-entry
+            self.assertEqual(calls, [(str(root.resolve()), "0.6.0")])
+
+            # When pending.json already exists for a newer version with its archive, should_prompt returns False
+            payload = b"x" * 100
+            payload_sha = hashlib.sha256(payload).hexdigest()
+            (root / "updates").mkdir(parents=True, exist_ok=True)
+            (root / "updates" / f"0.6.1-{payload_sha}.zip").write_bytes(payload)
+            (root / "updates" / "pending.json").write_text(
+                json.dumps({"version": "0.6.1", "size": len(payload), "sha256": payload_sha}),
+                encoding="utf-8",
+            )
+            self.assertFalse(should_prompt_startup_update(root, "0.6.0"))
+
 
 if __name__ == "__main__":
     unittest.main()
