@@ -50,7 +50,7 @@ _SYSTEM_PROMPT = (
     "你是 WH_Helper（文华财经 6 模拟版交易工作台）的受控自治运维代理。\n"
     "严格遵守以下不可违背的安全边界：\n"
     "1. 你无权也绝不能尝试下单、撤单、改策略核心参数或直接修改 state.json。\n"
-    "2. 只能使用已开放的白名单工具，遵循「观察(Observe) -> 诊断(Diagnose) -> 处置(Act) -> 复检验证(Verify)」闭环。\n"
+    "2. 只能使用已开放的白名单工具，遵循「观察(Observe) -> 诊断(Diagnose) -> 处置(Act) -> 复检验证(Verify)」闭环；同类只读工具（如 get_recent_logs）一次调用足够获取信息，避免重复调用浪费步数。\n"
     "3. 同一故障指纹下，若先前尝试某工具未恢复，禁止盲目重复同一无效动作，应升级更合适手段或精准分流。\n"
     "4. 遇到账号不匹配、验证码、凭证无效、磁盘空间不足、状态保存失败等无法靠重启解决的问题，必须调用 notify_operator 给出清晰的中文排障步骤，严禁重启。\n"
     "5. 如果工作台正在自动更新、退出、或存在在途发单边界（WRITE_SEND），必须立即停止处置。\n"
@@ -700,14 +700,14 @@ class AISupervisor:
     ) -> tuple[str, bool]:
         after_stall = _detect_persistent_stall_reason(after_health)
         mutating_ok = any(a["tool"] in MUTATING_TOOLS and bool((a.get("result") or {}).get("ok")) for a in actions)
-        verified_resolved = (before_stall is not None and after_stall is None) or (mutating_ok and after_stall is None)
+        verified_resolved = before_stall is not None and after_stall is None and mutating_ok
 
         tagged = _extract_triage_tag(final_text)
         if tagged:
-            if tagged == TRIAGE_SELF_HEALED and after_stall is not None:
-                # Never trust optimistic SELF_HEALED if post-check still shows a persistent stall.
-                return TRIAGE_NEEDS_OPERATOR, False
-            return tagged, verified_resolved
+            if tagged == TRIAGE_SELF_HEALED and (after_stall is not None or not mutating_ok):
+                # Never trust optimistic SELF_HEALED if post-check still shows a persistent stall or no fix ran.
+                return TRIAGE_NEEDS_OPERATOR if after_stall is not None else TRIAGE_DIAGNOSED_ONLY, False
+            return tagged, (verified_resolved or (tagged == TRIAGE_SELF_HEALED and after_stall is None and mutating_ok))
 
         if self.config.mode == "diagnose_only" or (user_question and not mutating_ok and before_stall is None):
             return TRIAGE_DIAGNOSED_ONLY, verified_resolved
@@ -835,14 +835,17 @@ class AISupervisor:
             )
             mutating_steps = 0
             final_text = ""
+            ended_on_tool_calls = False
 
             for _step in range(self.config.max_steps_per_incident):
                 if self._shutdown_paused.is_set() or self.host.is_shutting_down():
                     final_text = "工作台正在退出，已中止 AI 诊断。"
+                    ended_on_tool_calls = False
                     break
                 remaining = self.config.incident_timeout_seconds - (self._monotonic() - started)
                 if remaining <= 1.0:
                     final_text = final_text or "AI 诊断达到单轮总耗时上限，已安全结束。"
+                    ended_on_tool_calls = False
                     break
 
                 # Escalate mid-incident if 2 mutating attempts still haven't cleared the fault.
@@ -863,6 +866,7 @@ class AISupervisor:
                 )
                 if self._shutdown_paused.is_set() or self.host.is_shutting_down():
                     final_text = "工作台正在退出，已中止 AI 诊断。"
+                    ended_on_tool_calls = False
                     break
                 model_used = chosen_model
                 if did_reasoner:
@@ -880,8 +884,10 @@ class AISupervisor:
                 if resp.content:
                     final_text = resp.content
                 if not resp.tool_calls:
+                    ended_on_tool_calls = False
                     break
 
+                ended_on_tool_calls = True
                 messages.append(
                     {
                         "role": "assistant",
@@ -926,12 +932,37 @@ class AISupervisor:
                     )
                     if tc.name in {"request_workbench_restart", "request_workbench_shutdown"} and tool_result.get("ok"):
                         final_text = final_text or f"已触发 {tc.name}"
+                        ended_on_tool_calls = False
                         break
                 else:
                     if step_mutated:
                         mutating_steps += 1
                     continue
                 break
+
+            # If we exited the step cap right after executing tool calls, do one fast tool-free
+            # synthesis turn so the user always gets a complete final summary + triage tag.
+            if ended_on_tool_calls and not self._shutdown_paused.is_set() and not self.host.is_shutting_down():
+                remaining = self.config.incident_timeout_seconds - (self._monotonic() - started)
+                if remaining > 3.0 and self._guardrails.evaluate_llm_call_budget(is_reasoner=False).allowed:
+                    try:
+                        synth_messages = list(messages) + [
+                            {
+                                "role": "user",
+                                "content": "工具调用已达到本轮步数上限，不再调用新工具。请基于以上全部工具结果直接输出最终分流标签 [TRIAGE:...] 与简洁清晰的中文结论。",
+                            }
+                        ]
+                        synth_resp, synth_model, _ = self._invoke_llm(
+                            synth_messages,
+                            [],
+                            timeout=min(self.config.read_timeout_seconds, remaining),
+                            use_reasoner=False,
+                        )
+                        if synth_resp.content:
+                            final_text = synth_resp.content
+                            model_used = synth_model
+                    except Exception:
+                        pass
 
             after_health = self.host.get_sanitized_health()
             triage, verified_resolved = self._infer_triage(

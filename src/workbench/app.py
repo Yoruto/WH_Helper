@@ -335,7 +335,7 @@ class _WorkbenchRemediationHost:
         if self.is_write_send_in_flight():
             return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止刷新账户"}
         try:
-            outcome = self._wb._account_service.fetch_snapshot(attempt_connect=True)
+            outcome = self._wb._account_service.fetch_snapshot(timeout=5.0, attempt_connect=True)
         except Exception as exc:
             return {
                 "ok": False,
@@ -345,8 +345,14 @@ class _WorkbenchRemediationHost:
             }
 
         def _apply() -> dict[str, Any]:
-            if self._wb._is_closing() or outcome.skipped:
-                return {"ok": False, "code": "E_SKIPPED", "message": "工作台正在退出或刷新被跳过"}
+            if self._wb._is_closing():
+                return {"ok": False, "code": "E_SHUTTING_DOWN", "message": "工作台正在退出"}
+            if outcome.skipped:
+                return {
+                    "ok": False,
+                    "code": "E_SKIPPED",
+                    "message": "账户快照读取在 5s 预算内未返回（通道忙或暂不可读）",
+                }
             if not outcome.ok or outcome.snapshot is None:
                 self._wb._on_account_refresh_failed(
                     outcome.error or outcome.report.message,
