@@ -23,7 +23,7 @@ _FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"wh6_credentials.*\.json$", re.IGNORECASE),
     re.compile(r"dingtalk\.(?:json|tmp.*)$", re.IGNORECASE),
     re.compile(r"alerts\.json$", re.IGNORECASE),
-    re.compile(r"ai_supervisor\.(?:json|tmp.*)$", re.IGNORECASE),
+    re.compile(r"ai_supervisor(?:_release)?\.(?:json|tmp.*)$", re.IGNORECASE),
     re.compile(r"ai_remediation_state\.(?:json|tmp.*)$", re.IGNORECASE),
     re.compile(r"\.(?:key|pem|pfx|p12)$", re.IGNORECASE),
 )
@@ -247,6 +247,7 @@ def export_diagnostics_bundle(
     feed_status: Mapping[str, Any] | None = None,
     log_file: Path | None = None,
     extra_meta: Mapping[str, Any] | None = None,
+    extra_text_files: Mapping[str, str] | None = None,
 ) -> BundleReport:
     """Export a sanitized ZIP diagnostics bundle excluding credentials and secrets."""
     dest = Path(output_path).expanduser().resolve(strict=False)
@@ -309,6 +310,14 @@ def export_diagnostics_bundle(
             arcname = f"logs/{name}"
             zf.writestr(arcname, _read_sanitized_log_tail(p))
             included.append(arcname)
+
+        if extra_text_files:
+            for arcname, raw_text in sorted(extra_text_files.items()):
+                clean_arc = str(arcname).lstrip("/\\").replace("\\", "/")
+                if not clean_arc or ".." in clean_arc.split("/") or _is_forbidden_name(Path(clean_arc).name):
+                    continue
+                zf.writestr(clean_arc, _sanitize_free_text(str(raw_text or ""), redacted_fields, label=clean_arc))
+                included.append(clean_arc)
 
         manifest = {
             "exported_at": datetime.now(_BEIJING).isoformat(timespec="seconds"),

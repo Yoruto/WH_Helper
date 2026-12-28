@@ -154,6 +154,47 @@ ERROR_CODES: dict[str, ErrorInfo] = {
     ),
     "E_RECOVERY_UNAVAILABLE": ErrorInfo("E614", "当前通道不支持单独恢复步骤", "仅 WH6 通道支持确定性终端恢复步骤。"),
     "E_LAUNCH_UNAVAILABLE": ErrorInfo("E615", "当前通道不支持重启终端", "仅支持可启动的 WH6 模拟终端。"),
+    "E_REQUIRES_FULL_AUTONOMY": ErrorInfo(
+        "E616", "该工具需要极致全自动模式", "请将 AI 运维模式切换为 Active Full 后再允许该操作。"
+    ),
+    "E_DAILY_INCIDENT_BUDGET": ErrorInfo(
+        "E617", "AI 运维今日事件处置次数已达上限", "已自动静默降级以控制成本，次日自动恢复。"
+    ),
+    "E_DAILY_LLM_BUDGET": ErrorInfo(
+        "E618", "DeepSeek 今日总调用次数已达上限", "已自动静默降级以控制成本，次日自动恢复。"
+    ),
+    "E_DAILY_REASONER_BUDGET": ErrorInfo("E619", "DeepSeek 深度推理今日次数已达上限", "已自动降级为常规模型继续诊断。"),
+    "E_MAIN_THREAD_TIMEOUT": ErrorInfo("E620", "主线程同步回执超时", "工作台界面可能正忙，AI 已安全中止本次同步等待。"),
+    "E_SNAPSHOT_FAILED": ErrorInfo("E621", "同步刷新账户快照失败", "终端可能暂不可读，请查看账户连接状态与日志。"),
+    "E_SKIPPED": ErrorInfo("E622", "操作已跳过", "工作台正在退出或已有同类操作在进行中。"),
+    "E_LAUNCH_FAILED": ErrorInfo("E623", "重启 WH6 模拟终端失败", "请检查 WH6 路径、凭据配置或是否出现人工验证码。"),
+    "E_UNKNOWN_ACTION": ErrorInfo("E624", "未知的主线程调度动作", "已安全拦截未识别的内部动作请求。"),
+    "E_LOG_SOURCE_INVALID": ErrorInfo("E625", "不支持的日志来源", "仅允许读取受控白名单运行日志文件。"),
+    "E_DIALOG_FORBIDDEN": ErrorInfo(
+        "E626", "受保护弹窗禁止自动关闭", "命中交易确认或重要风控告警弹窗，严禁 AI 自动关闭。"
+    ),
+    "E_DIALOG_TRADING_KEYWORD": ErrorInfo(
+        "E627", "弹窗包含交易/风控/认证关键词", "为防止误触下单或认证流程，已硬拦截自动关闭。"
+    ),
+    "E_DIALOG_BUTTON_NOT_ALLOWED": ErrorInfo(
+        "E628", "目标按钮不在安全关闭白名单内", "禁止自动点击「确定/是」等确认类按钮。"
+    ),
+    "E_DIALOG_METHOD_INVALID": ErrorInfo("E629", "不支持的弹窗关闭方式", "仅允许 click_button 或 wm_close。"),
+    "E_DIALOG_DISMISS_FAILED": ErrorInfo("E630", "安全关闭弹窗后窗口仍存在", "请人工核对或等待下一轮诊断。"),
+    "E_DIALOG_UNAVAILABLE": ErrorInfo("E631", "当前通道不支持安全弹窗关闭", "仅绑定 WH6 模拟终端时可执行弹窗处置。"),
+    "E_FRONT_NOT_WHITELISTED": ErrorInfo(
+        "E632", "目标行情前置不在白名单内", "仅允许切换至 config/runtime.json 预置的 ctp_front_fallbacks 地址。"
+    ),
+    "E_FRONT_UNREACHABLE": ErrorInfo("E633", "目标备用行情前置不可达", "TCP 连通性探测失败，已取消切换以防断流。"),
+    "E_INVALID_WH6_EXE": ErrorInfo(
+        "E634", "未检测到合法的 WH6 模拟端可执行文件", "仅允许配置本机存在的 mytrader_wh.exe。"
+    ),
+    "E_SYMBOL_STILL_VALID": ErrorInfo(
+        "E635", "目标合约仍有效且未过期，禁止 AI 自动停用", "AI 仅允许停用经确定性校验判定为已过期或非法的合约。"
+    ),
+    "E_BACKUP_NOT_FOUND": ErrorInfo("E636", "未找到可回滚的配置备份", "当前暂无 AI 自动变更备份记录。"),
+    "E_BACKUP_RESTORE_FAILED": ErrorInfo("E637", "配置备份回滚失败", "备份校验未通过或路径越界，请检查本地备份目录。"),
+    "E_WATCHLIST_UNAVAILABLE": ErrorInfo("E638", "当前通道不支持自选列表同步", "仅 WH6 模拟通道支持同步自选合约列表。"),
 }
 
 EXEC_REASON_MESSAGES: dict[str, str] = {

@@ -13,6 +13,7 @@ from typing import Any, Iterable
 from workbench.services.ai_supervisor.config import AISupervisorConfig
 from workbench.services.ai_supervisor.protocol import (
     ALLOWED_TOOL_NAMES,
+    FULL_AUTONOMY_TOOLS,
     MUTATING_TOOLS,
     READ_ONLY_TOOLS,
     RemediationHost,
@@ -49,6 +50,10 @@ _WRITE_SEND_SENSITIVE_TOOLS = frozenset(
     {
         "refresh_account_snapshot",
         "run_wh6_recovery_step",
+        "reset_wh6_ui_focus",
+        "sync_wh6_watchlist",
+        "dismiss_non_trading_dialog",
+        "cleanup_hung_or_duplicate_wh6",
         "restart_wh6_terminal",
         "request_workbench_restart",
         "request_workbench_shutdown",
@@ -57,12 +62,34 @@ _WRITE_SEND_SENSITIVE_TOOLS = frozenset(
 
 _RESTART_TOOLS = frozenset({"restart_wh6_terminal", "request_workbench_restart"})
 
+# Mirror of non-confirming safe button whitelist for defense-in-depth local validation.
+_SAFE_NON_TRADING_BUTTONS = frozenset(
+    {
+        "关闭",
+        "取消",
+        "否",
+        "稍后",
+        "暂不",
+        "以后再说",
+        "以后提醒",
+        "跳过",
+        "我知道了",
+        "知道了",
+        "不再提醒",
+        "忽略",
+    }
+)
+
 _PER_TOOL_COOLDOWN_SECONDS: dict[str, float] = {
     "trigger_reconcile_now": 15.0,
     "refresh_account_snapshot": 10.0,
     "restart_ctp_worker": 60.0,
     "run_wh6_recovery_step": 30.0,
     "notify_operator": 300.0,
+    "export_code_fix_report": 180.0,
+    "dismiss_non_trading_dialog": 10.0,
+    "switch_ctp_front": 120.0,
+    "cleanup_hung_or_duplicate_wh6": 120.0,
 }
 
 
@@ -75,7 +102,7 @@ class GuardrailDecision:
 
 
 class RemediationGuardrails:
-    """Hard deterministic gatekeeper enforced locally around every LLM tool call."""
+    """Hard deterministic gatekeeper enforced locally around every LLM call and tool call."""
 
     def __init__(
         self,
@@ -98,6 +125,7 @@ class RemediationGuardrails:
             "workbench_restart_ts": [],
             "workbench_restart_daily": {},
             "notify_keys": {},
+            "daily_usage": {},
         }
         if not self.state_path.is_file():
             return default
@@ -118,6 +146,77 @@ class RemediationGuardrails:
         except OSError:
             pass
 
+    def _today_usage_bucket(self) -> dict[str, int]:
+        today = str(self._today_fn())
+        raw_map = self._state.get("daily_usage")
+        if not isinstance(raw_map, dict):
+            raw_map = {}
+        entry = raw_map.get(today)
+        if not isinstance(entry, dict):
+            entry = {}
+        return {
+            "incidents": int(entry.get("incidents", 0)),
+            "llm_calls": int(entry.get("llm_calls", 0)),
+            "reasoner_calls": int(entry.get("reasoner_calls", 0)),
+        }
+
+    def get_daily_usage(self) -> dict[str, int]:
+        bucket = self._today_usage_bucket()
+        return {
+            **bucket,
+            "max_incidents_per_day": self.config.max_incidents_per_day,
+            "max_llm_calls_per_day": self.config.max_llm_calls_per_day,
+            "max_reasoner_calls_per_day": self.config.max_reasoner_calls_per_day,
+        }
+
+    def evaluate_incident_budget(self) -> GuardrailDecision:
+        bucket = self._today_usage_bucket()
+        if bucket["incidents"] >= self.config.max_incidents_per_day:
+            return GuardrailDecision(
+                False,
+                "E_DAILY_INCIDENT_BUDGET",
+                f"AI 运维已达今日事件处置上限（{self.config.max_incidents_per_day} 次），已自动静默降级",
+            )
+        return GuardrailDecision(True, "OK", "允许触发事件处置")
+
+    def evaluate_llm_call_budget(self, *, is_reasoner: bool = False) -> GuardrailDecision:
+        bucket = self._today_usage_bucket()
+        if bucket["llm_calls"] >= self.config.max_llm_calls_per_day:
+            return GuardrailDecision(
+                False,
+                "E_DAILY_LLM_BUDGET",
+                f"DeepSeek 调用已达今日总上限（{self.config.max_llm_calls_per_day} 次），已自动静默降级",
+            )
+        if is_reasoner and bucket["reasoner_calls"] >= self.config.max_reasoner_calls_per_day:
+            return GuardrailDecision(
+                False,
+                "E_DAILY_REASONER_BUDGET",
+                f"DeepSeek Reasoner 深度推理已达今日上限（{self.config.max_reasoner_calls_per_day} 次）",
+            )
+        return GuardrailDecision(True, "OK", "允许发起 LLM 调用")
+
+    def record_incident(self, *, persist: bool = True) -> None:
+        today = str(self._today_fn())
+        bucket = self._today_usage_bucket()
+        bucket["incidents"] += 1
+        self._state["daily_usage"] = {today: bucket}
+        if persist:
+            self._save_state()
+
+    def record_llm_call(self, *, is_reasoner: bool = False, persist: bool = True) -> None:
+        today = str(self._today_fn())
+        bucket = self._today_usage_bucket()
+        bucket["llm_calls"] += 1
+        if is_reasoner:
+            bucket["reasoner_calls"] += 1
+        self._state["daily_usage"] = {today: bucket}
+        if persist:
+            self._save_state()
+
+    def flush(self) -> None:
+        """Persist current guardrail counters/usage to disk atomically."""
+        self._save_state()
+
     def evaluate(
         self,
         tool_name: str,
@@ -125,6 +224,7 @@ class RemediationGuardrails:
         host: RemediationHost,
         active_error_codes: Iterable[str] = (),
         notify_key: str = "",
+        tool_args: dict[str, Any] | None = None,
         update_paused: bool = False,
         shutdown_paused: bool = False,
     ) -> GuardrailDecision:
@@ -153,6 +253,30 @@ class RemediationGuardrails:
                 "E_DIAGNOSE_ONLY",
                 "当前为「仅诊断」模式，禁止执行恢复、重启或外部通知动作",
             )
+
+        if tool_name in FULL_AUTONOMY_TOOLS and mode in {"active", "active_safe"}:
+            return GuardrailDecision(
+                False,
+                "E_REQUIRES_FULL_AUTONOMY",
+                f"工具 {tool_name} 需要开启「极致全自动 (active_full)」模式",
+            )
+
+        if tool_name == "dismiss_non_trading_dialog" and isinstance(tool_args, dict):
+            method = str(tool_args.get("method") or "click_button").strip().lower()
+            if method not in {"click_button", "wm_close"}:
+                return GuardrailDecision(
+                    False,
+                    "E_DIALOG_METHOD_INVALID",
+                    f"不支持的弹窗关闭方式: {method!r}",
+                )
+            if method == "click_button":
+                btn = str(tool_args.get("button_text") or "").strip()
+                if not btn or btn not in _SAFE_NON_TRADING_BUTTONS:
+                    return GuardrailDecision(
+                        False,
+                        "E_DIALOG_BUTTON_NOT_ALLOWED",
+                        f"按钮 {btn!r} 不在非确认安全按钮白名单内，已在本地护栏拦截",
+                    )
 
         if tool_name in _WRITE_SEND_SENSITIVE_TOOLS and host.is_write_send_in_flight():
             return GuardrailDecision(

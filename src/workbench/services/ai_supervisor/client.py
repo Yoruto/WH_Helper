@@ -1,20 +1,25 @@
-"""Stdlib-only OpenAI-compatible DeepSeek Chat Completions + Tool Calling client."""
+"""Stdlib-only OpenAI-compatible DeepSeek Chat + Reasoner Tool Calling client."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import Any, Callable, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from contracts.logging_setup import redact_sensitive_text
 from workbench.services.ai_supervisor.config import AISupervisorConfig
 
-_MAX_RESPONSE_BYTES = 512 * 1024
+_MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 class LLMClientError(RuntimeError):
     """Raised when the DeepSeek API call fails (guaranteed secret-free message)."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(redact_sensitive_text(message))
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -29,10 +34,17 @@ class LLMResponse:
     content: str
     tool_calls: tuple[LLMToolCall, ...] = ()
     finish_reason: str = ""
+    model: str = ""
+    reasoning_content: str = ""
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+def _is_reasoner_model(model_name: str) -> bool:
+    return "reasoner" in model_name.lower() or "r1" in model_name.lower()
 
 
 class DeepSeekClient:
-    """Minimal stdlib HTTP client for DeepSeek / OpenAI-compatible chat completions."""
+    """Minimal stdlib HTTP client for DeepSeek chat & reasoner completions."""
 
     def __init__(
         self,
@@ -49,16 +61,24 @@ class DeepSeekClient:
         tools: Sequence[dict[str, Any]],
         *,
         timeout: float | None = None,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> LLMResponse:
         if not self.config.api_key:
             raise LLMClientError("未配置 DeepSeek API Key")
+
+        target_model = str(model or self.config.model).strip() or self.config.model
+        reasoner = _is_reasoner_model(target_model)
         endpoint = f"{self.config.base_url.rstrip('/')}/chat/completions"
+
         payload: dict[str, Any] = {
-            "model": self.config.model,
+            "model": target_model,
             "messages": list(messages),
-            "temperature": 0.1,
-            "max_tokens": 800,
+            "max_tokens": int(max_tokens if max_tokens is not None else (2048 if reasoner else 1000)),
         }
+        if not reasoner:
+            payload["temperature"] = float(0.1 if temperature is None else temperature)
         if tools:
             payload["tools"] = list(tools)
             payload["tool_choice"] = "auto"
@@ -70,16 +90,17 @@ class DeepSeekClient:
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.config.api_key}",
-                "User-Agent": "WH_Helper-AISupervisor/1.0",
+                "User-Agent": "WH_Helper-AISupervisor/2.0",
             },
             method="POST",
         )
-        effective_timeout = float(timeout if timeout is not None else self.config.read_timeout_seconds)
+        default_timeout = self.config.reasoner_timeout_seconds if reasoner else self.config.read_timeout_seconds
+        effective_timeout = float(timeout if timeout is not None else default_timeout)
         try:
             with self._open(req, timeout=effective_timeout) as resp:
                 data = resp.read(_MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
-            raise LLMClientError(f"DeepSeek API 返回 HTTP {exc.code}") from None
+            raise LLMClientError(f"DeepSeek API 返回 HTTP {exc.code}", status_code=exc.code) from None
         except URLError as exc:
             raise LLMClientError(f"DeepSeek API 网络不可达 ({type(exc.reason).__name__})") from None
         except TimeoutError:
@@ -104,6 +125,7 @@ class DeepSeekClient:
             raise LLMClientError("DeepSeek API 响应缺少 message")
 
         content = str(message.get("content") or "").strip()
+        reasoning_content = str(message.get("reasoning_content") or "").strip()
         raw_calls = message.get("tool_calls") or []
         tool_calls: list[LLMToolCall] = []
         if isinstance(raw_calls, list):
@@ -130,8 +152,34 @@ class DeepSeekClient:
                         args = {}
                 tool_calls.append(LLMToolCall(call_id=call_id, name=name, arguments=args))
 
+        usage_raw = parsed.get("usage") if isinstance(parsed, dict) else None
+        usage: dict[str, int] = {}
+        if isinstance(usage_raw, dict):
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                v = usage_raw.get(k)
+                if isinstance(v, int):
+                    usage[k] = v
+
         return LLMResponse(
             content=content,
             tool_calls=tuple(tool_calls),
             finish_reason=str(choice.get("finish_reason") or ""),
+            model=str(parsed.get("model") or target_model),
+            reasoning_content=reasoning_content,
+            usage=usage,
+        )
+
+    def reason_plan(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        timeout: float | None = None,
+    ) -> LLMResponse:
+        """Invoke the configured reasoner model without tools for deep root-cause planning."""
+        return self.chat_with_tools(
+            messages,
+            (),
+            timeout=timeout,
+            model=self.config.reasoner_model,
+            max_tokens=2048,
         )

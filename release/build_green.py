@@ -38,6 +38,7 @@ from contracts.paths import APP_VERSION  # noqa: E402
 
 DEFAULT_EMBED_VERSION = "3.12.10"
 DEFAULT_CREDENTIALS_SOURCE = REPO_ROOT / ".local" / "wh6_credentials_release.json"
+DEFAULT_AI_CONFIG_SOURCE = REPO_ROOT / ".local" / "ai_supervisor_release.json"
 LAUNCHER_NAME = "WH_Helper.exe"
 LEGACY_LAUNCHER_BAT_NAME = "启动WH_Helper.bat"
 GREEN_LAUNCH_SCRIPT_NAME = "launch_green.py"
@@ -63,9 +64,12 @@ _DISALLOWED_STATE_AND_LOG_NAMES = frozenset(
         "wh6_local.json",
         "dingtalk.json",
         "alerts.json",
-        "ai_supervisor.json",
+        "ai_supervisor_release.json",
         "ai_remediation_state.json",
         "ai_remediation.log",
+        "ai_popup_suggestions.jsonl",
+        "ai_backups",
+        "ai_reports",
         "state.json",
         "workbench_runtime.log",
         "ctp_worker.log",
@@ -415,6 +419,30 @@ def _validate_release_credentials(cred_path: Path) -> None:
                 raise ValueError(f"默认账号文件 exe_path 包含开发机硬编码路径 {forbidden!r}: {cred_path}")
 
 
+def _validate_release_ai_config(ai_cfg_path: Path) -> None:
+    if not ai_cfg_path.is_file():
+        raise FileNotFoundError(f"指定的默认 AI 运维配置文件不存在: {ai_cfg_path}")
+    raw = json.loads(ai_cfg_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"默认 AI 运维配置文件格式无效（期望 JSON 对象）: {ai_cfg_path}")
+    from workbench.services.ai_supervisor.config import AISupervisorConfig
+
+    AISupervisorConfig.parse(
+        mode=str(raw.get("mode") or "disabled"),
+        base_url=str(raw.get("base_url") or ""),
+        model=str(raw.get("model") or ""),
+        reasoner_model=str(raw.get("reasoner_model") or ""),
+        api_key=str(raw.get("api_key") or raw.get("bundled_api_key") or ""),
+    )
+    if not str(raw.get("api_key") or raw.get("bundled_api_key") or "").strip():
+        raise ValueError(f"默认 AI 运维配置文件缺少有效 api_key: {ai_cfg_path}")
+    for text in _iter_json_strings(raw):
+        lower_text = text.lower()
+        for forbidden in FORBIDDEN_GREEN_CONFIG_SUBSTRINGS:
+            if forbidden.lower() in lower_text:
+                raise ValueError(f"默认 AI 运维配置文件包含开发机硬编码路径 {forbidden!r}: {ai_cfg_path}")
+
+
 def _iter_json_strings(obj: object) -> list[str]:
     strings: list[str] = []
     if isinstance(obj, str):
@@ -452,10 +480,12 @@ def _audit_green_tree(
     pkg_dir: Path,
     *,
     include_credentials: bool,
+    include_ai_config: bool = False,
     embed_version: str = DEFAULT_EMBED_VERSION,
 ) -> None:
     major, minor = _embed_major_minor(embed_version)
     allowed_cred_file = (pkg_dir / ".local" / "wh6_credentials.json").resolve()
+    allowed_ai_file = (pkg_dir / ".local" / "ai_supervisor.json").resolve()
     allowed_local_dir = (pkg_dir / ".local").resolve()
 
     for bad_top in FORBIDDEN_DOC_AND_HELPER_NAMES:
@@ -467,6 +497,10 @@ def _audit_green_tree(
         resolved = item.resolve()
         if name_lower in _DISALLOWED_STATE_AND_LOG_NAMES:
             raise RuntimeError(f"绿色包隐私/状态审计失败，发现禁止文件: {item}")
+        if name_lower == "ai_supervisor.json" and not (
+            include_credentials and include_ai_config and resolved == allowed_ai_file
+        ):
+            raise RuntimeError(f"绿色包隐私审计失败，发现非预期 AI 配置文件: {item}")
         if name_lower.endswith(".bak") or ".bak." in name_lower:
             raise RuntimeError(f"绿色包发现备份文件: {item}")
         if include_credentials:
@@ -486,10 +520,14 @@ def _audit_green_tree(
     if include_credentials:
         if not allowed_local_dir.is_dir():
             raise RuntimeError(f"客户绿色包缺少 .local 目录: {allowed_local_dir}")
-        local_entries = list(allowed_local_dir.iterdir())
-        if len(local_entries) != 1 or local_entries[0].resolve() != allowed_cred_file or not allowed_cred_file.is_file():
-            names = [p.name for p in local_entries]
-            raise RuntimeError(f"客户绿色包 .local/ 只允许包含 wh6_credentials.json，实际内容: {names}")
+        expected_local = {allowed_cred_file}
+        if include_ai_config:
+            expected_local.add(allowed_ai_file)
+        local_entries = [p.resolve() for p in allowed_local_dir.iterdir()]
+        if set(local_entries) != expected_local or any(not p.is_file() for p in expected_local):
+            names = sorted(p.name for p in local_entries)
+            exp_names = sorted(p.name for p in expected_local)
+            raise RuntimeError(f"客户绿色包 .local/ 只允许包含 {exp_names}，实际内容: {names}")
     elif allowed_local_dir.exists():
         raise RuntimeError(f"脱敏绿色包严禁包含 .local 目录: {allowed_local_dir}")
 
@@ -820,6 +858,8 @@ def build_green(
     version_tag: str | None = None,
     include_credentials: bool = True,
     credentials_file: Path | None = None,
+    ai_config_file: Path | None = None,
+    include_ai_config: bool = True,
     embed_version: str = DEFAULT_EMBED_VERSION,
     embed_zip: Path | None = None,
     embed_sha256: str | None = None,
@@ -836,6 +876,15 @@ def build_green(
     cred_source = (credentials_file or DEFAULT_CREDENTIALS_SOURCE).resolve()
     if include_credentials:
         _validate_release_credentials(cred_source)
+
+    ai_source_candidate = (ai_config_file or DEFAULT_AI_CONFIG_SOURCE).resolve()
+    bundle_ai_config = bool(
+        include_credentials
+        and include_ai_config
+        and (ai_config_file is not None or ai_source_candidate.is_file())
+    )
+    if bundle_ai_config:
+        _validate_release_ai_config(ai_source_candidate)
 
     lock_path = RELEASE_DIR / "requirements-green.lock"
     if not lock_path.is_file():
@@ -910,6 +959,8 @@ def build_green(
         local_dst = pkg_dir / ".local"
         local_dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(cred_source, local_dst / "wh6_credentials.json")
+        if bundle_ai_config:
+            shutil.copy2(ai_source_candidate, local_dst / "ai_supervisor.json")
 
     _build_launcher_exe(pkg_dir / LAUNCHER_NAME)
 
@@ -938,7 +989,12 @@ def build_green(
     if not skip_verify:
         verify_report = _verify_green_package(pkg_dir, managed_version_dir=code_root if use_managed else None)
     # Audit AFTER offline verification so no verification side-effect artifacts ship unaudited.
-    _audit_green_tree(pkg_dir, include_credentials=include_credentials, embed_version=embed_version)
+    _audit_green_tree(
+        pkg_dir,
+        include_credentials=include_credentials,
+        include_ai_config=bundle_ai_config,
+        embed_version=embed_version,
+    )
 
     final_dir = dist_dir / f"WH_Helper_{tag}-{package_kind}"
     if final_dir.exists():
@@ -982,6 +1038,12 @@ def main(argv: list[str] | None = None) -> int:
         help="生成不含默认模拟账号的脱敏绿色包（默认包含 .local/wh6_credentials_release.json）",
     )
     parser.add_argument("--credentials-file", type=Path, default=None, help="自定义模拟账号 JSON 路径")
+    parser.add_argument("--ai-config-file", type=Path, default=None, help="自定义默认 AI 运维配置 JSON 路径")
+    parser.add_argument(
+        "--without-ai-config",
+        action="store_true",
+        help="即使存在 .local/ai_supervisor_release.json 也不打入客户绿色包",
+    )
     parser.add_argument("--embed-version", default=DEFAULT_EMBED_VERSION, help="官方 Python Embeddable 版本")
     parser.add_argument("--embed-zip", type=Path, default=None, help="本地已下载的 Python Embeddable ZIP")
     parser.add_argument("--embed-sha256", default=None, help="可选：校验 Python Embeddable ZIP SHA256")
@@ -1016,6 +1078,8 @@ def main(argv: list[str] | None = None) -> int:
             version_tag=args.tag,
             include_credentials=not args.without_credentials,
             credentials_file=args.credentials_file,
+            ai_config_file=args.ai_config_file,
+            include_ai_config=not args.without_ai_config,
             embed_version=args.embed_version,
             embed_zip=args.embed_zip,
             embed_sha256=args.embed_sha256,

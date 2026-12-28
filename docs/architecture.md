@@ -13,7 +13,8 @@ Workbench (PySide6, src/workbench/)
   ├── view_state.py / reasons.py          ──► 纯状态投影（无 Qt 依赖）：4 类用户状态与原因文案
   ├── instrument_identity.py              ──► 合约代码标准化、品种元数据、交割月与到期日校验
   ├── services/                           ──► account_service / config_service / engine_controller /
-  │                                           params_schema / symbol_io (CSV, 无 Qt 依赖)
+  │                                           params_schema / symbol_io / update_service /
+  │                                           diagnostics_bundle / ai_supervisor (纯标准库, 无 Qt 依赖)
   └── views/                              ──► 纯渲染视图（header_bar / workspace_view / orders_view /
                                               strategy_view / diagnostics_view / symbol_dialog）
   │

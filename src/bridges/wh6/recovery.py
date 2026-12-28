@@ -227,15 +227,42 @@ class RecoveryState:
                 self.alerts = self.alerts[-50:]
 
 
-def redact_dialog_summary(dlg: DialogObservation) -> dict[str, Any]:
+def _sanitize_dialog_text(text: str) -> str:
+    """Mask account-like long numeric tokens and secrets from dialog text."""
+    import re
+
+    from contracts.logging_setup import redact_sensitive_text
+
+    cleaned = redact_sensitive_text(str(text or "").strip())
+    # Mask 6+ digit account/fund IDs while preserving short numbers such as prices or years.
+    cleaned = re.sub(r"\b\d{6,}\b", lambda m: f"{m.group(0)[:2]}***{m.group(0)[-2:]}", cleaned)
+    return cleaned[:200]
+
+
+def redact_dialog_summary(
+    dlg: DialogObservation,
+    *,
+    ui_map: WH6UIMap | None = None,
+) -> dict[str, Any]:
     """Build a non-sensitive diagnostic summary for unknown/blocking popups."""
-    return {
+    from bridges.wh6.ui_tree.popup_guard import classify_popup
+
+    body_texts = [_sanitize_dialog_text(t) for t in dlg.body_texts if str(t or "").strip()][:8]
+    summary: dict[str, Any] = {
         "hwnd": dlg.hwnd,
         "class_name": dlg.class_name,
-        "title": dlg.title[:64],
+        "title": _sanitize_dialog_text(dlg.title)[:64],
         "button_labels": list(dlg.buttons.keys()),
         "body_count": len(dlg.body_texts),
+        "body_texts": body_texts,
+        "is_modal_blocking": bool(dlg.is_modal_blocking),
     }
+    if ui_map is not None:
+        dec = classify_popup(dlg, ui_map.popup_rules)
+        summary["popup_category"] = dec.category.value
+        summary["popup_rule"] = dec.rule_name
+        summary["popup_action"] = dec.action
+    return summary
 
 
 class WH6RecoveryManager:

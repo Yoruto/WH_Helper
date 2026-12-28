@@ -16,6 +16,7 @@
 | 任务 | 业务合同与工作入口 |
 | --- | --- |
 | 设计方案与模块边界 | [架构](architecture.md) · [开发规范](../AGENTS.md) |
+| v0.7 DeepSeek 自治运维（M1–M4 已落地，M5 验收） | [v0.7 自治运维规范](v0.7/deepseek-autonomy.md) · [v0.6.0 自动更新与 AI 基线](v0.6.0/auto-update-and-ai-supervisor.md) |
 | v0.5.0 工程瘦身（已落地归档） | [实施总览](v0.5.0/README.md) · [首批清理清单](v0.5.0/S01-unused-code.md) · [验收与复现](v0.5.0/acceptance.md) |
 | v0.4.0 执行一致性审查（根因修复已实施，待实机验收） | [审查证据](v0.4.0/README.md) · [修复建议](v0.4.0/remediation.md) · [复现与验收](v0.4.0/acceptance.md) |
 | v0.3.1 修复计划（核心修复已合入） | [实施顺序与范围](v0.3.1/README.md) · [交易执行](v0.3.1/M1-runtime.md) · [账户与配置](v0.3.1/M2-recovery.md) · [验收](v0.3.1/M3-acceptance.md) |

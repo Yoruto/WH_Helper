@@ -39,6 +39,7 @@ class WorkbenchConfigService:
         symbols_path: str | Path | None = None,
         bridge_name: str | None = None,
     ) -> None:
+        self._symbols_override = symbols_path
         self.loaded: LoadedConfig = load_app_config(
             config_path,
             symbols_override=symbols_path,
@@ -49,6 +50,16 @@ class WorkbenchConfigService:
         self.config.setdefault("trade", {})
         self.config.setdefault("symbols", [])
         self.active_bridge_name: str = str(bridge_name or self.config.get("bridge") or "wh6").strip().lower()
+
+    def reload(self) -> dict[str, Any]:
+        """Reload split/legacy config from disk while keeping the dict identity stable."""
+        fresh = load_app_config(self.config_path, symbols_override=self._symbols_override)
+        self.loaded = fresh
+        self.config.clear()
+        self.config.update(fresh.config)
+        self.config.setdefault("trade", {})
+        self.config.setdefault("symbols", [])
+        return self.config
 
     @property
     def symbols(self) -> list[dict[str, Any]]:

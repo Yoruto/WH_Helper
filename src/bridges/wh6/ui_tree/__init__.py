@@ -2,10 +2,13 @@
 
 from bridges.wh6.ui_tree.classifier import ScreenClassifier, VisibleWindowSnapshot
 from bridges.wh6.ui_tree.popup_guard import (
+    NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS,
+    SAFE_NON_TRADING_DISMISS_BUTTONS,
     DialogObservation,
     PopupDecision,
     PopupGuard,
     classify_popup,
+    evaluate_safe_non_trading_dismiss,
 )
 from bridges.wh6.ui_tree.router import UIRouter
 from bridges.wh6.ui_tree.schema import (
@@ -27,10 +30,12 @@ from bridges.wh6.ui_tree.win32_adapter import (
 __all__ = [
     "ControlSpec",
     "DialogObservation",
+    "NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS",
     "PopupCategory",
     "PopupDecision",
     "PopupGuard",
     "PopupRule",
+    "SAFE_NON_TRADING_DISMISS_BUTTONS",
     "ScreenClassifier",
     "ScreenNode",
     "UIRouter",
@@ -41,6 +46,7 @@ __all__ = [
     "collect_dialogs",
     "collect_visible_windows",
     "dismiss_dialog",
+    "evaluate_safe_non_trading_dismiss",
     "execute_ui_transition",
     "load_ui_map",
 ]

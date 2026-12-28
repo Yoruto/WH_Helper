@@ -45,6 +45,121 @@ _FATAL_CRITICAL_KEYWORDS = (
     "会话超时",
 )
 
+# Deterministic hard blocklist for autonomous non-trading popup dismissal.
+# Any dialog whose title or body matches any keyword here is strictly forbidden from AI dismissal.
+NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS: tuple[str, ...] = (
+    "下单",
+    "平仓",
+    "撤单",
+    "改单",
+    "委托",
+    "成交",
+    "手数",
+    "开仓",
+    "卖开",
+    "买开",
+    "买平",
+    "卖平",
+    "反手",
+    "清仓",
+    "止损",
+    "止盈",
+    "资金不足",
+    "可用资金不足",
+    "保证金",
+    "强平",
+    "爆仓",
+    "异地登录",
+    "登录失效",
+    "会话超时",
+    "验证码",
+    "图形验证码",
+    "短信验证码",
+    "密码",
+    "交易密码",
+    "资金账号",
+    "实盘",
+    "模拟登录",
+    "交易登录",
+    "确认下单",
+    "操作确认",
+    "下单确认",
+    "平仓确认",
+    "撤单确认",
+    "委托确认",
+)
+
+# Strict whitelist of non-confirming buttons allowed for autonomous popup dismissal.
+# Confirming buttons ("确定", "是", "确认", "同意", "立即更新", "买入", "卖出") are physically excluded.
+SAFE_NON_TRADING_DISMISS_BUTTONS: frozenset[str] = frozenset(
+    {
+        "关闭",
+        "取消",
+        "否",
+        "稍后",
+        "暂不",
+        "以后再说",
+        "以后提醒",
+        "跳过",
+        "我知道了",
+        "知道了",
+        "不再提醒",
+        "忽略",
+    }
+)
+
+
+def evaluate_safe_non_trading_dismiss(
+    obs: DialogObservation,
+    *,
+    rules: tuple[PopupRule, ...],
+    method: str = "click_button",
+    button_text: str | None = None,
+) -> tuple[bool, str, str]:
+    """Deterministically verify whether a live dialog may be dismissed as a benign non-trading popup.
+
+    Returns ``(allowed, code, reason)``. Never allows trading confirmations, critical alerts,
+    auth/captcha dialogs, or confirming buttons such as "确定"/"是".
+    """
+    decision = classify_popup(obs, rules)
+    if decision.category in {PopupCategory.CRITICAL_ALERT, PopupCategory.EXPECTED_CONFIRM}:
+        return (
+            False,
+            "E_DIALOG_FORBIDDEN",
+            f"命中受保护弹窗类别 {decision.category.value}（{decision.reason}），严禁自动关闭",
+        )
+
+    title = obs.title.strip()
+    body_joined = " | ".join(obs.body_texts)
+    combined = f"{title} | {body_joined}"
+    for kw in NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS:
+        if kw in combined:
+            return (
+                False,
+                "E_DIALOG_TRADING_KEYWORD",
+                f"弹窗包含受保护交易/风控/认证关键词 {kw!r}，严禁自动关闭",
+            )
+
+    clean_method = str(method or "click_button").strip().lower()
+    if clean_method not in {"click_button", "wm_close"}:
+        return False, "E_DIALOG_METHOD_INVALID", f"不支持的弹窗关闭方式: {method!r}"
+
+    if clean_method == "click_button":
+        clean_btn = str(button_text or "").strip()
+        if not clean_btn or clean_btn not in SAFE_NON_TRADING_DISMISS_BUTTONS:
+            return (
+                False,
+                "E_DIALOG_BUTTON_NOT_ALLOWED",
+                f"按钮 {clean_btn!r} 不在安全非确认按钮白名单内，已硬拦截",
+            )
+        if clean_btn not in obs.buttons:
+            return (
+                False,
+                "E_DIALOG_BUTTON_NOT_ALLOWED",
+                f"当前弹窗不存在目标安全按钮 {clean_btn!r}（可见按钮: {list(obs.buttons.keys())}）",
+            )
+    return True, "OK", "通过非交易安全弹窗双重校验"
+
 
 def classify_popup(
     obs: DialogObservation,

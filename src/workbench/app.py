@@ -9,9 +9,9 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -83,7 +83,17 @@ try:
         AISupervisorConfigError,
         AISupervisorConfigStore,
         NullSupervisor,
+        SupervisorEvent,
+        cleanup_stale_local_artifacts_safe,
         create_optional_supervisor,
+        disable_invalid_or_expired_symbols_safe,
+        generate_code_fix_report,
+        inspect_config_files,
+        probe_ctp_endpoints,
+        read_sanitized_logs,
+        repair_wh6_exe_path_safe,
+        rollback_ai_config_change_safe,
+        switch_ctp_front_safe,
     )
 
     _AI_SUPERVISOR_AVAILABLE = True
@@ -92,7 +102,17 @@ except Exception:
     AISupervisorConfig = None  # type: ignore[assignment]
     AISupervisorConfigError = ValueError  # type: ignore[assignment]
     AISupervisorConfigStore = None  # type: ignore[assignment]
+    SupervisorEvent = None  # type: ignore[assignment]
+    cleanup_stale_local_artifacts_safe = None  # type: ignore[assignment]
     create_optional_supervisor = None  # type: ignore[assignment]
+    disable_invalid_or_expired_symbols_safe = None  # type: ignore[assignment]
+    generate_code_fix_report = None  # type: ignore[assignment]
+    inspect_config_files = None  # type: ignore[assignment]
+    probe_ctp_endpoints = None  # type: ignore[assignment]
+    read_sanitized_logs = None  # type: ignore[assignment]
+    repair_wh6_exe_path_safe = None  # type: ignore[assignment]
+    rollback_ai_config_change_safe = None  # type: ignore[assignment]
+    switch_ctp_front_safe = None  # type: ignore[assignment]
 
     class NullSupervisor:  # type: ignore[no-redef]
         @property
@@ -115,8 +135,21 @@ except Exception:
         def pause_for_shutdown(self) -> None:
             return None
 
-        def diagnose_once(self, *, trigger_reason: str = "MANUAL") -> Any:
-            del trigger_reason
+        def notify_event(self, event: Any) -> None:
+            del event
+            return None
+
+        def get_daily_usage(self) -> dict[str, int]:
+            return {"incidents": 0, "llm_calls": 0, "reasoner_calls": 0}
+
+        def diagnose_once(
+            self,
+            *,
+            trigger_reason: str = "MANUAL",
+            force_reasoner: bool = False,
+            user_question: str = "",
+        ) -> Any:
+            del trigger_reason, force_reasoner, user_question
             return None
 
 
@@ -156,6 +189,18 @@ _BEIJING = timezone(timedelta(hours=8))
 __all__ = ["StrategyWorkbench", "evaluate_account_connection", "launch_workbench"]
 
 
+class _MainThreadCallRequest:
+    """Synchronous handoff carrier from the AI supervisor thread to the Qt main thread."""
+
+    __slots__ = ("fn", "done", "result", "error")
+
+    def __init__(self, fn: Callable[[], Any]) -> None:
+        self.fn = fn
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
 class _WorkbenchRemediationHost:
     """Narrow host adapter for the optional AI supervisor (strictly no order/strategy/state writes)."""
 
@@ -177,53 +222,430 @@ class _WorkbenchRemediationHost:
     def get_sanitized_health(self) -> dict[str, Any]:
         return self._wb._build_sanitized_ai_health()
 
+    def get_recent_logs(
+        self,
+        *,
+        source: str = "workbench",
+        level: str = "",
+        keyword: str = "",
+        limit: int = 60,
+    ) -> dict[str, Any]:
+        if read_sanitized_logs is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "日志读取模块不可用"}
+        local_dir = resolve_app_path(".local", base=self._wb._config_service.base_dir)
+        return read_sanitized_logs(local_dir, source=source, level=level, keyword=keyword, limit=limit)
+
     def get_sanitized_dialogs(self) -> list[dict[str, Any]]:
         return self._wb._collect_sanitized_blocking_dialogs()
 
+    def inspect_wh6_environment(self) -> dict[str, Any]:
+        inspect_fn = getattr(self._wb._bridge, "inspect_wh6_environment", None)
+        if callable(inspect_fn):
+            try:
+                return dict(inspect_fn())
+            except Exception as exc:
+                return {"ok": False, "code": "E_TOOL_ERROR", "message": redact_sensitive_text(str(exc))}
+        st = self._wb._bridge.get_status()
+        return {
+            "ok": True,
+            "bridge_name": st.bridge_name,
+            "connected": bool(st.connected),
+            "message": "当前非 WH6 通道，仅返回基础连接状态",
+        }
+
+    def inspect_strategy_and_symbols(self) -> dict[str, Any]:
+        return self._wb._run_on_main_thread(self._wb._collect_strategy_and_symbols_snapshot, timeout=5.0)
+
+    def probe_ctp_connectivity(self) -> dict[str, Any]:
+        if probe_ctp_endpoints is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "行情探测模块不可用"}
+        primary = str(self._wb.config.get("ctp_front") or "").strip()
+        raw_fb = self._wb.config.get("ctp_front_fallbacks")
+        fallbacks = [str(x).strip() for x in raw_fb if str(x).strip()] if isinstance(raw_fb, list) else []
+        res = probe_ctp_endpoints(primary, fallbacks, timeout=1.5)
+        res["feed_status"] = dict(self._wb._last_feed_status or {})
+        return res
+
+    def inspect_config_health(self) -> dict[str, Any]:
+        if inspect_config_files is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "配置巡检模块不可用"}
+        return inspect_config_files(
+            base_dir=self._wb._config_service.base_dir,
+            config_path=self._wb.config_path,
+            config=self._wb.config,
+        )
+
+    def dismiss_non_trading_dialog(
+        self,
+        *,
+        hwnd: int,
+        method: str = "click_button",
+        button_text: str = "",
+        reason: str = "",
+        suggested_rule: str = "",
+    ) -> dict[str, Any]:
+        del suggested_rule
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止关闭弹窗"}
+        dismiss_fn = getattr(self._wb._bridge, "dismiss_non_trading_dialog_safe", None)
+        if not callable(dismiss_fn):
+            return {"ok": False, "code": "E_DIALOG_UNAVAILABLE", "message": "当前 Bridge 不支持安全弹窗关闭"}
+        res = dismiss_fn(int(hwnd), method=method, button_text=button_text or None)
+        if bool(res.get("ok")) and bool(res.get("dismissed")):
+            title = str((res.get("dialog") or {}).get("title") or "")
+            self._wb._run_on_main_thread(
+                lambda: (
+                    self._wb.append_log(
+                        f"[AI 运维] 已安全关闭非交易提示弹窗 ({title or hwnd}, method={method}, reason={redact_sensitive_text(reason[:80])})"
+                    )
+                    or {"ok": True}
+                ),
+                timeout=2.0,
+            )
+        return dict(res)
+
     def trigger_reconcile_now(self) -> dict[str, Any]:
-        self._wb._ai_action_signal.emit("trigger_reconcile_now", "")
-        return {"ok": True, "message": "已向主线程派发立即对账请求"}
+        started = time.monotonic()
+
+        def _do() -> dict[str, Any]:
+            before = [
+                cid
+                for cid, st in self._wb._saved_states.items()
+                if isinstance(st, dict) and isinstance(st.get("pending_order"), dict)
+            ]
+            dispatched = bool(self._wb.trigger_immediate_reconcile())
+            after = [
+                cid
+                for cid, st in self._wb._saved_states.items()
+                if isinstance(st, dict) and isinstance(st.get("pending_order"), dict)
+            ]
+            return {
+                "ok": dispatched,
+                "action": "trigger_reconcile_now",
+                "pending_before": before,
+                "pending_after": after,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "message": "已执行立即对账" if dispatched else "当前引擎未运行或不支持立即对账",
+            }
+
+        return self._wb._run_on_main_thread(_do, timeout=5.0)
 
     def refresh_account_snapshot(self) -> dict[str, Any]:
-        self._wb._ai_action_signal.emit("refresh_account_snapshot", "")
-        return {"ok": True, "message": "已向主线程派发只读账户刷新请求"}
+        started = time.monotonic()
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止刷新账户"}
+        try:
+            outcome = self._wb._account_service.fetch_snapshot(attempt_connect=True)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": "E_SNAPSHOT_FAILED",
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "message": redact_sensitive_text(f"账户快照刷新异常: {exc}"),
+            }
 
-    def restart_ctp_worker(self) -> dict[str, Any]:
+        def _apply() -> dict[str, Any]:
+            if self._wb._is_closing() or outcome.skipped:
+                return {"ok": False, "code": "E_SKIPPED", "message": "工作台正在退出或刷新被跳过"}
+            if not outcome.ok or outcome.snapshot is None:
+                self._wb._on_account_refresh_failed(
+                    outcome.error or outcome.report.message,
+                    outcome.status,
+                    outcome.report,
+                )
+                return {
+                    "ok": False,
+                    "code": "E_SNAPSHOT_FAILED",
+                    "connected": bool(outcome.status.connected) if outcome.status else False,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "message": redact_sensitive_text(outcome.error or outcome.report.message or "账户快照刷新失败"),
+                }
+            self._wb._apply_account_snapshot(outcome.snapshot, outcome.status, outcome.report)
+            return {
+                "ok": True,
+                "action": "refresh_account_snapshot",
+                "connected": bool(outcome.status.connected) if outcome.status else True,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "message": "已同步完成只读账户快照刷新",
+            }
+
+        return self._wb._run_on_main_thread(_apply, timeout=5.0)
+
+    def restart_ctp_worker(self, *, clear_flow_cache: bool = False, front_url: str | None = None) -> dict[str, Any]:
+        started = time.monotonic()
         worker = self._wb._engine_ctrl.engine_worker
         runner = getattr(worker, "_runner", None) if worker is not None else None
         client = getattr(runner, "client", None) if runner is not None else None
-        restart_fn = getattr(client, "restart_worker", None) or getattr(client, "reconnect", None)
+        restart_fn = getattr(client, "restart_worker", None)
         if callable(restart_fn):
-            restart_fn()
-            return {"ok": True, "message": "已请求重启隔离只读 CTP 行情子进程"}
+            res = restart_fn(clear_flow_cache=clear_flow_cache, front_url=front_url)
+            if isinstance(res, dict):
+                return {**res, "elapsed_ms": int((time.monotonic() - started) * 1000)}
+            return {
+                "ok": True,
+                "action": "restart_ctp_worker",
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "message": "已重启隔离只读 CTP 行情子进程",
+            }
+        reconnect_fn = getattr(client, "reconnect", None)
+        if callable(reconnect_fn):
+            reconnect_fn()
+            return {
+                "ok": True,
+                "action": "restart_ctp_worker",
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "message": "已触发 CTP 行情重连",
+            }
         return {"ok": False, "code": "E_CTP_RESTART_UNAVAILABLE", "message": "当前引擎未运行或行情客户端不支持单独重启"}
 
+    def reset_wh6_ui_focus(self) -> dict[str, Any]:
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止复位窗口焦点"}
+        fn = getattr(self._wb._bridge, "reset_ui_focus_safe", None)
+        if callable(fn):
+            return dict(fn())
+        return {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前 Bridge 不支持窗口焦点复位"}
+
+    def sync_wh6_watchlist(self) -> dict[str, Any]:
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止同步自选列表"}
+        fn = getattr(self._wb._bridge, "sync_watchlist", None)
+        if not callable(fn):
+            return {"ok": False, "code": "E_WATCHLIST_UNAVAILABLE", "message": "当前 Bridge 不支持自选列表同步"}
+        contracts = [
+            str(s.get("contract_id") or "").strip()
+            for s in (self._wb.config.get("symbols") or [])
+            if isinstance(s, dict) and bool(s.get("enabled", True)) and str(s.get("contract_id") or "").strip()
+        ]
+        if not contracts:
+            return {"ok": True, "added": [], "message": "当前无启用的监控合约"}
+        res = fn(contracts)
+        return {
+            "ok": True,
+            "action": "sync_wh6_watchlist",
+            "added": list(getattr(res, "added", ())),
+            "already_present": list(getattr(res, "already_present", ())),
+            "failed": list(getattr(res, "failed", ())),
+            "message": f"已完成自选列表同步（新增 {len(getattr(res, 'added', ()))}，失败 {len(getattr(res, 'failed', ()))}）",
+        }
+
+    def cleanup_hung_or_duplicate_wh6(self) -> dict[str, Any]:
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止清理终端进程"}
+        fn = getattr(self._wb._bridge, "cleanup_hung_or_duplicate_processes", None)
+        if callable(fn):
+            return dict(fn())
+        return {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前 Bridge 不支持进程清理"}
+
+    def switch_ctp_front(self, *, front_url: str, reason: str, backup_manager: Any) -> dict[str, Any]:
+        if switch_ctp_front_safe is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "行情前置切换模块不可用"}
+        res = switch_ctp_front_safe(
+            self._wb.config_path,
+            self._wb.config,
+            target_front=front_url,
+            backup_manager=backup_manager,
+            reason=reason,
+        )
+        if not res.get("ok"):
+            return res
+        self._wb._run_on_main_thread(
+            lambda: self._wb._reload_after_ai_config_change(f"已切换 CTP 行情前置为 {front_url}"),
+            timeout=5.0,
+        )
+        if self._wb._engine_ctrl.is_running():
+            restart_res = self.restart_ctp_worker(clear_flow_cache=True, front_url=front_url)
+            res["worker_restarted"] = bool(restart_res.get("ok"))
+        return res
+
+    def repair_wh6_exe_path(self, *, detected_path: str, backup_manager: Any) -> dict[str, Any]:
+        if repair_wh6_exe_path_safe is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "路径修复模块不可用"}
+        discover_fn = None
+        if not detected_path:
+            try:
+                from bridges.wh6.launcher import discover_wh6_exe_paths
+
+                discover_fn = discover_wh6_exe_paths
+            except Exception:
+                discover_fn = None
+        res = repair_wh6_exe_path_safe(
+            self._wb.config_path,
+            detected_path=detected_path,
+            backup_manager=backup_manager,
+            discover_fn=discover_fn,
+        )
+        if res.get("ok"):
+            self._wb._run_on_main_thread(
+                lambda: self._wb._reload_after_ai_config_change("已自动修复 WH6 可执行文件路径"),
+                timeout=5.0,
+            )
+        return res
+
+    def disable_invalid_or_expired_symbols(
+        self,
+        *,
+        contracts: list[str],
+        reason: str,
+        backup_manager: Any,
+    ) -> dict[str, Any]:
+        if disable_invalid_or_expired_symbols_safe is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "合约清理模块不可用"}
+        sym_rel = str(self._wb.config.get("symbols_file") or "config/symbols.json")
+        sym_path = resolve_app_path(sym_rel, base=self._wb._config_service.base_dir)
+        res = disable_invalid_or_expired_symbols_safe(
+            sym_path,
+            contracts=contracts,
+            backup_manager=backup_manager,
+            reason=reason,
+        )
+        if res.get("ok") and res.get("disabled_contracts"):
+            self._wb._run_on_main_thread(
+                lambda: self._wb._reload_after_ai_config_change(
+                    f"已自动停用过期/无效合约: {', '.join(res['disabled_contracts'])}"
+                ),
+                timeout=5.0,
+            )
+        return res
+
+    def cleanup_stale_local_artifacts(self, *, max_age_days: int = 7) -> dict[str, Any]:
+        if cleanup_stale_local_artifacts_safe is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "本地清理模块不可用"}
+        local_dir = resolve_app_path(".local", base=self._wb._config_service.base_dir)
+        return cleanup_stale_local_artifacts_safe(local_dir, max_age_days=max_age_days)
+
+    def rollback_last_ai_config_change(self, *, backup_id: str, backup_manager: Any) -> dict[str, Any]:
+        if rollback_ai_config_change_safe is None:
+            return {"ok": False, "code": "E_BACKUP_RESTORE_FAILED", "message": "配置回滚模块不可用"}
+        allowed_roots = [
+            self._wb.config_path.parent,
+            resolve_app_path("config", base=self._wb._config_service.base_dir),
+        ]
+        res = rollback_ai_config_change_safe(
+            backup_manager,
+            backup_id=backup_id,
+            allowed_roots=allowed_roots,
+        )
+        if res.get("ok"):
+            self._wb._run_on_main_thread(
+                lambda: self._wb._reload_after_ai_config_change(f"已回滚配置备份 {res.get('backup_id')}"),
+                timeout=5.0,
+            )
+        return res
+
     def run_wh6_recovery_step(self) -> dict[str, Any]:
+        started = time.monotonic()
         run_fn = getattr(self._wb._bridge, "run_recovery_step", None)
         if callable(run_fn):
             action = str(run_fn() or "DONE")
-            return {"ok": True, "action": action, "message": f"已执行确定性恢复步骤: {action}"}
+            return {
+                "ok": True,
+                "action": action,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "message": f"已执行确定性恢复步骤: {action}",
+            }
         return {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前 Bridge 不支持单独恢复步骤"}
 
     def restart_wh6_terminal(self, reason: str) -> dict[str, Any]:
+        started = time.monotonic()
         launch_fn = getattr(self._wb._bridge, "launch_and_login", None)
         if not callable(launch_fn):
             return {"ok": False, "code": "E_LAUNCH_UNAVAILABLE", "message": "当前 Bridge 不支持重启终端"}
-        self._wb._ai_action_signal.emit("restart_wh6_terminal", reason)
-        return {"ok": True, "message": f"已派发重启 WH6 模拟终端请求: {reason[:120]}"}
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止重启 WH6 终端"}
+        self._wb._run_on_main_thread(
+            lambda: (
+                self._wb.append_log(
+                    f"[AI 运维] 按白名单权限触发重启 WH6 模拟终端: {redact_sensitive_text(reason[:120])}"
+                )
+                or {"ok": True}
+            ),
+            timeout=2.0,
+        )
+        try:
+            st = launch_fn()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": "E_LAUNCH_FAILED",
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "message": redact_sensitive_text(f"重启 WH6 模拟终端失败: {exc}"),
+            }
+        connected = bool(getattr(st, "connected", False))
+        snap_res = self.refresh_account_snapshot() if connected else {"ok": False}
+        return {
+            "ok": connected,
+            "action": "restart_wh6_terminal",
+            "connected": connected,
+            "snapshot_ok": bool(snap_res.get("ok")),
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "message": redact_sensitive_text(
+                getattr(st, "message", "") or ("已重启并重新连接 WH6 模拟终端" if connected else "重启后终端未就绪")
+            ),
+        }
 
     def request_workbench_restart(self, reason: str) -> dict[str, Any]:
-        self._wb._ai_action_signal.emit("request_workbench_restart", reason)
-        return {"ok": True, "message": f"已派发安全重启工作台请求（退出码 {RESTART_FOR_RECOVERY}）"}
+        return self._wb._run_on_main_thread(
+            lambda: self._wb._execute_ai_main_action("request_workbench_restart", reason),
+            timeout=5.0,
+        )
 
     def request_workbench_shutdown(self, reason: str) -> dict[str, Any]:
-        self._wb._ai_action_signal.emit("request_workbench_shutdown", reason)
-        return {"ok": True, "message": f"已派发安全关闭工作台请求（退出码 {SHUTDOWN_FOR_RECOVERY}）"}
+        return self._wb._run_on_main_thread(
+            lambda: self._wb._execute_ai_main_action("request_workbench_shutdown", reason),
+            timeout=5.0,
+        )
+
+    def export_code_fix_report(
+        self,
+        *,
+        category: str,
+        root_cause: str,
+        evidence_summary: str,
+        suspected_modules: list[str],
+        reproduction_steps: str,
+        fingerprint: str,
+        actions: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if generate_code_fix_report is None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": "改码工单生成模块不可用"}
+        local_dir = resolve_app_path(".local", base=self._wb._config_service.base_dir)
+        diag_rows = self._wb._run_on_main_thread(
+            lambda: {"ok": True, "rows": self._wb._build_current_diagnostics_rows()},
+            timeout=3.0,
+        ).get("rows", [])
+        res = generate_code_fix_report(
+            base_dir=self._wb._config_service.base_dir,
+            local_dir=local_dir,
+            config=self._wb.config,
+            state_file=self._wb._config_service.state_file_path(),
+            category=category,
+            root_cause=root_cause,
+            evidence_summary=evidence_summary,
+            suspected_modules=suspected_modules,
+            reproduction_steps=reproduction_steps,
+            fingerprint=fingerprint,
+            actions=actions,
+            dialogs=self.get_sanitized_dialogs(),
+            diagnostics_rows=diag_rows,
+            feed_status=self._wb._last_feed_status,
+            log_file=self._wb._log_file,
+        )
+        if res.get("ok"):
+            bundle_name = Path(str(res.get("bundle_path") or "")).name
+            self.notify_operator(
+                "ERROR",
+                f"需代码修复 [{category}]",
+                f"{root_cause[:160]}（已导出脱敏诊断包：{bundle_name}）",
+            )
+        return res
 
     def notify_operator(self, severity: str, summary: str, advice: str) -> dict[str, Any]:
         payload = f"{severity}|{summary}|{advice}"
-        self._wb._ai_action_signal.emit("notify_operator", payload)
-        return {"ok": True, "message": "已派发人工告警通知"}
+        return self._wb._run_on_main_thread(
+            lambda: self._wb._execute_ai_main_action("notify_operator", payload),
+            timeout=5.0,
+        )
 
 
 class StrategyWorkbench(QMainWindow):
@@ -234,6 +656,7 @@ class StrategyWorkbench(QMainWindow):
     _ai_audit_signal = Signal(str)
     _ai_diagnose_done_signal = Signal(object)
     _ai_action_signal = Signal(str, str)
+    _ai_sync_call_signal = Signal(object)
 
     def __init__(
         self,
@@ -291,6 +714,8 @@ class StrategyWorkbench(QMainWindow):
         self._ai_audit_signal.connect(self._on_ai_audit_line)
         self._ai_diagnose_done_signal.connect(self._on_ai_diagnose_finished)
         self._ai_action_signal.connect(self._on_ai_action_requested)
+        self._ai_sync_call_signal.connect(self._on_ai_sync_call)
+        self._consecutive_account_refresh_failures: int = 0
         self._dingtalk = DingTalkNotifier(
             fallback_path=resolve_app_path(".local/dingtalk.json", base=self._config_service.base_dir),
             on_result=lambda ok, info, test: self._dingtalk_result_signal.emit(ok, info, test),
@@ -624,6 +1049,9 @@ class StrategyWorkbench(QMainWindow):
         self._diagnostics_view.update_restart_requested.connect(self.request_restart_for_update)
         self._diagnostics_view.ai_save_requested.connect(self._on_ai_settings_save)
         self._diagnostics_view.ai_diagnose_requested.connect(self.run_ai_diagnose_async)
+        self._diagnostics_view.ai_ask_requested.connect(self.run_ai_ask_async)
+        self._diagnostics_view.ai_rollback_requested.connect(self._on_ai_rollback_requested)
+        self._diagnostics_view.ai_open_reports_requested.connect(self._on_ai_open_reports_requested)
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             dt_cur = self._dingtalk.current()
             self._diagnostics_view.set_dingtalk_form_values(dt_cur.to_view_dict())
@@ -1399,6 +1827,13 @@ class StrategyWorkbench(QMainWindow):
         self._header_bar.render_funds(DISCONNECTED_FUNDS_STRIP)
         self._apply_account_connection_report(rep, st)
         self._refresh_diagnostics()
+        self._consecutive_account_refresh_failures += 1
+        if self._consecutive_account_refresh_failures >= 3:
+            self._emit_ai_event(
+                "ACCOUNT_REFRESH_FAILED",
+                f"连续 {self._consecutive_account_refresh_failures} 次账户快照刷新失败: {message}",
+                severity="WARN",
+            )
 
     def refresh_account_snapshot(
         self,
@@ -1434,6 +1869,7 @@ class StrategyWorkbench(QMainWindow):
     ) -> None:
         if self._is_closing():
             return
+        self._consecutive_account_refresh_failures = 0
         self._latest_snapshot = snap
         rep = report or evaluate_account_connection(self._bridge, status=status, snapshot=snap)
         self._header_bar.render_bridge_banner(derive_bridge_banner(status, snapshot=snap))
@@ -1564,11 +2000,13 @@ class StrategyWorkbench(QMainWindow):
     def _on_engine_bridge_error(self, message: str) -> None:
         self._record_important_event("系统", f"Bridge 异常暂停/不可用: {message}", event_type="bridge_error")
         self._refresh_diagnostics()
+        self._emit_ai_event("BRIDGE_ERROR", message, severity="WARN")
 
     def _on_engine_crashed(self, message: str) -> None:
         self._last_engine_crash_error = message
         self._record_important_event("系统", f"策略引擎异常退出，准备自动恢复: {message}", event_type="engine_crash")
         self._refresh_diagnostics()
+        self._emit_ai_event("ENGINE_CRASHED", message, severity="ERROR")
 
     def _on_engine_restarting(self, attempt: int, _delay_s: float, reason: str) -> None:
         self._record_important_event(
@@ -1669,8 +2107,13 @@ class StrategyWorkbench(QMainWindow):
         self._refresh_diagnostics()
 
     def _on_feed_status(self, status: dict[str, Any]) -> None:
+        prev_state = str((self._last_feed_status or {}).get("state") or "").upper()
         self._last_feed_status = dict(status)
         self._header_bar.render_feed_banner(derive_feed_banner(status))
+        new_state = str(status.get("state") or "").upper()
+        if self._engine_ctrl.is_running() and new_state in {"ERROR", "DISCONNECTED"} and new_state != prev_state:
+            detail = str(status.get("message") or status.get("reason") or new_state)
+            self._emit_ai_event("CTP_FEED_ERROR", f"CTP 行情状态切换为 {new_state}: {detail}", severity="WARN")
 
     def _on_tick_events(self, events: list[dict[str, Any]]) -> None:
         selected_cid = self._workspace_view.selected_contract_id()
@@ -1931,9 +2374,12 @@ class StrategyWorkbench(QMainWindow):
                 "diagnose_only": "已启用：仅诊断模式（仅手动点击分析，不执行任何恢复或重启）",
                 "dry_run": "已启用：演练模式 Dry-Run（自动记录建议，不执行恢复或重启）",
                 "active": "已启用：受控自愈模式 Active（仅白名单工具，受硬门禁与熔断保护）",
+                "active_safe": "已启用：受控自愈 Active Safe（不含改配置与未知弹窗自动关闭）",
+                "active_full": "已启用：极致全自动 Active Full（闭环自愈 + 自动备份可回滚 + 改码分流）",
             }
             key_hint = "" if cfg.api_key or cfg.mode == "disabled" else "（尚未配置 API Key）"
             self._diagnostics_view.set_ai_status(f"{mode_labels.get(cfg.mode, cfg.mode)}{key_hint}")
+            self._refresh_ai_metrics_view()
         except Exception:
             self._ai_supervisor = NullSupervisor()
             self._diagnostics_view.set_ai_status("AI 运维模块初始化异常，已自动降级为关闭状态")
@@ -2032,25 +2478,115 @@ class StrategyWorkbench(QMainWindow):
             self._diagnostics_view.set_ai_status(f"保存失败：{exc}")
 
     def run_ai_diagnose_async(self) -> None:
+        self.run_ai_ask_async("", False, trigger_reason="MANUAL_USER_REQUEST")
+
+    def run_ai_ask_async(
+        self,
+        question: str,
+        force_reasoner: bool = False,
+        *,
+        trigger_reason: str = "USER_QA",
+    ) -> None:
         if self._ai_diagnosing or self._is_closing():
             return
         if self._ai_supervisor.mode == "disabled":
             self._diagnostics_view.set_ai_status("AI 运维当前处于关闭状态；请先切换模式并保存后再诊断")
             return
         self._ai_diagnosing = True
-        self._diagnostics_view.set_ai_status("正在调用 DeepSeek 进行脱敏状态诊断…", busy=True)
+        clean_q = question.strip()
+        mode_note = "深度推理 (Reasoner)" if force_reasoner else "常规诊断"
+        self._diagnostics_view.set_ai_status(f"正在调用 DeepSeek ({mode_note})…", busy=True)
+        if clean_q:
+            self._diagnostics_view.append_ai_audit_line(f"--- 用户提问 ({mode_note}) ---\n{clean_q}")
 
         def _worker() -> None:
-            outcome = self._ai_supervisor.diagnose_once(trigger_reason="MANUAL_USER_REQUEST")
+            outcome = self._ai_supervisor.diagnose_once(
+                trigger_reason=trigger_reason,
+                force_reasoner=bool(force_reasoner),
+                user_question=clean_q,
+            )
             self._ai_diagnose_done_signal.emit(outcome)
 
         threading.Thread(target=_worker, name="wh-helper-ai-diagnose", daemon=True).start()
 
+    def _refresh_ai_metrics_view(self, *, last_triage: str = "", last_model: str = "") -> None:
+        usage_fn = getattr(self._ai_supervisor, "get_daily_usage", None)
+        usage = usage_fn() if callable(usage_fn) else {}
+        inc = int(usage.get("incidents", 0))
+        inc_max = int(usage.get("max_incidents_per_day", 30))
+        calls = int(usage.get("llm_calls", 0))
+        calls_max = int(usage.get("max_llm_calls_per_day", 120))
+        rsn = int(usage.get("reasoner_calls", 0))
+        rsn_max = int(usage.get("max_reasoner_calls_per_day", 20))
+        triage_cn = {
+            "SELF_HEALED": "已自愈",
+            "NEEDS_OPERATOR": "需人工介入",
+            "NEEDS_CODE_FIX": "需代码修复",
+            "DIAGNOSED_ONLY": "只读分析",
+            "DEGRADED": "已静默降级",
+        }.get(last_triage, "")
+        suffix_parts = []
+        if triage_cn:
+            suffix_parts.append(f"最近分流：{triage_cn}")
+        if last_model:
+            suffix_parts.append(f"模型：{last_model}")
+        suffix = ("    |    " + " · ".join(suffix_parts)) if suffix_parts else ""
+        self._diagnostics_view.render_ai_metrics(
+            f"今日配额：事件 {inc}/{inc_max} · 调用 {calls}/{calls_max} · 深度推理 {rsn}/{rsn_max}{suffix}"
+        )
+        bm = getattr(self._ai_supervisor, "backup_manager", None)
+        latest = bm.get_latest_backup() if bm is not None else None
+        self._diagnostics_view.set_ai_rollback_enabled(
+            latest is not None,
+            tooltip=(
+                f"回滚最近变更：{Path(latest.target_path).name} ({latest.backup_id})"
+                if latest is not None
+                else "当前暂无可回滚的 AI 配置备份"
+            ),
+        )
+
+    def _on_ai_rollback_requested(self) -> None:
+        bm = getattr(self._ai_supervisor, "backup_manager", None)
+        if bm is None:
+            self._diagnostics_view.set_ai_status("当前未启用 AI 备份管理器")
+            return
+        res = self._ai_host.rollback_last_ai_config_change(backup_id="", backup_manager=bm)
+        msg = str(res.get("message") or ("回滚完成" if res.get("ok") else "回滚失败"))
+        self._diagnostics_view.set_ai_status(msg)
+        self._diagnostics_view.append_ai_audit_line(f"[手动回滚] {msg}\n")
+        self._refresh_ai_metrics_view()
+
+    def _on_ai_open_reports_requested(self) -> None:
+        reports_dir = resolve_app_path(".local/ai_reports", base=self._config_service.base_dir)
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt" and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            try:
+                os.startfile(str(reports_dir))  # type: ignore[attr-defined]
+            except OSError as exc:
+                self._diagnostics_view.set_ai_status(f"打开目录失败：{exc}")
+        self._diagnostics_view.append_ai_audit_line(f"[改码诊断包目录] {reports_dir}")
+
     def _on_ai_diagnose_finished(self, outcome: object) -> None:
         self._ai_diagnosing = False
         summary = getattr(outcome, "summary", "") or "诊断完成"
+        triage = str(getattr(outcome, "triage", "") or "")
+        model_used = str(getattr(outcome, "model_used", "") or "")
+        bundle_path = str(getattr(outcome, "bundle_path", "") or "")
         self._diagnostics_view.set_ai_status(f"最近诊断完成（模式={self._ai_supervisor.mode}）", busy=False)
-        self._diagnostics_view.append_ai_audit_line(f"=== AI 诊断结论 ===\n{summary}\n")
+        self._refresh_ai_metrics_view(last_triage=triage, last_model=model_used)
+        header = f"=== AI 诊断结论 [{triage or 'DONE'}] ({model_used or self._ai_supervisor.mode}) ==="
+        extra = f"\n[已导出改码诊断包] {bundle_path}" if bundle_path else ""
+        self._diagnostics_view.append_ai_audit_line(f"{header}\n{summary}{extra}\n")
+
+    def _build_current_diagnostics_rows(self) -> list[tuple[str, str]]:
+        return derive_diagnostics_rows(
+            self.config,
+            self.config_path,
+            self._bridge.get_status(),
+            self._latest_account_report,
+            self._last_feed_status,
+            self._saved_states,
+        )
 
     def _on_ai_audit_line(self, line: str) -> None:
         self._diagnostics_view.append_ai_audit_line(line)
@@ -2064,6 +2600,8 @@ class StrategyWorkbench(QMainWindow):
         return in_progress and op_cat == "WRITE_SEND" and not timed_out
 
     def _build_sanitized_ai_health(self) -> dict[str, Any]:
+        import shutil
+
         status = self._bridge.get_status()
         wd = dict((status.details or {}).get("watchdog") or {})
         pending_contracts = [
@@ -2071,8 +2609,20 @@ class StrategyWorkbench(QMainWindow):
             for cid, st in self._saved_states.items()
             if isinstance(st, dict) and isinstance(st.get("pending_order"), dict)
         ]
+        day_stopped_contracts = [
+            cid for cid, st in self._saved_states.items() if isinstance(st, dict) and bool(st.get("day_stop"))
+        ]
+        symbols_list = self.config.get("symbols") or []
+        enabled_symbols = sum(1 for s in symbols_list if isinstance(s, dict) and bool(s.get("enabled", True)))
+        disk_free_mb: int | None = None
+        try:
+            disk_free_mb = int(shutil.disk_usage(self._config_service.base_dir).free // (1024 * 1024))
+        except OSError:
+            disk_free_mb = None
+        phase = str(wd.get("phase") or ("READY" if status.connected else "DISCONNECTED"))
         return {
             "bridge_name": status.bridge_name,
+            "phase": phase,
             "connected": bool(status.connected),
             "engine_running": self._engine_ctrl.is_running(),
             "update_in_progress": bool(self._update_service.is_restart_preparing or self._update_checking),
@@ -2084,13 +2634,76 @@ class StrategyWorkbench(QMainWindow):
             "read_degraded": bool(wd.get("read_degraded", False)),
             "launch_exhausted": bool(wd.get("launch_exhausted", False)),
             "operation_timed_out": bool(wd.get("operation_timed_out", False)),
+            "blocking_popup_detected": phase == "DEGRADED_POPUP",
             "last_action": str(wd.get("last_action") or ""),
             "last_error": redact_sensitive_text(str(wd.get("last_error") or "")),
             "paused_reason": redact_sensitive_text(str(wd.get("paused_reason") or "")),
             "engine_crashed": bool(self._last_engine_crash_error),
             "engine_error": redact_sensitive_text(self._last_engine_crash_error),
+            "symbol_counts": {
+                "total": len(symbols_list),
+                "enabled": enabled_symbols,
+                "day_stopped": len(day_stopped_contracts),
+                "pending_order": len(pending_contracts),
+            },
             "pending_order_contracts": pending_contracts,
+            "disk_free_mb": disk_free_mb,
+            "beijing_time": datetime.now(_BEIJING).isoformat(timespec="seconds"),
             "recent_logs": list(self._recent_sanitized_logs[-40:]),
+        }
+
+    def _collect_strategy_and_symbols_snapshot(self) -> dict[str, Any]:
+        from contracts.instruments import validate_symbol_metadata
+        from workbench.instrument_identity import validate_configured_contract
+
+        symbols_list = self.config.get("symbols") or []
+        rows: list[dict[str, Any]] = []
+        invalid_contracts: list[str] = []
+        for spec in symbols_list:
+            if not isinstance(spec, dict):
+                continue
+            cid = str(spec.get("contract_id") or "").strip()
+            enabled = bool(spec.get("enabled", True))
+            expiry_valid = True
+            expiry_error = ""
+            if cid:
+                try:
+                    validate_configured_contract(cid)
+                except Exception as exc:
+                    expiry_valid = False
+                    expiry_error = str(exc)
+            meta_issues = validate_symbol_metadata(spec)
+            if not expiry_valid or any(str(item.get("severity") or "").upper() == "ERROR" for item in meta_issues):
+                if cid:
+                    invalid_contracts.append(cid)
+
+            st = self._saved_states.get(cid) if isinstance(self._saved_states.get(cid), dict) else {}
+            ev = self._latest_events.get(cid) if isinstance(self._latest_events.get(cid), dict) else {}
+            decision = ((ev.get("outcome") or {}).get("decision") or {}) if isinstance(ev, dict) else {}
+            exec_res = ev.get("exec_result") if isinstance(ev, dict) else None
+            pending = st.get("pending_order") if isinstance(st, dict) else None
+            rows.append(
+                {
+                    "contract_id": cid,
+                    "enabled": enabled,
+                    "expiry_valid": expiry_valid,
+                    "expiry_error": expiry_error,
+                    "metadata_issue_count": len(meta_issues),
+                    "day_stop": bool(st.get("day_stop", False)),
+                    "day_stop_reason": str(st.get("day_stop_reason") or ""),
+                    "has_pending_order": isinstance(pending, dict),
+                    "pending_status": str(pending.get("status") or "") if isinstance(pending, dict) else "",
+                    "last_decision_reason": str(decision.get("reason") or ""),
+                    "last_exec_status": str(getattr(getattr(exec_res, "status", None), "value", "") or ""),
+                    "last_exec_reason": str(getattr(exec_res, "reason", "") or ""),
+                }
+            )
+        return {
+            "ok": True,
+            "engine_running": self._engine_ctrl.is_running(),
+            "total_symbols": len(rows),
+            "invalid_or_expired_contracts": invalid_contracts,
+            "symbols": rows,
         }
 
     def _collect_sanitized_blocking_dialogs(self) -> list[dict[str, Any]]:
@@ -2104,20 +2717,83 @@ class StrategyWorkbench(QMainWindow):
                 return []
         return []
 
-    def _on_ai_action_requested(self, action: str, payload: str) -> None:
-        # Final main-thread safety re-verification before executing any AI-requested action.
-        if self._is_closing() or self._update_service.is_restart_preparing:
+    def _reload_after_ai_config_change(self, log_note: str) -> dict[str, Any]:
+        self._config_service.reload()
+        self._populate_symbols_table()
+        self._refresh_diagnostics()
+        self.append_log(f"[AI 运维] {redact_sensitive_text(log_note)}")
+        return {"ok": True, "reloaded": True}
+
+    def _emit_ai_event(self, event_type: str, summary: str, *, severity: str = "WARN") -> None:
+        if not _AI_SUPERVISOR_AVAILABLE or SupervisorEvent is None:
             return
+        sup = getattr(self, "_ai_supervisor", None)
+        notify_fn = getattr(sup, "notify_event", None)
+        if not callable(notify_fn):
+            return
+        try:
+            notify_fn(
+                SupervisorEvent(
+                    event_type=event_type,
+                    summary=redact_sensitive_text(str(summary or "")[:200]),
+                    severity=severity,
+                )
+            )
+        except Exception:
+            pass
+
+    def _on_ai_sync_call(self, req: object) -> None:
+        if not isinstance(req, _MainThreadCallRequest):
+            return
+        try:
+            req.result = req.fn()
+        except BaseException as exc:
+            req.error = exc
+        finally:
+            req.done.set()
+
+    def _run_on_main_thread(self, fn: Callable[[], dict[str, Any]], *, timeout: float = 5.0) -> dict[str, Any]:
+        if QThread.currentThread() == self.thread():
+            try:
+                res = fn()
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+            except Exception as exc:
+                return {"ok": False, "code": "E_TOOL_ERROR", "message": redact_sensitive_text(str(exc))}
+        if self._is_closing():
+            return {"ok": False, "code": "E_SHUTTING_DOWN", "message": "工作台正在退出"}
+        req = _MainThreadCallRequest(fn)
+        self._ai_sync_call_signal.emit(req)
+        if not req.done.wait(timeout=max(0.5, float(timeout))):
+            return {
+                "ok": False,
+                "code": "E_MAIN_THREAD_TIMEOUT",
+                "message": f"主线程同步回执超时 ({timeout:.1f}s)",
+            }
+        if req.error is not None:
+            return {"ok": False, "code": "E_TOOL_ERROR", "message": redact_sensitive_text(str(req.error))}
+        return req.result if isinstance(req.result, dict) else {"ok": True, "result": req.result}
+
+    def _execute_ai_main_action(self, action: str, payload: str) -> dict[str, Any]:
+        # Final main-thread safety re-verification before executing any AI-requested action.
+        if self._is_closing():
+            return {"ok": False, "code": "E_SHUTTING_DOWN", "message": "工作台正在退出"}
+        if self._update_service.is_restart_preparing:
+            return {"ok": False, "code": "E_UPDATE_IN_PROGRESS", "message": "自动更新准备中，已拦截 AI 动作"}
         if action == "trigger_reconcile_now":
-            self.trigger_immediate_reconcile()
-        elif action == "refresh_account_snapshot":
-            if not self._is_write_send_in_flight():
-                self.refresh_account_snapshot(attempt_connect=True)
-        elif action == "restart_wh6_terminal":
-            if not self._is_write_send_in_flight():
-                self.append_log(f"[AI 运维] 按白名单权限触发重启 WH6 模拟终端: {redact_sensitive_text(payload)}")
-                self.launch_terminal(refresh=True)
-        elif action == "notify_operator":
+            dispatched = bool(self.trigger_immediate_reconcile())
+            return {"ok": dispatched, "message": "已执行立即对账" if dispatched else "引擎未运行"}
+        if action == "refresh_account_snapshot":
+            if self._is_write_send_in_flight():
+                return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内已拦截"}
+            self.refresh_account_snapshot(attempt_connect=True)
+            return {"ok": True, "message": "已发起账户快照刷新"}
+        if action == "restart_wh6_terminal":
+            if self._is_write_send_in_flight():
+                return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内已拦截"}
+            self.append_log(f"[AI 运维] 按白名单权限触发重启 WH6 模拟终端: {redact_sensitive_text(payload)}")
+            self.launch_terminal(refresh=True)
+            return {"ok": True, "message": "已发起重启 WH6 模拟终端"}
+        if action == "notify_operator":
             parts = payload.split("|", 2)
             severity = parts[0] if len(parts) > 0 else "WARN"
             summary = parts[1] if len(parts) > 1 else "AI 运维告警"
@@ -2125,24 +2801,39 @@ class StrategyWorkbench(QMainWindow):
             msg = redact_sensitive_text(f"[AI 运维/{severity}] {summary}: {advice}")
             self.append_log(msg)
             self._record_important_event("AI 运维", msg, event_type=f"ai:{severity.lower()}")
-        elif action == "request_workbench_restart":
+            return {"ok": True, "action": "notify_operator", "message": "已推送人工告警通知"}
+        if action == "request_workbench_restart":
             if self._is_write_send_in_flight():
                 self.append_log("[AI 运维] 检测到在途发单边界，已拦截工作台重启请求")
-                return
+                return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "检测到在途发单边界，已拦截重启"}
             reason = redact_sensitive_text(payload or "AI 判定持续阻塞")
             self.append_log(f"[AI 运维] 执行兜底方案：安全退出并由外部启动器重启工作台（原因：{reason}）")
             self._dingtalk.notify("AI_RECOVERY_RESTART", "WH_Helper", f"即将安全重启工作台：{reason}")
             self._exit_code = RESTART_FOR_RECOVERY
             self.close()
-        elif action == "request_workbench_shutdown":
+            return {
+                "ok": True,
+                "action": "request_workbench_restart",
+                "message": f"已触发工作台安全重启（退出码 {RESTART_FOR_RECOVERY}）",
+            }
+        if action == "request_workbench_shutdown":
             if self._is_write_send_in_flight():
                 self.append_log("[AI 运维] 检测到在途发单边界，已拦截工作台关闭请求")
-                return
+                return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "检测到在途发单边界，已拦截关闭"}
             reason = redact_sensitive_text(payload or "AI 判定需人工介入")
             self.append_log(f"[AI 运维] 执行兜底方案：安全关闭工作台并通知人工介入（原因：{reason}）")
             self._dingtalk.notify("AI_RECOVERY_SHUTDOWN", "WH_Helper", f"即将安全关闭工作台：{reason}")
             self._exit_code = SHUTDOWN_FOR_RECOVERY
             self.close()
+            return {
+                "ok": True,
+                "action": "request_workbench_shutdown",
+                "message": f"已触发工作台安全关闭（退出码 {SHUTDOWN_FOR_RECOVERY}）",
+            }
+        return {"ok": False, "code": "E_UNKNOWN_ACTION", "message": f"未知主线程动作: {action}"}
+
+    def _on_ai_action_requested(self, action: str, payload: str) -> None:
+        self._execute_ai_main_action(action, payload)
 
 
 def _acquire_workbench_locks(

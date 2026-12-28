@@ -12,7 +12,7 @@ Architecture boundary (approved read-only exception):
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib.util
 import json
 import logging
@@ -20,8 +20,10 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable, Protocol
@@ -1042,3 +1044,84 @@ class SubprocessCtpMarketClient:
             self._reset_sub_failure_locked()
             handle = self._detach_worker_locked(send_stop=True)
         self._reap_worker(handle, timeout_seconds=timeout_seconds, graceful=True)
+
+    def restart_worker(
+        self,
+        *,
+        clear_flow_cache: bool = False,
+        front_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Restart the isolated read-only MdApi subprocess, optionally clearing flow cache or switching front."""
+        with self._lock:
+            if self._stopped or not self.config.enabled:
+                return {
+                    "ok": False,
+                    "code": "E_CTP_RESTART_UNAVAILABLE",
+                    "message": "行情客户端已停止或未启用",
+                }
+            if front_url and str(front_url).strip():
+                self.config = replace(self.config, front_url=str(front_url).strip())
+            self._reconnect_attempts = 0
+            self._next_reconnect_mono_ns = None
+            old_handle = self._detach_worker_locked(send_stop=True)
+        self._reap_worker(old_handle, timeout_seconds=1.0, graceful=True)
+
+        cleared_dirs = cleanup_stale_ctp_flow_dirs() if clear_flow_cache else 0
+
+        with self._lock:
+            if self._stopped:
+                return {
+                    "ok": False,
+                    "code": "E_CTP_RESTART_UNAVAILABLE",
+                    "message": "行情客户端在重启期间已关闭",
+                }
+            stray_handle = self._spawn_worker_locked()
+            epoch = self._worker_epoch
+            active_front = self.config.front_url
+        if stray_handle is not None:
+            self._reap_worker(stray_handle, timeout_seconds=0.5, graceful=False)
+        return {
+            "ok": True,
+            "front_url": active_front,
+            "cleared_flow_dirs": cleared_dirs,
+            "worker_epoch": epoch,
+            "message": f"已重启只读 CTP 行情子进程 (epoch={epoch}, front={active_front}, 清理缓存={cleared_dirs})",
+        }
+
+
+def cleanup_stale_ctp_flow_dirs() -> int:
+    """Best-effort cleanup of stale ``wh-ctp-md-*`` ASCII flow directories (never deletes active files)."""
+    roots: list[Path] = []
+    try:
+        roots.append(Path(tempfile.gettempdir()))
+    except Exception:
+        pass
+    if os.name == "nt":
+        pub = os.environ.get("PUBLIC", r"C:\Users\Public").strip()
+        if pub:
+            roots.append(Path(pub) / "wh_ctp_flow")
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows").strip()
+        if sys_root:
+            roots.append(Path(sys_root) / "Temp" / "wh_ctp_flow")
+    else:
+        roots.append(Path("/tmp/wh_ctp_flow"))
+
+    removed = 0
+    seen: set[Path] = set()
+    for root in roots:
+        resolved = root.resolve(strict=False)
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        try:
+            for child in resolved.iterdir():
+                if not child.is_dir() or not child.name.startswith("wh-ctp-md-"):
+                    continue
+                try:
+                    shutil.rmtree(child)
+                    removed += 1
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return removed

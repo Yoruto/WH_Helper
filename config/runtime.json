@@ -1,6 +1,12 @@
 {
   "bridge": "wh6",
   "ctp_front": "tcp://182.254.243.31:30011",
+  "ctp_front_fallbacks": [
+    "tcp://182.254.243.31:30011",
+    "tcp://182.254.243.31:30012",
+    "tcp://182.254.243.31:30013",
+    "tcp://182.254.243.31:40011"
+  ],
   "broker_id": "9999",
   "state_file": ".local/wh6-bridge/state.json",
   "bridges": {

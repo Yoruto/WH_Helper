@@ -635,7 +635,285 @@ class WH6Bridge:
             dialogs = self._recovery._collect_dialogs(pid)
         except Exception:
             return []
-        return [redact_dialog_summary(dlg) for dlg in dialogs]
+        return [redact_dialog_summary(dlg, ui_map=self._recovery.ui_map) for dlg in dialogs]
+
+    def dismiss_non_trading_dialog_safe(
+        self,
+        hwnd: int,
+        *,
+        method: str = "click_button",
+        button_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Serialize and safely dismiss a verified non-trading dialog after live re-inspection.
+
+        Performs an anti-TOCTOU live re-read of the target HWND inside the single STA actor,
+        enforces the deterministic trading/risk/auth blocklist and safe button whitelist,
+        and verifies the dialog actually closed afterwards.
+        """
+        from bridges.wh6.recovery import redact_dialog_summary
+        from bridges.wh6.ui_tree import evaluate_safe_non_trading_dismiss
+
+        target_hwnd = int(hwnd)
+        clean_method = str(method or "click_button").strip().lower()
+        clean_btn = str(button_text or "").strip() if button_text else None
+
+        def _op() -> dict[str, Any]:
+            pid = self.pid or self._recovery.pid
+            if pid is None:
+                return {"ok": False, "code": "E_DIALOG_UNAVAILABLE", "message": "当前未绑定 WH6 模拟进程"}
+
+            dialogs = self._recovery._collect_dialogs(pid)
+            live_dlg = next((d for d in dialogs if int(d.hwnd) == target_hwnd), None)
+            if live_dlg is None:
+                return {
+                    "ok": True,
+                    "dismissed": True,
+                    "already_closed": True,
+                    "hwnd": target_hwnd,
+                    "message": "目标弹窗已不存在（可能已被关闭）",
+                }
+
+            allowed, code, reason = evaluate_safe_non_trading_dismiss(
+                live_dlg,
+                rules=self._recovery.ui_map.popup_rules,
+                method=clean_method,
+                button_text=clean_btn,
+            )
+            dialog_summary = redact_dialog_summary(live_dlg, ui_map=self._recovery.ui_map)
+            if not allowed:
+                return {
+                    "ok": False,
+                    "dismissed": False,
+                    "code": code,
+                    "hwnd": target_hwnd,
+                    "dialog": dialog_summary,
+                    "message": reason,
+                }
+
+            btn_arg = clean_btn if clean_method == "click_button" else None
+            dismissed_ok = bool(self._recovery._dismiss_dialog(live_dlg, btn_arg))
+            remaining = self._recovery._collect_dialogs(pid)
+            still_present = any(int(d.hwnd) == target_hwnd for d in remaining)
+            final_ok = dismissed_ok and not still_present
+            return {
+                "ok": final_ok,
+                "dismissed": final_ok,
+                "code": "OK" if final_ok else "E_DIALOG_DISMISS_FAILED",
+                "hwnd": target_hwnd,
+                "method": clean_method,
+                "button_text": btn_arg or "",
+                "dialog": dialog_summary,
+                "remaining_dialog_count": len(remaining),
+                "message": (
+                    f"已安全关闭非交易提示弹窗: {dialog_summary.get('title', '')}"
+                    if final_ok
+                    else f"尝试关闭弹窗失败，弹窗仍可见: {dialog_summary.get('title', '')}"
+                ),
+            }
+
+        return self._actor.execute(
+            UiPriority.RECOVERY,
+            "dismiss_non_trading_dialog_safe",
+            _op,
+            category="RECOVERY",
+            wait_timeout=min(2.0, self._lock_wait_timeout),
+            on_start=self._watchdog.mark_operation_start,
+            on_end=self._watchdog.mark_operation_end,
+            raise_bridge_error=False,
+        )
+
+    def inspect_wh6_environment(self) -> dict[str, Any]:
+        """Read-only inspection of local WH6 processes, windows, install paths, and phase."""
+        import ctypes
+
+        import psutil
+
+        from bridges.wh6.guard import _find_wh6_pids, inspect_wh6_account_connection
+        from bridges.wh6.launcher import discover_wh6_exe_paths
+
+        bound_pid = self.pid or self._recovery.pid
+        pids = _find_wh6_pids()
+        processes: list[dict[str, Any]] = []
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        for p in pids:
+            entry: dict[str, Any] = {
+                "pid": int(p),
+                "is_bound": bool(bound_pid is not None and int(p) == int(bound_pid)),
+                "alive": False,
+                "hung": False,
+                "exe_name": "",
+            }
+            try:
+                proc = psutil.Process(int(p))
+                entry["alive"] = bool(proc.is_running())
+                entry["exe_name"] = Path(proc.exe()).name
+                probe_p = inspect_wh6_account_connection(
+                    int(p),
+                    expected_account=self._resolve_expected_account(),
+                )
+                entry["simulation_verified"] = bool(probe_p.simulation_verified)
+                entry["account_logged_in"] = bool(probe_p.account_logged_in)
+                entry["account_window_open"] = bool(probe_p.account_window_open)
+                entry["account_window_minimized"] = bool(probe_p.account_window_minimized)
+                entry["login_dialog_open"] = bool(probe_p.login_dialog_open)
+                entry["wh6_version"] = probe_p.wh6_version or ""
+                if probe_p.main_hwnd:
+                    try:
+                        entry["hung"] = bool(user32.IsHungAppWindow(int(probe_p.main_hwnd)))
+                    except Exception:
+                        entry["hung"] = False
+            except Exception as exc:
+                entry["error"] = type(exc).__name__
+            processes.append(entry)
+
+        configured_exe = str(self.exe_path or "").strip()
+        discovered = [str(p) for p in discover_wh6_exe_paths()[:5]]
+        rec_state = self._recovery.state
+        return {
+            "ok": True,
+            "bound_pid": bound_pid,
+            "phase": rec_state.phase.value,
+            "process_count": len(processes),
+            "processes": processes,
+            "configured_exe_set": bool(configured_exe),
+            "configured_exe_exists": bool(configured_exe and Path(configured_exe).is_file()),
+            "discovered_exe_count": len(discovered),
+            "discovered_exe_names": [Path(p).name for p in discovered],
+            "blocking_dialogs": self.get_blocking_dialog_summaries(),
+        }
+
+    def reset_ui_focus_safe(self) -> dict[str, Any]:
+        """Restore WH6 account window focus and reset UI panel state via the single STA actor."""
+
+        def _op() -> dict[str, Any]:
+            pid = self.pid or self._recovery.pid
+            if pid is None:
+                return {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前未绑定 WH6 模拟进程"}
+            acct_hwnd = ensure_account_window(pid, open_if_missing=True, timeout=3.0)
+            self._last_pos_tab_restore_mono = 0.0
+            rec_action = str(self._recovery.recover_step() or "DONE")
+            return {
+                "ok": bool(acct_hwnd),
+                "pid": int(pid),
+                "account_hwnd": int(acct_hwnd or 0),
+                "recovery_action": rec_action,
+                "phase": self._recovery.state.phase.value,
+                "message": f"已复位 WH6 交易窗口焦点并执行恢复检查 ({rec_action})",
+            }
+
+        return self._actor.execute(
+            UiPriority.RECOVERY,
+            "reset_ui_focus_safe",
+            _op,
+            category="RECOVERY",
+            wait_timeout=min(5.0, max(2.0, self._lock_wait_timeout)),
+            on_start=self._watchdog.mark_operation_start,
+            on_end=self._watchdog.mark_operation_end,
+            raise_bridge_error=False,
+        )
+
+    def cleanup_hung_or_duplicate_processes(self) -> dict[str, Any]:
+        """Terminate ONLY hung or duplicate unbound mytrader_wh.exe processes safely."""
+        import ctypes
+
+        import psutil
+
+        from bridges.wh6.guard import _find_wh6_pids, inspect_wh6_account_connection
+
+        bound_pid = self.pid or self._recovery.pid
+        pids = _find_wh6_pids()
+        if not pids:
+            return {
+                "ok": True,
+                "terminated_pids": [],
+                "kept_pids": [],
+                "message": "当前未发现运行中的 WH6 进程",
+            }
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        inspected: list[dict[str, Any]] = []
+        for p in pids:
+            hung = False
+            sim_ok = False
+            create_time = 0.0
+            exe_name = ""
+            try:
+                proc = psutil.Process(int(p))
+                exe_name = Path(proc.exe()).name.lower()
+                create_time = float(proc.create_time())
+                probe_p = inspect_wh6_account_connection(
+                    int(p),
+                    expected_account=self._resolve_expected_account(),
+                )
+                sim_ok = bool(probe_p.simulation_verified)
+                if probe_p.main_hwnd:
+                    hung = bool(user32.IsHungAppWindow(int(probe_p.main_hwnd)))
+            except Exception:
+                pass
+            inspected.append(
+                {
+                    "pid": int(p),
+                    "exe_name": exe_name,
+                    "hung": hung,
+                    "sim_ok": sim_ok,
+                    "create_time": create_time,
+                }
+            )
+
+        to_kill: set[int] = set()
+        kept: list[int] = []
+        # 1. Always mark confirmed hung WH6 processes for termination
+        for item in inspected:
+            if item["exe_name"] == "mytrader_wh.exe" and item["hung"]:
+                to_kill.add(item["pid"])
+
+        # 2. If multiple WH6 processes exist, keep at most one healthy bound (or newest verified sim) process
+        remaining = [item for item in inspected if item["pid"] not in to_kill]
+        if len(remaining) > 1:
+            keeper: int | None = None
+            if bound_pid is not None and any(item["pid"] == int(bound_pid) for item in remaining):
+                keeper = int(bound_pid)
+            else:
+                sim_candidates = [item for item in remaining if item["sim_ok"]]
+                pool = sim_candidates or remaining
+                keeper = max(pool, key=lambda x: x["create_time"])["pid"]
+            for item in remaining:
+                if item["pid"] != keeper and item["exe_name"] == "mytrader_wh.exe":
+                    to_kill.add(item["pid"])
+
+        terminated: list[int] = []
+        for item in inspected:
+            pid_i = item["pid"]
+            if pid_i not in to_kill:
+                kept.append(pid_i)
+                continue
+            try:
+                proc = psutil.Process(pid_i)
+                if Path(proc.exe()).name.lower() != "mytrader_wh.exe":
+                    kept.append(pid_i)
+                    continue
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                terminated.append(pid_i)
+                if bound_pid is not None and pid_i == int(bound_pid):
+                    self._release_unbound_pid()
+            except Exception:
+                kept.append(pid_i)
+
+        return {
+            "ok": True,
+            "terminated_pids": terminated,
+            "kept_pids": kept,
+            "message": (
+                f"已清理异常/重复 WH6 进程 {terminated}，保留 {kept}"
+                if terminated
+                else f"未发现无响应或多余 WH6 进程（保留 {kept}）"
+            ),
+        }
 
     def run_serialized(self, fn, *args, timeout: float | None = None, **kwargs):
         """Execute any WH6 UI/Win32 operation through the single STA RPA actor."""

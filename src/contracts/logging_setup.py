@@ -19,9 +19,11 @@ _DEFAULT_BACKUP_COUNT = 5
 _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(access_token=)[^&\s\"']+"), r"\1***"),
     (re.compile(r"(sign=)[^&\s\"']+"), r"\1***"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{10,}", re.IGNORECASE), r"\1***"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "sk-***"),
     (
         re.compile(
-            r'(["\']?(?:password|passwd|pwd|secret|token|webhook|api_key)["\']?\s*[:=]\s*["\']?)([^"\'\s,;]+)',
+            r'(["\']?(?:password|passwd|pwd|secret|token|webhook|api_key|bundled_api_key)["\']?\s*[:=]\s*["\']?)([^"\'\s,;]+)',
             re.IGNORECASE,
         ),
         r"\1***",

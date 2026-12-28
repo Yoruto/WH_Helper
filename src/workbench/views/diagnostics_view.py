@@ -40,6 +40,9 @@ class DiagnosticsSectionView(QTabWidget):
     update_restart_requested = Signal()
     ai_save_requested = Signal(dict)
     ai_diagnose_requested = Signal()
+    ai_ask_requested = Signal(str, bool)
+    ai_rollback_requested = Signal()
+    ai_open_reports_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -179,7 +182,9 @@ class DiagnosticsSectionView(QTabWidget):
         self.ai_mode_combo.addItem("关闭（完全不启用，零网络请求）", "disabled")
         self.ai_mode_combo.addItem("仅诊断（仅手动点击分析故障）", "diagnose_only")
         self.ai_mode_combo.addItem("演练模式 Dry-Run（记录建议，不执行恢复/重启）", "dry_run")
-        self.ai_mode_combo.addItem("受控自愈 Active（仅白名单工具，允许兜底重启）", "active")
+        self.ai_mode_combo.addItem("受控自愈 Active Safe（仅基础恢复与兜底重启）", "active_safe")
+        self.ai_mode_combo.addItem("极致全自动 Active Full（闭环自愈 + 自动备份可回滚）", "active_full")
+        self.ai_mode_combo.addItem("兼容模式 Active（等同 Active Safe）", "active")
         ai_form.addRow("运行模式", self.ai_mode_combo)
         self.ai_base_url = QLineEdit()
         self.ai_base_url.setPlaceholderText("https://api.deepseek.com/v1")
@@ -198,8 +203,15 @@ class DiagnosticsSectionView(QTabWidget):
         self.ai_save_btn.clicked.connect(lambda _c=False: self.ai_save_requested.emit(self.ai_form_values()))
         self.ai_diagnose_btn = QPushButton("立即 AI 诊断当前状态")
         self.ai_diagnose_btn.clicked.connect(lambda _c=False: self.ai_diagnose_requested.emit())
+        self.ai_rollback_btn = QPushButton("一键回滚上次 AI 配置变更")
+        self.ai_rollback_btn.setEnabled(False)
+        self.ai_rollback_btn.clicked.connect(lambda _c=False: self.ai_rollback_requested.emit())
+        self.ai_open_reports_btn = QPushButton("打开改码诊断包目录")
+        self.ai_open_reports_btn.clicked.connect(lambda _c=False: self.ai_open_reports_requested.emit())
         ai_btn_row.addWidget(self.ai_save_btn)
         ai_btn_row.addWidget(self.ai_diagnose_btn)
+        ai_btn_row.addWidget(self.ai_rollback_btn)
+        ai_btn_row.addWidget(self.ai_open_reports_btn)
         ai_btn_row.addStretch(1)
         ai_card.addLayout(ai_btn_row)
 
@@ -209,12 +221,42 @@ class DiagnosticsSectionView(QTabWidget):
         self.ai_status_label.setWordWrap(True)
         ai_card.addWidget(self.ai_status_label)
 
+        self.ai_metrics_label = QLabel("今日配额：事件 0/30 · 调用 0/120 · 深度推理 0/20")
+        self.ai_metrics_label.setWordWrap(True)
+        ai_card.addWidget(self.ai_metrics_label)
+
+        ai_qa_row = QHBoxLayout()
+        self.ai_question_input = QLineEdit()
+        self.ai_question_input.setPlaceholderText(
+            "输入排障问题或指令（例如：为什么今天没开仓？ / 检查并修复行情与 WH6 连接）"
+        )
+        self.ai_question_input.returnPressed.connect(self._emit_ai_ask)
+        self.ai_deep_checkbox = QCheckBox("深度排查 (Reasoner)")
+        self.ai_ask_btn = QPushButton("发送提问")
+        self.ai_ask_btn.clicked.connect(self._emit_ai_ask)
+        ai_qa_row.addWidget(self.ai_question_input, 1)
+        ai_qa_row.addWidget(self.ai_deep_checkbox)
+        ai_qa_row.addWidget(self.ai_ask_btn)
+        ai_card.addLayout(ai_qa_row)
+
+        ai_quick_row = QHBoxLayout()
+        for label, prompt in (
+            ("为什么没开仓？", "请检查各监控合约状态、交易时段、最近拒单与 day_stop 原因，告诉我为什么没有开仓。"),
+            ("检查行情与终端", "请巡检 WH6 模拟终端进程/窗口/弹窗与 CTP 行情连通性，如有异常请按权限自动修复。"),
+            ("分析最近报错", "请查阅最近 workbench / ctp_worker / crash 日志，判断是否存在需要改代码的缺陷。"),
+        ):
+            chip = QPushButton(label)
+            chip.clicked.connect(lambda _c=False, p=prompt: self._emit_quick_prompt(p))
+            ai_quick_row.addWidget(chip)
+        ai_quick_row.addStretch(1)
+        ai_card.addLayout(ai_quick_row)
+
         self.ai_audit_view = QTextEdit()
         self.ai_audit_view.setReadOnly(True)
         self.ai_audit_view.setFont(QFont("Consolas", 9))
-        self.ai_audit_view.setPlaceholderText("AI 诊断结果与受控工具调用审计记录将显示在此处…")
+        self.ai_audit_view.setPlaceholderText("AI 诊断结论、交互排障回答与受控工具调用审计记录将显示在此处…")
         ai_card.addWidget(self.ai_audit_view, 1)
-        self.addTab(ai_page, "AI 运维(可选)")
+        self.addTab(ai_page, "AI 自治运维")
 
     def append_log_line(self, line: str) -> None:
         self.log_view.append(line)
@@ -291,10 +333,30 @@ class DiagnosticsSectionView(QTabWidget):
             else "输入 DeepSeek API Key（存入 Windows 凭据管理器）"
         )
 
+    def _emit_ai_ask(self) -> None:
+        text = self.ai_question_input.text().strip()
+        if not text:
+            return
+        self.ai_question_input.clear()
+        self.ai_ask_requested.emit(text, bool(self.ai_deep_checkbox.isChecked()))
+
+    def _emit_quick_prompt(self, prompt: str) -> None:
+        self.ai_ask_requested.emit(prompt, bool(self.ai_deep_checkbox.isChecked()))
+
     def set_ai_status(self, text: str, *, busy: bool = False) -> None:
         self.ai_status_label.setText(text)
         self.ai_diagnose_btn.setEnabled(not busy)
         self.ai_diagnose_btn.setText("正在诊断…" if busy else "立即 AI 诊断当前状态")
+        self.ai_ask_btn.setEnabled(not busy)
+        self.ai_ask_btn.setText("分析中…" if busy else "发送提问")
+
+    def render_ai_metrics(self, text: str) -> None:
+        self.ai_metrics_label.setText(text)
+
+    def set_ai_rollback_enabled(self, enabled: bool, *, tooltip: str = "") -> None:
+        self.ai_rollback_btn.setEnabled(bool(enabled))
+        if tooltip:
+            self.ai_rollback_btn.setToolTip(tooltip)
 
     def append_ai_audit_line(self, line: str) -> None:
         self.ai_audit_view.append(line)

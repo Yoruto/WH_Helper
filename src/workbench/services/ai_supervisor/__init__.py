@@ -5,11 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
+from workbench.services.ai_supervisor.backups import BackupError, BackupRecord, ConfigBackupManager
 from workbench.services.ai_supervisor.client import DeepSeekClient, LLMClientError, LLMResponse, LLMToolCall
 from workbench.services.ai_supervisor.config import (
     AI_VAULT_TARGET,
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
+    DEFAULT_REASONER_MODEL,
     VALID_AI_MODES,
     AISupervisorConfig,
     AISupervisorConfigError,
@@ -20,17 +22,41 @@ from workbench.services.ai_supervisor.guardrails import (
     GuardrailDecision,
     RemediationGuardrails,
 )
+from workbench.services.ai_supervisor.observers import (
+    append_popup_rule_suggestion,
+    inspect_config_files,
+    probe_ctp_endpoints,
+    read_sanitized_logs,
+    sanitize_observer_text,
+)
 from workbench.services.ai_supervisor.protocol import (
     ALLOWED_TOOL_NAMES,
+    FULL_AUTONOMY_TOOLS,
     MUTATING_TOOLS,
+    POPUP_TOOLS,
     READ_ONLY_TOOLS,
+    TRIAGE_DEGRADED,
+    TRIAGE_DIAGNOSED_ONLY,
+    TRIAGE_NEEDS_CODE_FIX,
+    TRIAGE_NEEDS_OPERATOR,
+    TRIAGE_SELF_HEALED,
+    VALID_TRIAGE_OUTCOMES,
     WHITELISTED_TOOL_SCHEMAS,
     NullSupervisor,
     RemediationHost,
     RemediationOutcome,
+    SupervisorEvent,
     SupervisorProtocol,
 )
-from workbench.services.ai_supervisor.supervisor import AISupervisor
+from workbench.services.ai_supervisor.remediators import (
+    cleanup_stale_local_artifacts_safe,
+    disable_invalid_or_expired_symbols_safe,
+    repair_wh6_exe_path_safe,
+    rollback_ai_config_change_safe,
+    switch_ctp_front_safe,
+)
+from workbench.services.ai_supervisor.reports import generate_code_fix_report
+from workbench.services.ai_supervisor.supervisor import AISupervisor, IncidentMemory
 
 
 def create_optional_supervisor(
@@ -62,22 +88,47 @@ __all__ = [
     "AISupervisorConfigStore",
     "AI_VAULT_TARGET",
     "ALLOWED_TOOL_NAMES",
+    "BackupError",
+    "BackupRecord",
+    "ConfigBackupManager",
     "DEFAULT_BASE_URL",
     "DEFAULT_MODEL",
+    "DEFAULT_REASONER_MODEL",
     "DeepSeekClient",
+    "FULL_AUTONOMY_TOOLS",
     "GuardrailDecision",
+    "IncidentMemory",
     "LLMClientError",
     "LLMResponse",
     "LLMToolCall",
     "MUTATING_TOOLS",
     "NON_RESTARTABLE_ERROR_CODES",
     "NullSupervisor",
+    "POPUP_TOOLS",
     "READ_ONLY_TOOLS",
     "RemediationGuardrails",
     "RemediationHost",
     "RemediationOutcome",
+    "SupervisorEvent",
     "SupervisorProtocol",
+    "TRIAGE_DEGRADED",
+    "TRIAGE_DIAGNOSED_ONLY",
+    "TRIAGE_NEEDS_CODE_FIX",
+    "TRIAGE_NEEDS_OPERATOR",
+    "TRIAGE_SELF_HEALED",
     "VALID_AI_MODES",
+    "VALID_TRIAGE_OUTCOMES",
     "WHITELISTED_TOOL_SCHEMAS",
+    "append_popup_rule_suggestion",
+    "cleanup_stale_local_artifacts_safe",
     "create_optional_supervisor",
+    "disable_invalid_or_expired_symbols_safe",
+    "generate_code_fix_report",
+    "inspect_config_files",
+    "probe_ctp_endpoints",
+    "read_sanitized_logs",
+    "repair_wh6_exe_path_safe",
+    "rollback_ai_config_change_safe",
+    "sanitize_observer_text",
+    "switch_ctp_front_safe",
 ]
