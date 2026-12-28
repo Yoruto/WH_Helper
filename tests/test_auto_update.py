@@ -338,7 +338,8 @@ class UpdateServiceTests(unittest.TestCase):
                 if "/releases?" in url:
                     rows = [
                         {"tag_name": "wh-helper-0.6.2.rc1"},  # filtered out on stable
-                        {"tag_name": "v0.6.1"},
+                        {"tag_name": "v9.9.9"},  # foreign tag (e.g. OnlineTrader) must be ignored
+                        {"tag_name": "wh-helper-0.6.1"},
                     ]
                     return _FakeHTTPResponse(json.dumps(rows).encode("utf-8"))
                 if "/packages?" in url:

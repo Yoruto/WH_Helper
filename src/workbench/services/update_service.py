@@ -481,11 +481,11 @@ class GitLabUpdateClient:
 
     @staticmethod
     def _extract_release_version(tag: str) -> str | None:
-        for prefix in ("wh-helper-", "v"):
-            if tag.startswith(prefix):
-                ver = tag.removeprefix(prefix)
-                if VERSION_RE.fullmatch(ver):
-                    return ver
+        prefix = "wh-helper-"
+        if tag.startswith(prefix):
+            ver = tag.removeprefix(prefix)
+            if VERSION_RE.fullmatch(ver):
+                return ver
         return None
 
     def metadata(self, version: str) -> UpdateCandidate:
