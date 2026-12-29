@@ -572,6 +572,7 @@ def run_once(
         wall_reads=eff_wall_reads,
         morning_open_price=frame.get("morning_open_price"),
         days_to_expiry=_resolve_days_to_expiry(frame, eff_spec, session.trading_day),
+        open_min_order_qty=int(state.get("learned_min_open_qty") or 0) or None,
     )
     reconcile_day = state.get("trading_day") or session.trading_day
     had_local_fills_before_sync = bool(
@@ -2857,6 +2858,65 @@ class MultiSymbolRunner:
                     if isinstance(warns, list):
                         warns.append(f"STATE_PERSIST_FAILED:{err_msg}")
         return events
+
+    def repair_state(
+        self,
+        *,
+        action: str,
+        contract_id: str = "",
+        snapshot: AccountSnapshot | None = None,
+        current_trading_day: str = "",
+        min_stuck_seconds: float = 60.0,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run one controlled single-writer state repair against a fresh complete snapshot."""
+        from strategy_core.state.repair import repair_in_memory_states
+
+        wall_dt = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+        effective_snapshot = snapshot
+        if effective_snapshot is None and str(action or "").strip().lower() != "restore_corrupted_state":
+            account, _acct_err = self._fetch_account_safe(
+                time.monotonic(),
+                force=True,
+                require_all_orders=True,
+                require_trades=False,
+            )
+            effective_snapshot = self._apply_positions_suspect_guard(account)
+
+        tday = str(current_trading_day or "").strip()
+        if not tday and self.symbols_by_contract:
+            first_cid = next(iter(self.symbols_by_contract))
+            try:
+                tday = resolve_session_window(first_cid, wall_dt, calendar=self.calendar).trading_day
+            except Exception:
+                tday = ""
+
+        res = repair_in_memory_states(
+            self.state_by_symbol,
+            action=action,
+            contract_id=contract_id,
+            snapshot=effective_snapshot,
+            configured_contracts=self.symbols_by_contract.keys(),
+            symbols_by_contract=self.symbols_by_contract,
+            current_trading_day=tday,
+            min_stuck_seconds=min_stuck_seconds,
+            now_ts=wall_dt.timestamp(),
+            reason=reason,
+        )
+        if res.get("ok") and res.get("mutated"):
+            try:
+                _save_state_with_short_retry(self.store, self.state_by_symbol, force=True)
+                for st in self.state_by_symbol.values():
+                    if isinstance(st, dict):
+                        st.pop("persist_error", None)
+                res["persisted"] = True
+            except Exception as exc:
+                res["ok"] = False
+                res["persisted"] = False
+                res["code"] = "E_STATE_PERSIST_FAILED"
+                res["message"] = f"状态修复写盘失败: {exc}"
+        return res
 
     def step(
         self,

@@ -569,8 +569,13 @@ def _ordinary_target(
             return {"reason": "STOP_TRIGGER_UNCHANGED"}
     elapsed_chase = (_clock(frame, market, "chase") - local_start).total_seconds()
     near_open = market["opening_session"] and 0 <= elapsed_chase <= float(settings["chase_window_minutes"]) * 60
+    # Floor chase cap at 1 tick (and at least 1.0 price unit) so large-tick contracts
+    # such as CZCE.CJ705 (tick_size=5) never hit a zero-tick CHASE_CAP_EXCEEDED dead zone.
+    tick_step = price_value(tick.get("tick_size")) or price_value(spec.get("tick_size")) or 1.0
     cap_distance = max(
-        1, round(opening * float(settings["chase_slip_ratio"] if near_open else settings["entry_slip_ratio"]))
+        1,
+        tick_step,
+        round(opening * float(settings["chase_slip_ratio"] if near_open else settings["entry_slip_ratio"])),
     )
     buy = direction == "LONG"
     opponent = price_value(tick.get("ask1" if buy else "bid1")) or 0.0

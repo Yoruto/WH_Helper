@@ -33,6 +33,53 @@ def find_account_window(pid: int) -> int | None:
     return candidates[0] if candidates else None
 
 
+def find_order_small_windows(pid: int) -> list[int]:
+    """Read-only lookup for visible '下单小窗口' (#32770) HWNDs belonging to `pid`."""
+    targets: list[int] = []
+
+    def _enum_cb(hwnd: int, _: Any) -> None:
+        try:
+            if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+                return
+            if not win32gui.IsWindowVisible(hwnd):
+                return
+            if win32gui.GetClassName(hwnd) != "#32770":
+                return
+            text = read_window_text(hwnd).strip()
+            if text == "下单小窗口" or "下单小窗口" in text:
+                targets.append(hwnd)
+        except win32gui.error:
+            pass
+
+    try:
+        win32gui.EnumWindows(_enum_cb, None)
+    except win32gui.error:
+        return []
+    return targets
+
+
+def close_order_small_windows(pid: int, *, wait_timeout: float = 0.6) -> int:
+    """Close any stray '下单小窗口' (#32770) belonging to `pid` via WM_CLOSE."""
+    targets = find_order_small_windows(pid)
+    if not targets:
+        return 0
+
+    closed = 0
+    for hwnd in targets:
+        try:
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            closed += 1
+        except win32gui.error:
+            pass
+    if closed and wait_timeout > 0:
+        deadline = time.monotonic() + float(wait_timeout)
+        while time.monotonic() < deadline:
+            if all(not win32gui.IsWindow(h) or not win32gui.IsWindowVisible(h) for h in targets):
+                break
+            time.sleep(0.05)
+    return closed
+
+
 def restore_and_focus(hwnd: int) -> None:
     """Restore if minimized and bring the verified window to foreground safely (hang-resistant)."""
     safe_show_window_restore(hwnd)
@@ -60,6 +107,13 @@ def restore_and_focus(hwnd: int) -> None:
             flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
             win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
             win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+            win32gui.SetForegroundWindow(hwnd)
+        if win32gui.GetForegroundWindow() != hwnd:
+            # Windows Foreground Lock fallback: pulse Alt key once so SetForegroundWindow is permitted.
+            scan_alt = win32api.MapVirtualKey(win32con.VK_MENU, 0)
+            win32api.keybd_event(win32con.VK_MENU, scan_alt, 0, 0)
+            win32api.keybd_event(win32con.VK_MENU, scan_alt, win32con.KEYEVENTF_KEYUP, 0)
+            win32gui.BringWindowToTop(hwnd)
             win32gui.SetForegroundWindow(hwnd)
     except win32gui.error:
         pass
@@ -97,6 +151,7 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
         raise WH6SafetyError(f"WH6 模拟进程 {info.pid} 未打开“账户大窗口”")
 
     deadline = time.monotonic() + max(0.5, float(timeout))
+    close_order_small_windows(info.pid, wait_timeout=0.5)
     restore_and_focus(info.main_hwnd)
     # Wait briefly for WH6 to finish auto-opening/restoring its owned account dialog
     # (e.g. immediately after login or un-minimize) so we do not send a toggle Ctrl+~
@@ -108,14 +163,21 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
             return hwnd
         time.sleep(0.1)
 
-    max_attempts = 2
-    retry_wait = min(1.8, max(0.6, float(timeout) * 0.45))
+    max_attempts = 3
+    retry_wait = min(1.5, max(0.6, float(timeout) * 0.4))
     for attempt in range(max_attempts):
         if time.monotonic() >= deadline:
             break
         if attempt > 0:
+            close_order_small_windows(info.pid, wait_timeout=0.3)
             restore_and_focus(info.main_hwnd)
             time.sleep(0.15)
+            # Clear any sub-control focus trap before retrying Ctrl+~
+            scan_esc = win32api.MapVirtualKey(win32con.VK_ESCAPE, 0)
+            win32api.keybd_event(win32con.VK_ESCAPE, scan_esc, 0, 0)
+            time.sleep(0.04)
+            win32api.keybd_event(win32con.VK_ESCAPE, scan_esc, win32con.KEYEVENTF_KEYUP, 0)
+            time.sleep(0.1)
             hwnd = find_account_window(info.pid)
             if hwnd is not None:
                 return hwnd

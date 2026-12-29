@@ -29,6 +29,11 @@ from strategy_core.state.reconcile import (
     record_fill_from_order,
     reconcile_symbol_state,
 )
+from strategy_core.state.repair import (
+    VALID_STATE_REPAIR_ACTIONS,
+    repair_in_memory_states,
+    repair_persisted_state,
+)
 from strategy_core.state.startup_inference import (
     apply_startup_trade_inference,
     summarize_today_trades,
@@ -49,6 +54,7 @@ __all__ = [
     "StateStore",
     "StateStoreError",
     "UNTRACKED_ADOPT_QUOTE_WAIT_SECONDS",
+    "VALID_STATE_REPAIR_ACTIONS",
     "apply_order_fill_to_state",
     "apply_startup_trade_inference",
     "collect_deduplicated_close_reservations",
@@ -72,6 +78,8 @@ __all__ = [
     "record_fill_from_order",
     "record_verified_new_open_evidence",
     "register_close_child_order",
+    "repair_in_memory_states",
+    "repair_persisted_state",
     "rollback_unsubmitted_close_child",
     "summarize_today_trades",
 ]

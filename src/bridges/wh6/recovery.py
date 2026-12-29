@@ -23,7 +23,12 @@ from bridges.wh6.ui_tree import (
     execute_ui_transition,
     load_ui_map,
 )
-from bridges.wh6.window import ensure_account_window, find_account_window
+from bridges.wh6.window import (
+    close_order_small_windows,
+    ensure_account_window,
+    find_account_window,
+    find_order_small_windows,
+)
 from contracts import BridgeError
 
 _BEIJING = timezone(timedelta(hours=8))
@@ -283,6 +288,8 @@ class WH6RecoveryManager:
         dismiss_fn: Callable[[DialogObservation, str | None], bool] = dismiss_dialog,
         ensure_account_fn: Callable[..., int] = ensure_account_window,
         find_account_fn: Callable[[int], int | None] = find_account_window,
+        find_stray_order_windows_fn: Callable[[int], list[int]] = find_order_small_windows,
+        close_stray_order_windows_fn: Callable[..., int] = close_order_small_windows,
         transition_fn: Callable[..., None] = execute_ui_transition,
         now_fn: Callable[[], datetime] = lambda: datetime.now(_BEIJING),
         on_process_rebound: Callable[[Any], None] | None = None,
@@ -302,6 +309,8 @@ class WH6RecoveryManager:
         self._collect_windows = collect_windows_fn
         self._ensure_account = ensure_account_fn
         self._find_account = find_account_fn
+        self._find_stray_fn = find_stray_order_windows_fn
+        self._close_stray_fn = close_stray_order_windows_fn
         self._transition = transition_fn
         self._now = now_fn
         self._on_process_rebound = on_process_rebound
@@ -321,6 +330,29 @@ class WH6RecoveryManager:
         self.state.reconcile_required = False
         self.state.in_flight_uncertain = False
         self.state.transition(TerminalPhase.READY, clear_launch_exhausted=False)
+
+    def has_stray_order_windows(self, pid: int | None = None) -> bool:
+        """Read-only check for leftover '下单小窗口' windows (safe for watchdog probe outside UI actor)."""
+        target_pid = pid if pid is not None else self.pid
+        if target_pid is None:
+            return False
+        try:
+            return bool(self._find_stray_fn(int(target_pid)))
+        except Exception:
+            return False
+
+    def close_stray_order_windows(self, pid: int | None = None) -> int:
+        """Close leftover '下单小窗口' via WM_CLOSE (must be invoked serialized inside recover_step)."""
+        target_pid = pid if pid is not None else self.pid
+        if target_pid is None:
+            return 0
+        try:
+            closed = int(self._close_stray_fn(int(target_pid)) or 0)
+        except Exception:
+            return 0
+        if closed > 0:
+            self.state.record_alert("已自动关闭残留的「下单小窗口」")
+        return closed
 
     def clear_auth_blocker(self) -> None:
         """Clear manual authentication/account blocker once terminal state is verified valid."""
@@ -574,6 +606,15 @@ class WH6RecoveryManager:
                     alert=f"WH6 自动重连发生异常，将按退避策略继续重试: {launch_exc}",
                 )
 
+        # Process verified: close any stray '下单小窗口' (e.g. left over from Alt+1 login fallback)
+        # before sweeping popups and verifying the standard '账户大窗口'.
+        stray_closed = self.close_stray_order_windows(proc.pid)
+        if stray_closed > 0 and self._find_account(proc.pid) is None:
+            try:
+                self._ensure_account(proc.pid, open_if_missing=True)
+            except (BridgeError, WH6SafetyError):
+                pass
+
         # Process verified: sweep popups via L1 PopupGuard
         dialogs = self._collect_dialogs(proc.pid)
         if dialogs:
@@ -658,20 +699,22 @@ class WH6RecoveryManager:
                     return "ALERT_LOGGED"
                 if dec.category == PopupCategory.EXPECTED_CONFIRM and dec.action == "BLOCK_AND_ALERT":
                     summary = redact_dialog_summary(dlg)
-                    self.state.healthy = False
-                    self.state.auto_recovering = True
-                    self.state.last_error = f"非预期交易确认弹窗阻塞: {summary}"
-                    self.state.last_action = "UNEXPECTED_CONFIRM_OBSERVED"
-                    self.state.record_alert(f"观察到非预期交易确认弹窗，已拦截并等待处理: {summary}")
+                    self.state.transition(
+                        TerminalPhase.DEGRADED_POPUP,
+                        action="UNEXPECTED_CONFIRM_OBSERVED",
+                        error=f"非预期交易确认弹窗阻塞: {summary}",
+                        alert=f"观察到非预期交易确认弹窗，已拦截并等待处理: {summary}",
+                    )
                     return "ALERT_LOGGED"
                 if dec.category == PopupCategory.UNKNOWN:
                     summary = redact_dialog_summary(dlg)
-                    self.state.healthy = False
                     self.state.retry_count += 1
-                    self.state.auto_recovering = True
-                    self.state.last_error = f"未知弹窗阻塞: {summary}"
-                    self.state.last_action = "UNKNOWN_POPUP_OBSERVED"
-                    self.state.record_alert(f"观察到未知弹窗，继续监控恢复: {summary}")
+                    self.state.transition(
+                        TerminalPhase.DEGRADED_POPUP,
+                        action="UNKNOWN_POPUP_OBSERVED",
+                        error=f"未知弹窗阻塞: {summary}",
+                        alert=f"观察到未知弹窗，继续监控恢复: {summary}",
+                    )
                     return "UNKNOWN_POPUP"
 
         needs_account_verify = (
@@ -680,9 +723,11 @@ class WH6RecoveryManager:
             or self.state.auto_recovering
             or self.state.read_degraded
             or self.state.launch_exhausted
+            or self.state.phase == TerminalPhase.DEGRADED_POPUP
             or self.state.last_action
             in {
                 "UNKNOWN_POPUP_OBSERVED",
+                "UNEXPECTED_CONFIRM_OBSERVED",
                 "RELAUNCH_FAILED",
                 "DISCONNECT_RETRY_SCHEDULED",
                 "REBOUND_AWAITING_SNAPSHOT",
@@ -750,6 +795,7 @@ class WH6RecoveryManager:
             in {
                 "NONE",
                 "UNKNOWN_POPUP_OBSERVED",
+                "UNEXPECTED_CONFIRM_OBSERVED",
                 "RELAUNCH_FAILED",
                 "DISCONNECT_RETRY_SCHEDULED",
                 "COOLDOWN",

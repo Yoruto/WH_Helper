@@ -56,7 +56,17 @@ from workbench.services.ai_supervisor.remediators import (
     switch_ctp_front_safe,
 )
 from workbench.services.ai_supervisor.reports import generate_code_fix_report
-from workbench.services.ai_supervisor.supervisor import AISupervisor, IncidentMemory
+from workbench.services.ai_supervisor.runbook import (
+    VALID_RUNBOOK_TOPICS,
+    build_dynamic_sop_card,
+    lookup_error_codes,
+    lookup_troubleshooting_guide,
+)
+from workbench.services.ai_supervisor.supervisor import (
+    AISupervisor,
+    IncidentMemory,
+    is_china_futures_trading_time_beijing,
+)
 
 
 def create_optional_supervisor(
@@ -65,17 +75,22 @@ def create_optional_supervisor(
     host: RemediationHost,
     config: AISupervisorConfig | None = None,
     on_audit: Callable[[str], None] | None = None,
+    trading_time_fn: Callable[[], bool] | None = None,
 ) -> SupervisorProtocol:
     """Safely build an AISupervisor or fall back to NullSupervisor on disabled/error states."""
     try:
         resolved = config or AISupervisorConfigStore(Path(local_dir) / "ai_supervisor.json").load()
         if not resolved.enabled:
             return NullSupervisor()
+        resolved_trading_fn = (
+            trading_time_fn or getattr(host, "is_trading_time", None) or is_china_futures_trading_time_beijing
+        )
         return AISupervisor(
             config=resolved,
             host=host,
             local_dir=Path(local_dir),
             on_audit=on_audit,
+            trading_time_fn=resolved_trading_fn,
         )
     except Exception:
         return NullSupervisor()
@@ -117,14 +132,19 @@ __all__ = [
     "TRIAGE_NEEDS_OPERATOR",
     "TRIAGE_SELF_HEALED",
     "VALID_AI_MODES",
+    "VALID_RUNBOOK_TOPICS",
     "VALID_TRIAGE_OUTCOMES",
     "WHITELISTED_TOOL_SCHEMAS",
     "append_popup_rule_suggestion",
+    "build_dynamic_sop_card",
     "cleanup_stale_local_artifacts_safe",
     "create_optional_supervisor",
     "disable_invalid_or_expired_symbols_safe",
     "generate_code_fix_report",
     "inspect_config_files",
+    "is_china_futures_trading_time_beijing",
+    "lookup_error_codes",
+    "lookup_troubleshooting_guide",
     "probe_ctp_endpoints",
     "read_sanitized_logs",
     "repair_wh6_exe_path_safe",

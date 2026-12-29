@@ -30,26 +30,28 @@ class M2PopupSafetyGuardTests(unittest.TestCase):
     def setUp(self) -> None:
         self.ui_map = load_ui_map()
 
-    def test_benign_notice_allows_safe_button_and_blocks_confirm_buttons(self) -> None:
+    def test_benign_notice_allows_confirm_or_close_and_blocks_trading_buttons(self) -> None:
         dlg = DialogObservation(
             hwnd=12345,
             title="版本升级提示",
             class_name="#32770",
-            body_texts=("检测到新版客户端 V6.9，是否现在升级？",),
-            buttons={"立即更新": 1001, "稍后": 1002, "确定": 1003},
+            body_texts=("检测到新版客户端 V6.9，强制升级后继续运行，是否现在升级？",),
+            buttons={"立即更新": 1001, "稍后": 1002, "确定": 1003, "买入": 1004},
             is_modal_blocking=True,
         )
-        ok, code, _ = evaluate_safe_non_trading_dismiss(
-            dlg,
-            rules=self.ui_map.popup_rules,
-            method="click_button",
-            button_text="稍后",
-        )
-        self.assertTrue(ok)
-        self.assertEqual(code, "OK")
+        # Non-trading/non-risk/non-auth dialogs (including forced upgrades) allow AI to choose confirm or close.
+        for allowed_btn in ("稍后", "确定", "立即更新"):
+            ok, code, _ = evaluate_safe_non_trading_dismiss(
+                dlg,
+                rules=self.ui_map.popup_rules,
+                method="click_button",
+                button_text=allowed_btn,
+            )
+            self.assertTrue(ok, f"{allowed_btn} should be allowed on non-trading dialog")
+            self.assertEqual(code, "OK")
 
-        # Confirming buttons are strictly forbidden even on benign popups
-        for forbidden_btn in ("确定", "立即更新", "是", "买入"):
+        # Trading/auth action buttons and non-existent buttons remain strictly forbidden.
+        for forbidden_btn in ("买入", "平仓", "不存在的按钮"):
             ok_bad, code_bad, _ = evaluate_safe_non_trading_dismiss(
                 dlg,
                 rules=self.ui_map.popup_rules,
@@ -95,7 +97,12 @@ class M2PopupSafetyGuardTests(unittest.TestCase):
             ),
         ]
         for dlg in dangerous_cases:
-            for method, btn in (("click_button", "取消"), ("click_button", "关闭"), ("wm_close", None)):
+            for method, btn in (
+                ("click_button", "确定"),
+                ("click_button", "取消"),
+                ("click_button", "关闭"),
+                ("wm_close", None),
+            ):
                 ok, code, _ = evaluate_safe_non_trading_dismiss(
                     dlg,
                     rules=self.ui_map.popup_rules,
@@ -343,7 +350,7 @@ class M2SupervisorEndToEndPopupTests(unittest.TestCase):
             self.assertEqual(out_safe.actions[0]["result"]["code"], "E_REQUIRES_FULL_AUTONOMY")
             self.assertTrue(host_safe.popup_open)
 
-            # 2) active_full blocks "确定", then allows "我知道了", resolves health, and writes rule draft
+            # 2) active_full blocks trading action button "买入", then allows "我知道了", resolves health, and writes rule draft
             host_full = _PopupHost()
             cfg_full = AISupervisorConfig.parse(mode="active_full", api_key="sk-full1234567890abcdef")
             sup_full = AISupervisor(
@@ -353,12 +360,12 @@ class M2SupervisorEndToEndPopupTests(unittest.TestCase):
                 client=_Client(
                     [
                         LLMResponse(
-                            content="先尝试不安全按钮，再使用安全按钮",
+                            content="先尝试不安全交易按钮，再使用合适按钮",
                             tool_calls=(
                                 LLMToolCall(
                                     "c_bad",
                                     "dismiss_non_trading_dialog",
-                                    {"hwnd": 9001, "method": "click_button", "button_text": "确定", "reason": "bad"},
+                                    {"hwnd": 9001, "method": "click_button", "button_text": "买入", "reason": "bad"},
                                 ),
                                 LLMToolCall(
                                     "c_ok",

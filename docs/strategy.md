@@ -55,6 +55,12 @@
   - 所有未实际出手的临时拦截（包括 `CHASE_CAP_EXCEEDED` 超出追价上限、`ENTRY_THROTTLED` 1 秒同向节流、`HYSTERESIS_NOT_READY`、`NO_CHASE_AFTER_ACT`、`STOP_COOLDOWN`、`QUOTE_NEAR_LIMIT`、`INSUFFICIENT_MARGIN` 等）**不再消耗当前 1 分钟 K 线**。因此只要价格在同一分钟内回到未超追价上限的合法开仓区间且满足其余过滤，立即允许下单。
 - **策略主动超时撤单不计入拒单冷却/熔断**：
   - 对策略主动发起撤单（`cancel_status` 已进入发送边界）后异步对账确认 0 成交 `CANCELED` 的开仓委托，与同步撤单保持一致，不触发 `record_open_reject`（30s 指数退避与 5 次当日熔断）；交易所拒单/废单（`REJECTED`）及非主动外部撤单仍严格计入拒单冷却与熔断。
+- **交易所最小开仓手数保底与运行时自动学习（`MIN_OPEN_VOLUME` / `learned_min_open_qty`）**：
+  - [instruments.py](../src/contracts/instruments.py) 中 `MIN_OPEN_VOLUME` 维护已核实的最小开仓手数（目前包含 `GFEX.ps: 5`、`GFEX.lc: 2`）；配置诊断会提示低于下限的固定手数，`transition.py` 在资金与 `max_volume` 允许时自动抬升至最小开仓手数。
+  - 若遇到未预置或交易所动态上调的合约（开仓被交易所/WH6 拒单且提示“委托数量超过允许委托下限”/“最小开仓”等），运行时自动解析显式手数或每次 `+1` 步进学习 `learned_min_open_qty`（盲步进严格封顶 `10` 手，且仍受 `max_volume` 与可用保证金约束），次日换日自动清空以适应交易所回调下限。
+- **开盘追价上限至少保留 1 个最小变动价位（`cap_distance`）**：
+  - `ordinary_entry` 计算 `cap_distance` 时改为 `max(1, tick_size, round(open_offset × ratio))`（`tick_size` 优先取行情 `tick.tick_size`，缺失时回退合约 `spec.tick_size`，再缺省 `1.0`）；
+  - 避免大跳价品种（如红枣 `CZCE.CJ705`，`tick_size=5`、`open_offset=66`、`entry_slip_ratio=0.03` 时原算得 `2 < 5`）出现 `[4947, 4949]` 无合法报价档位的 `CHASE_CAP_EXCEEDED` 死区，同时保持 `< 1` 跳价品种原有 `max(1, ...)` 下限不收缩。
 - **开盘首分钟跳空日停改为同侧方向性突破并当帧阻断（`FIRST_MINUTE_JUMP_DAY_STOP`）**：
   - 仅在 `opening_session=True` 且处于首分钟观察窗口（`0 <= seconds <= first_minute_observation_seconds`、未锁入贴线滞回）时评估；
   - 跳空判定改为严格的**同侧方向性超额突破**：做多侧 `last >= LONG + profit_offset × open_jump_block_ratio` 或做空侧 `last <= SHORT - profit_offset × open_jump_block_ratio`（修复旧基线 `abs(last - line)` 导致平开未突破或远离反侧线即全天误杀的问题）；

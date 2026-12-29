@@ -343,8 +343,48 @@ def _dec_equal(a: Any, b: Any) -> bool:
 MIN_OPEN_VOLUME: MappingProxyType[str, int] = MappingProxyType(
     {
         "GFEX.ps": 5,
+        # Verified per GFEX announcement [2026] No. 53 (effective 2026-09-22):
+        # LC2610-LC2709 minimum opening order volume is 2 lots (close remains 1).
+        "GFEX.lc": 2,
     }
 )
+
+_MIN_OPEN_REJECT_KEYWORDS: tuple[str, ...] = (
+    "委托数量超过允许委托下限",
+    "最小开仓",
+    "最低开仓",
+    "最小委托数量",
+    "最小下单",
+    "低于最小",
+    "小于最小",
+    "超过允许委托下限",
+)
+_MIN_OPEN_EXPLICIT_QTY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:最小|最低)(?:开仓|下单|委托)(?:下单)?(?:数量|手数)\D{0,6}(\d+)"),
+    re.compile(r"不得(?:小于|低于)\s*(\d+)\s*手"),
+    re.compile(r"允许委托下限\D{0,4}(\d+)"),
+)
+
+
+def parse_min_open_volume_reject(reason: str | None) -> tuple[bool, int | None]:
+    """Classify a broker reject message as a minimum-opening-volume rejection.
+
+    Returns ``(is_min_open_reject, explicit_min_lots)`` where ``explicit_min_lots``
+    is extracted only when the reject text states an explicit integer >= 2.
+    """
+    text = str(reason or "").strip()
+    if not text:
+        return False, None
+    for pattern in _MIN_OPEN_EXPLICIT_QTY_PATTERNS:
+        match = pattern.search(text)
+        if match is not None:
+            qty = int(match.group(1))
+            if qty >= 2:
+                return True, qty
+            return True, None
+    if any(keyword in text for keyword in _MIN_OPEN_REJECT_KEYWORDS):
+        return True, None
+    return False, None
 
 
 def get_min_open_volume(contract_id: str | None) -> int:

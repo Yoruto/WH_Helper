@@ -47,6 +47,7 @@ from strategy_core.state.close_plan import (
 )
 from strategy_core.state.reconcile import (
     is_positions_complete,
+    maybe_learn_min_open_volume,
     position_actual_qty,
     record_open_reject,
 )
@@ -501,7 +502,18 @@ def _record_order_outcome(
         and intent.offset == "OPEN"
         and err_code not in _SKIP_OPEN_REJECT_ERROR_CODES
     ):
-        record_open_reject(state)
+        reject_text = f"{res.reason or ''} {raw.get('reconciled_status') or ''}".strip()
+        learned_min = (
+            maybe_learn_min_open_volume(
+                state,
+                attempted_qty=intent.quantity,
+                reason=reject_text,
+            )
+            if res.status == OrderStatus.REJECTED
+            else None
+        )
+        if learned_min is None:
+            record_open_reject(state)
 
 
 def _save_state_with_short_retry(

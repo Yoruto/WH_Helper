@@ -28,7 +28,7 @@
 
 以下边界由本地代码层（`src/workbench/services/ai_supervisor/guardrails.py` 与 `src/bridges/wh6/`）物理锁死，任何 Prompt 或模型输出均无法突破：
 
-1. **物理缺席（永不开放工具）**：下单、撤单、改单、修改策略核心规则/参数、直接改写或删除 `.local/wh6-bridge/state.json` 跳过 `UNKNOWN`、接入实盘、绕过验证码/服务端认证。
+1. **物理缺席（永不开放工具）**：下单、撤单、改单、修改策略核心规则/参数、绕过单写者直接覆写 `.local/wh6-bridge/state.json` 跳过已绑定真实委托号的 `UNKNOWN` 挂单、接入实盘、绕过验证码/服务端认证。
 2. **全局优先级仲裁**：`自动更新安装/重启` > `用户主动停止/关闭` > `交易发送边界 (WRITE_SEND)` > `确定性恢复` > `AI 自治运维`。
 3. **单终端串行铁律**：所有触碰 WH6 窗口/弹窗/UI 的操作必须经由 `WH6Bridge` 单线程 STA `rpa_actor` 串行排队。
 4. **模块分层与零阻塞**：
@@ -38,7 +38,10 @@
 5. **变更可回滚与隐私脱敏**：自动修改任何配置文件前强制写入 `.local/ai_backups/<timestamp>/`；发往 DeepSeek 的一切上下文、本地审计日志与诊断包均强制脱敏。
 
 > [!WARNING]
-> **契约修订声明（实施 M2 时同步更新）**：[docs/v0.1/bridge-recovery.md](../v0.1/bridge-recovery.md) §6 中“未知弹窗…不接入 AI 自动操作”将在 v0.7 修订为：仅允许 AI 在本地双重硬护栏（非交易/风控/认证黑名单词校验 + 非确认按钮白名单 + `hwnd` 实时重读校验）通过后关闭未知非交易提示弹窗；交易确认弹窗、重要告警弹窗、验证码及认证弹窗继续严禁 AI 点击。
+> **契约修订声明（v0.7 夜间自治增强）**：
+> - [docs/v0.1/bridge-recovery.md](../v0.1/bridge-recovery.md) §6 修订为：交易、风控、认证三类弹窗继续由本地双重硬护栏（黑名单词校验 + 交易按钮拦截 + `hwnd` 实时重读校验）100% 物理拦截；其余未知弹窗（含提示、公告、断线重连、强制版本升级弹窗）在 `active_full` 模式下允许 AI 解析后以“保证程序持续正常运行”为目标自主选择确认或关闭按钮（或 `WM_CLOSE`），并在 `DEGRADED_POPUP` 出现时秒级实时唤醒 AI。
+> - 策略状态修复仅允许在 `active_full` 模式下通过受控工具 `repair_strategy_state` 经由 `strategy_core` 单写者通道执行（改前强制写入 `.local/ai_backups/` 备份 + 强制核验新鲜完整 WH6 账户快照，严禁跳过已绑定真实 `order_id` 的活动挂单或清除当日真实风控）。
+> - `AISupervisorConfig` 默认启用 `non_trading_silent=True`（与 WH6 Watchdog 一致，覆盖日盘与夜盘 `20:50–02:35`，非交易时段自动巡检与自动事件静默免打扰，人工交互诊断不受影响）。
 
 ---
 
@@ -81,7 +84,7 @@ flowchart TD
 
 ## 4. 白名单工具箱（5 大域 · 24 个工具）
 
-### 域 A：深度只读观察（7 个）
+### 域 A：深度只读观察与快速定位手册（8 个）
 1. `get_runtime_health`：增强版健康快照（含 `TerminalPhase`、各合约状态分布、磁盘剩余空间、系统时钟偏移、最近关键事件）。
 2. `get_recent_logs`：按来源（`workbench` / `ctp_worker` / `crash` / `ai_remediation`）、关键字、级别截取脱敏日志。
 3. `get_blocking_dialogs`：返回所有可见 WH6 弹窗脱敏元数据（`hwnd`、类名、标题、完整正文、按钮文字列表、是否模态、当前 `PopupGuard` 分类）。
@@ -89,12 +92,13 @@ flowchart TD
 5. `inspect_strategy_and_symbols`：只读查看各合约启用状态、到期日校验（复用 `contracts/instruments.py`）、交易时段、最近拒单/未开仓原因、`pending_order` 时长。
 6. `probe_ctp_connectivity`：只读检测主前置与 `ctp_front_fallbacks` TCP 连通性/延迟、最近 Tick 时间、ASCII flow 目录读写状态。
 7. `inspect_config_health`：检查 `runtime.json` / `symbols.json` / `trade.json` 结构与路径合法性、凭据存在性（绝不输出明文）。
+8. `lookup_troubleshooting_guide(topic, error_code, keyword)`：按需查阅内置排障手册（`popup`/`ctp`/`wh6_ui`/`state`/`config`/`crash`/`modules`）与动态复用的 `workbench/error_catalog.py` 全量错误码字典；同时每轮诊断会自动按故障类型注入精炼动态 SOP 卡片与当前错误码速查。
 
 ### 域 B：未知非交易弹窗安全处置（1 个）
 8. `dismiss_non_trading_dialog(hwnd, method, button_text, reason, suggested_rule)`：
    - 经 STA `rpa_actor` 串行执行，点击前按 `hwnd` **实时重读**标题、正文与进程 PID（防 TOCTOU 竞态）；
-   - 标题或正文含任何交易/风控/认证黑名单词（`下单|平仓|撤单|改单|委托|成交|手数|开仓|卖开|买开|资金不足|保证金|强平|异地登录|验证码|密码|账号|实盘|登录失效`）→ **硬拒绝**；
-   - `button_text` 必须在非确认安全按钮白名单内（`关闭|取消|否|稍后|暂不|以后再说|跳过|我知道了|知道了|不再提醒`），严禁点击 `确定`/`是`/`立即更新`；无安全按钮且确认为非交易公告框时仅允许 `WM_CLOSE`；
+   - 标题或正文含任何交易/风控/认证黑名单词（`下单|平仓|撤单|改单|委托|成交|手数|开仓|卖开|买开|资金不足|保证金|强平|异地登录|验证码|密码|账号|实盘|登录失效`）或按钮含交易/认证动作词（`买入|卖出|平仓|撤单|下单|登录|验证`）→ **硬拒绝**；
+   - 除交易/风控/认证外的其余未知弹窗（包括提示、公告、断线重连、强制版本升级等），允许 AI 以“保证程序持续正常运行”为目标自主选择弹窗上可见的确认或关闭按钮（或 `WM_CLOSE`）；
    - 关闭后校验 `hwnd` 消失，并将脱敏样本与 `PopupRule` 草案追加至 `.local/ai_popup_suggestions.jsonl`。
 
 ### 域 C：环境、进程与行情深度自愈（9 个）
@@ -108,11 +112,12 @@ flowchart TD
 16. `cleanup_hung_or_duplicate_wh6`（L2，仅终止经 Win32 核验无响应或非绑定多余模拟终端进程）
 17. `restart_wh6_terminal(reason)`（L2，同步等待登录与快照就绪结果）
 
-### 域 D：配置、合约与本地卫生全自动自修（4 个，强制备份可回滚）
+### 域 D：配置、状态、合约与本地卫生全自动自修（5 个，强制备份可回滚）
 18. `repair_wh6_exe_path(detected_path)`：核验本机 `mytrader_wh.exe` 合法性后备份并修复 `runtime.json`。
 19. `disable_invalid_or_expired_symbols(contracts, reason)`：**仅允许**禁用经 `contracts/instruments.py` 确定性校验判定为“已过期 / 代码非法 / 重复”的合约（严禁模型凭主观禁用正常有效合约），备份 `symbols.json` 后热重载。
-20. `cleanup_stale_local_artifacts`：仅清理超期诊断包与过期临时文件，物理排除 `state.json`、凭据与活动日志。
-21. `rollback_last_ai_config_change(backup_id)`：原子回滚 AI 最近一次文件修改并热重载。
+20. `repair_strategy_state(action, contract_id, reason)`：极端故障下经由 `strategy_core` 单写者通道受控修复策略状态（支持 `restore_corrupted_state` / `archive_stuck_pending_order` / `resync_symbol_from_snapshot` / `prune_orphan_or_stale_state`），执行前自动备份 `state.json` 并强制核验新鲜完整 WH6 账户快照，严禁跳过已绑定真实 `order_id` 的活动挂单或清除当日真实风控。
+21. `cleanup_stale_local_artifacts`：仅清理超期诊断包与过期临时文件，物理排除 `state.json`、凭据与活动日志。
+22. `rollback_last_ai_config_change(backup_id)`：原子回滚 AI 最近一次配置修改并热重载。
 
 ### 域 E：兜底、代码缺陷工单与人工协同（3 个）
 22. `request_workbench_restart(reason)` / `request_workbench_shutdown(reason)`（保留退出码 `37`/`38` 与熔断；**运行态故障重启安全自动续跑**：仅当重启前策略处于用户已授权运行中时，签发 120s 一次性 `.local/recovery_resume_token.json`，支持受控绿色包 `bootstrap_updater.py` 及独立启动入口 `scripts/run_wh6_workbench.py` 自动拉起，重启后核验模拟终端并通过全部启动安全门禁后自动恢复策略运行；用户主动停止、正常冷启动或自动更新重启绝不自动开启策略）

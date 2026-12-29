@@ -109,6 +109,7 @@ def default_symbol_state() -> dict[str, Any]:
         "position_cycle_id": None,
         "close_plan": None,
         "startup_inferred_day": None,
+        "learned_min_open_qty": None,
     }
 
 

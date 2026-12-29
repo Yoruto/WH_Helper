@@ -92,6 +92,7 @@ try:
         disable_invalid_or_expired_symbols_safe,
         generate_code_fix_report,
         inspect_config_files,
+        is_china_futures_trading_time_beijing,
         probe_ctp_endpoints,
         read_sanitized_logs,
         repair_wh6_exe_path_safe,
@@ -111,6 +112,7 @@ except Exception:
     disable_invalid_or_expired_symbols_safe = None  # type: ignore[assignment]
     generate_code_fix_report = None  # type: ignore[assignment]
     inspect_config_files = None  # type: ignore[assignment]
+    is_china_futures_trading_time_beijing = None  # type: ignore[assignment]
     probe_ctp_endpoints = None  # type: ignore[assignment]
     read_sanitized_logs = None  # type: ignore[assignment]
     repair_wh6_exe_path_safe = None  # type: ignore[assignment]
@@ -221,6 +223,11 @@ class _WorkbenchRemediationHost:
 
     def is_write_send_in_flight(self) -> bool:
         return self._wb._is_write_send_in_flight()
+
+    def is_trading_time(self) -> bool:
+        if is_china_futures_trading_time_beijing is not None:
+            return bool(is_china_futures_trading_time_beijing())
+        return True
 
     def get_sanitized_health(self) -> dict[str, Any]:
         return self._wb._build_sanitized_ai_health()
@@ -517,6 +524,83 @@ class _WorkbenchRemediationHost:
             )
         return res
 
+    def repair_strategy_state(
+        self,
+        *,
+        action: str,
+        contract_id: str = "",
+        reason: str = "",
+        backup_manager: Any = None,
+    ) -> dict[str, Any]:
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止修复策略状态"}
+
+        state_path = self._wb._config_service.state_file_path()
+        backup_id = ""
+        if backup_manager is not None and state_path.is_file():
+            try:
+                rec = backup_manager.create_backup(
+                    state_path,
+                    tool_name="repair_strategy_state",
+                    reason=f"{action}:{contract_id or 'ALL'}:{redact_sensitive_text(reason[:80])}",
+                )
+                backup_id = rec.backup_id
+            except Exception:
+                backup_id = ""
+
+        snapshot = None
+        try:
+            outcome = self._wb._account_service.fetch_snapshot(timeout=5.0, attempt_connect=True)
+            if outcome.ok and outcome.snapshot is not None:
+                snapshot = outcome.snapshot
+        except Exception:
+            snapshot = None
+
+        symbols_list = [s for s in (self._wb.config.get("symbols") or []) if isinstance(s, dict)]
+        symbols_by_contract = {resolve_contract_id(s): s for s in symbols_list if resolve_contract_id(s)}
+        configured_contracts = tuple(symbols_by_contract.keys())
+        current_trading_day = ""
+        if configured_contracts:
+            try:
+                current_trading_day = resolve_session_window(
+                    configured_contracts[0],
+                    datetime.now(_BEIJING),
+                    calendar=self._wb._engine_ctrl.calendar,
+                ).trading_day
+            except Exception:
+                current_trading_day = ""
+
+        res = self._wb._engine_ctrl.repair_state(
+            state_path=state_path,
+            action=action,
+            contract_id=contract_id,
+            snapshot=snapshot,
+            configured_contracts=configured_contracts,
+            symbols_by_contract=symbols_by_contract,
+            current_trading_day=current_trading_day,
+            reason=redact_sensitive_text(reason[:160]),
+            timeout=8.0,
+        )
+        if backup_id:
+            res["backup_id"] = backup_id
+        if res.get("ok") and res.get("mutated"):
+            note = redact_sensitive_text(
+                f"受控状态修复已完成 ({action}, contract={contract_id or 'ALL'}, backup={backup_id or '--'}): {res.get('message', '')}"
+            )
+            self._wb._run_on_main_thread(
+                lambda: (
+                    (
+                        self._wb._load_saved_states(),
+                        self._wb._populate_symbols_table(),
+                        self._wb._refresh_diagnostics(),
+                        self._wb.append_log(f"[AI 运维] {note}"),
+                    )
+                    and {"ok": True}
+                ),
+                timeout=5.0,
+            )
+        return res
+
     def cleanup_stale_local_artifacts(self, *, max_age_days: int = 7) -> dict[str, Any]:
         if cleanup_stale_local_artifacts_safe is None:
             return {"ok": False, "code": "E_TOOL_ERROR", "message": "本地清理模块不可用"}
@@ -725,6 +809,8 @@ class StrategyWorkbench(QMainWindow):
         self._ai_action_signal.connect(self._on_ai_action_requested)
         self._ai_sync_call_signal.connect(self._on_ai_sync_call)
         self._consecutive_account_refresh_failures: int = 0
+        self._last_watchdog_phase: str = ""
+        self._last_popup_blocked: bool = False
         self._recovery_restarted: bool = False
         self._pending_recovery_resume_token: dict[str, Any] | None = None
         self._dingtalk = DingTalkNotifier(
@@ -744,6 +830,8 @@ class StrategyWorkbench(QMainWindow):
         self._latest_events: dict[str, dict[str, Any]] = {}
         self._latest_warnings: dict[str, list[str]] = {}
         self._last_logged_warnings: dict[str, tuple[str, ...]] = {}
+        self._positions_unavailable_streak: int = 0
+        self._positions_unavailable_warned: bool = False
         self._saved_states: dict[str, dict[str, Any]] = {}
         self._last_feed_status: dict[str, Any] = {"state": "STOPPED"}
         self._last_logged_reason: dict[str, str] = {}
@@ -1138,6 +1226,7 @@ class StrategyWorkbench(QMainWindow):
             except Exception:
                 tday = "--"
         self.clock_label.setText(f"北京时间 {now_bj:%H:%M:%S}    交易日 {tday}")
+        self._check_and_emit_blocking_popup_event()
 
     # --- Centralized UI feedback, logging & events ---
     def _is_interactive_ui(self, interactive: bool | None) -> bool:
@@ -1325,6 +1414,33 @@ class StrategyWorkbench(QMainWindow):
         )
         self._diagnostics_view.render_diagnostics(rows)
         self._refresh_alert_banner(status)
+        self._check_and_emit_blocking_popup_event(status)
+
+    def _check_and_emit_blocking_popup_event(self, status: BridgeStatus | None = None) -> None:
+        if self._is_closing():
+            return
+        try:
+            st = status if status is not None else self._bridge.get_status()
+            wd = (st.details or {}).get("watchdog") if isinstance(st.details, dict) else None
+            phase = str((wd or {}).get("phase") or "")
+            last_action = str((wd or {}).get("last_action") or "").strip()
+            is_popup_blocked = phase == "DEGRADED_POPUP" or last_action in {
+                "UNKNOWN_POPUP_OBSERVED",
+                "UNEXPECTED_CONFIRM_OBSERVED",
+                "SAFE_DISMISS_FAILED",
+            }
+            if is_popup_blocked and not self._last_popup_blocked:
+                last_err = str((wd or {}).get("last_error") or "").strip()
+                self._emit_ai_event(
+                    "BLOCKING_POPUP",
+                    f"检测到 WH6 未知阻断弹窗: {last_err or last_action or 'DEGRADED_POPUP'}",
+                    severity="WARN",
+                    fingerprint="BLOCKING_POPUP",
+                )
+            self._last_watchdog_phase = phase
+            self._last_popup_blocked = is_popup_blocked
+        except Exception:
+            pass
 
     def _on_cfg_symbol_selected(self, row: int) -> None:
         symbols = self.config.get("symbols", [])
@@ -2109,6 +2225,8 @@ class StrategyWorkbench(QMainWindow):
             self._populate_symbols_table()
             self._refresh_diagnostics()
             return
+        self._positions_unavailable_streak = 0
+        self._positions_unavailable_warned = False
         self._header_bar.set_running_state(False)
         self._workspace_view.set_editing_locked(False)
         self._orders_view.set_editing_locked(False)
@@ -2131,6 +2249,7 @@ class StrategyWorkbench(QMainWindow):
     def _on_tick_events(self, events: list[dict[str, Any]]) -> None:
         selected_cid = self._workspace_view.selected_contract_id()
         running = self._engine_ctrl.is_running()
+        pos_unavail_cids: list[str] = []
         for ev in events:
             cid = ev["contract_id"]
             self._latest_events[cid] = ev
@@ -2197,32 +2316,59 @@ class StrategyWorkbench(QMainWindow):
             warns = list(outcome.get("warnings") or (outcome.get("decision") or {}).get("warnings") or [])
             if warns:
                 self._latest_warnings[cid] = warns
-                warn_key = tuple(warns)
-                if self._last_logged_warnings.get(cid) != warn_key:
-                    self._last_logged_warnings[cid] = warn_key
-                    warn_text = ", ".join(warns)
-                    translated = [format_warning_text(cid, w)[0] for w in warns]
-                    self.append_log(f"[WARN] [{cid}] 状态协调告警: {'；'.join(translated)} | 原始: {warn_text}")
-                    if any(
-                        w.startswith(
-                            (
-                                "UNTRACKED_POS:",
-                                "PENDING_AMBIGUOUS:",
-                                "PENDING_UNCONFIRMED:",
-                                "PENDING_UNKNOWN:",
-                                "STATE_PERSIST_FAILED:",
+                if "POSITIONS_UNAVAILABLE" in warns:
+                    pos_unavail_cids.append(cid)
+                non_pos_warns = [w for w in warns if w != "POSITIONS_UNAVAILABLE"]
+                if non_pos_warns:
+                    warn_key = tuple(non_pos_warns)
+                    if self._last_logged_warnings.get(cid) != warn_key:
+                        self._last_logged_warnings[cid] = warn_key
+                        warn_text = ", ".join(non_pos_warns)
+                        translated = [format_warning_text(cid, w)[0] for w in non_pos_warns]
+                        self.append_log(f"[WARN] [{cid}] 状态协调告警: {'；'.join(translated)} | 原始: {warn_text}")
+                        if any(
+                            w.startswith(
+                                (
+                                    "UNTRACKED_POS:",
+                                    "PENDING_AMBIGUOUS:",
+                                    "PENDING_UNCONFIRMED:",
+                                    "PENDING_UNKNOWN:",
+                                    "STATE_PERSIST_FAILED:",
+                                )
                             )
-                        )
-                        for w in warns
-                    ):
-                        primary_warn = warns[0].split(":", 1)[0]
-                        self._record_important_event(cid, f"协调告警: {warn_text}", event_type=f"warn:{primary_warn}")
+                            for w in non_pos_warns
+                        ):
+                            primary_warn = non_pos_warns[0].split(":", 1)[0]
+                            self._record_important_event(
+                                cid, f"协调告警: {warn_text}", event_type=f"warn:{primary_warn}"
+                            )
+                else:
+                    self._last_logged_warnings.pop(cid, None)
             else:
                 self._latest_warnings.pop(cid, None)
                 self._last_logged_warnings.pop(cid, None)
 
             if cid == selected_cid:
                 self._update_selected_explanation()
+
+        if pos_unavail_cids:
+            self._positions_unavailable_streak += 1
+            if self._positions_unavailable_streak >= 2 and not self._positions_unavailable_warned:
+                self._positions_unavailable_warned = True
+                preview = ", ".join(pos_unavail_cids[:5])
+                more = (
+                    f" 等 {len(pos_unavail_cids)} 个合约"
+                    if len(pos_unavail_cids) > 5
+                    else f"（共 {len(pos_unavail_cids)} 个合约）"
+                )
+                self.append_log(
+                    f"[WARN] [系统] 状态协调告警: [W123] 持仓表连续暂不可读（{preview}{more}） | 原始: POSITIONS_UNAVAILABLE"
+                )
+        elif events:
+            if self._positions_unavailable_warned:
+                self.append_log("[INFO] [系统] 持仓表读取已恢复正常")
+            self._positions_unavailable_streak = 0
+            self._positions_unavailable_warned = False
 
         self._refresh_strategy_state_table()
         self._refresh_alert_banner()
@@ -2499,6 +2645,9 @@ class StrategyWorkbench(QMainWindow):
                 mode=str(form_values.get("mode") or "disabled"),
                 base_url=str(form_values.get("base_url") or ""),
                 model=str(form_values.get("model") or ""),
+                reasoner_model=existing.reasoner_model,
+                enable_reasoner_escalation=existing.enable_reasoner_escalation,
+                non_trading_silent=bool(form_values.get("non_trading_silent", existing.non_trading_silent)),
                 api_key=effective_key,
             )
             self._ai_config_store.save(cfg, update_api_key=bool(new_key))
@@ -2664,7 +2813,11 @@ class StrategyWorkbench(QMainWindow):
             "read_degraded": bool(wd.get("read_degraded", False)),
             "launch_exhausted": bool(wd.get("launch_exhausted", False)),
             "operation_timed_out": bool(wd.get("operation_timed_out", False)),
-            "blocking_popup_detected": phase == "DEGRADED_POPUP",
+            "blocking_popup_detected": (
+                phase == "DEGRADED_POPUP"
+                or str(wd.get("last_action") or "").strip()
+                in {"UNKNOWN_POPUP_OBSERVED", "UNEXPECTED_CONFIRM_OBSERVED", "SAFE_DISMISS_FAILED"}
+            ),
             "last_action": str(wd.get("last_action") or ""),
             "last_error": redact_sensitive_text(str(wd.get("last_error") or "")),
             "paused_reason": redact_sensitive_text(str(wd.get("paused_reason") or "")),

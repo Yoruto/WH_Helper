@@ -89,8 +89,30 @@ NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS: tuple[str, ...] = (
     "委托确认",
 )
 
-# Strict whitelist of non-confirming buttons allowed for autonomous popup dismissal.
-# Confirming buttons ("确定", "是", "确认", "同意", "立即更新", "买入", "卖出") are physically excluded.
+# Defense-in-depth blocklist for button labels that imply trading/risk/auth actions.
+FORBIDDEN_DIALOG_BUTTON_KEYWORDS: tuple[str, ...] = (
+    "买入",
+    "卖出",
+    "买开",
+    "卖开",
+    "买平",
+    "卖平",
+    "平仓",
+    "撤单",
+    "改单",
+    "下单",
+    "反手",
+    "清仓",
+    "强平",
+    "爆仓",
+    "实盘",
+    "登录",
+    "验证",
+)
+
+# Common non-trading dialog buttons (both confirm/update and close/dismiss).
+# Trading/risk/auth dialogs are blocked upstream by PopupCategory and NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS;
+# for all other dialogs (including notices and forced version upgrades), AI may choose any visible non-forbidden button.
 SAFE_NON_TRADING_DISMISS_BUTTONS: frozenset[str] = frozenset(
     {
         "关闭",
@@ -105,6 +127,23 @@ SAFE_NON_TRADING_DISMISS_BUTTONS: frozenset[str] = frozenset(
         "知道了",
         "不再提醒",
         "忽略",
+        "确定",
+        "确认",
+        "是",
+        "好的",
+        "同意",
+        "继续",
+        "重试",
+        "立即更新",
+        "立即升级",
+        "更新",
+        "升级",
+        "安装",
+        "OK",
+        "Yes",
+        "No",
+        "Cancel",
+        "Close",
     }
 )
 
@@ -116,17 +155,19 @@ def evaluate_safe_non_trading_dismiss(
     method: str = "click_button",
     button_text: str | None = None,
 ) -> tuple[bool, str, str]:
-    """Deterministically verify whether a live dialog may be dismissed as a benign non-trading popup.
+    """Deterministically verify whether a live dialog may be handled as a non-trading/non-risk/non-auth popup.
 
-    Returns ``(allowed, code, reason)``. Never allows trading confirmations, critical alerts,
-    auth/captcha dialogs, or confirming buttons such as "确定"/"是".
+    Returns ``(allowed, code, reason)``. Strictly blocks trading confirmations, risk/critical alerts,
+    and auth/captcha dialogs, as well as any trading/auth action buttons. For all other dialogs
+    (including operational notices and forced version upgrade prompts), allows selecting a visible
+    confirm or close button to keep the application running normally.
     """
     decision = classify_popup(obs, rules)
     if decision.category in {PopupCategory.CRITICAL_ALERT, PopupCategory.EXPECTED_CONFIRM}:
         return (
             False,
             "E_DIALOG_FORBIDDEN",
-            f"命中受保护弹窗类别 {decision.category.value}（{decision.reason}），严禁自动关闭",
+            f"命中受保护弹窗类别 {decision.category.value}（{decision.reason}），严禁自动操作",
         )
 
     title = obs.title.strip()
@@ -137,28 +178,35 @@ def evaluate_safe_non_trading_dismiss(
             return (
                 False,
                 "E_DIALOG_TRADING_KEYWORD",
-                f"弹窗包含受保护交易/风控/认证关键词 {kw!r}，严禁自动关闭",
+                f"弹窗包含受保护交易/风控/认证关键词 {kw!r}，严禁自动操作",
             )
 
     clean_method = str(method or "click_button").strip().lower()
     if clean_method not in {"click_button", "wm_close"}:
-        return False, "E_DIALOG_METHOD_INVALID", f"不支持的弹窗关闭方式: {method!r}"
+        return False, "E_DIALOG_METHOD_INVALID", f"不支持的弹窗处理方式: {method!r}"
 
     if clean_method == "click_button":
         clean_btn = str(button_text or "").strip()
-        if not clean_btn or clean_btn not in SAFE_NON_TRADING_DISMISS_BUTTONS:
+        if not clean_btn or len(clean_btn) > 32:
             return (
                 False,
                 "E_DIALOG_BUTTON_NOT_ALLOWED",
-                f"按钮 {clean_btn!r} 不在安全非确认按钮白名单内，已硬拦截",
+                f"按钮文字无效: {clean_btn!r}",
             )
+        for bad_kw in FORBIDDEN_DIALOG_BUTTON_KEYWORDS:
+            if bad_kw in clean_btn:
+                return (
+                    False,
+                    "E_DIALOG_BUTTON_NOT_ALLOWED",
+                    f"按钮 {clean_btn!r} 包含受保护交易/认证关键词 {bad_kw!r}，已硬拦截",
+                )
         if clean_btn not in obs.buttons:
             return (
                 False,
                 "E_DIALOG_BUTTON_NOT_ALLOWED",
-                f"当前弹窗不存在目标安全按钮 {clean_btn!r}（可见按钮: {list(obs.buttons.keys())}）",
+                f"当前弹窗不存在目标按钮 {clean_btn!r}（可见按钮: {list(obs.buttons.keys())}）",
             )
-    return True, "OK", "通过非交易安全弹窗双重校验"
+    return True, "OK", "通过非交易/非风控/非认证弹窗双重校验"
 
 
 def classify_popup(

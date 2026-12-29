@@ -8,8 +8,16 @@ import time
 from typing import Any, Callable
 
 from bridges.wh6.guard import WH6SafetyError, verify_simulation_process
-from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager, is_china_futures_trading_time
+from bridges.wh6.recovery import RecoveryConfig, TerminalPhase, WH6RecoveryManager, is_china_futures_trading_time
 from bridges.wh6.ui_tree import PopupCategory, classify_popup, collect_dialogs
+
+_POPUP_BLOCK_ACTIONS = frozenset(
+    {
+        "UNKNOWN_POPUP_OBSERVED",
+        "UNEXPECTED_CONFIRM_OBSERVED",
+        "SAFE_DISMISS_FAILED",
+    }
+)
 
 
 class WH6Watchdog:
@@ -225,8 +233,11 @@ class WH6Watchdog:
                 return "IDLE_NON_TRADING"
             return self._invoke_serialized_recovery()
 
+        # Read-only check for leftover '下单小窗口'; actual WM_CLOSE executes serially inside recover_step().
+        has_stray = self.recovery.has_stray_order_windows(proc.pid)
+
         dialogs = self._collect_dialogs(proc.pid)
-        if dialogs:
+        if dialogs or has_stray:
             return self._invoke_serialized_recovery()
 
         if (
@@ -234,6 +245,8 @@ class WH6Watchdog:
             or self.recovery.state.snapshot_pending
             or self.recovery.state.launch_exhausted
             or self.recovery.state.paused
+            or self.recovery.state.phase == TerminalPhase.DEGRADED_POPUP
+            or self.recovery.state.last_action in _POPUP_BLOCK_ACTIONS
         ):
             return self._invoke_serialized_recovery()
 

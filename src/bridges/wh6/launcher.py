@@ -23,8 +23,13 @@ except ImportError:  # pragma: no cover
     winreg = None  # type: ignore[assignment]
 
 from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, read_window_text, verify_simulation_process
-from bridges.wh6.rpa_preflight import is_trading_login_dialog_hwnd, send_message_timeout
-from bridges.wh6.window import restore_and_focus
+from bridges.wh6.rpa_preflight import (
+    is_trading_login_dialog_hwnd,
+    is_window_responsive,
+    safe_show_window_restore,
+    send_message_timeout,
+)
+from bridges.wh6.window import close_order_small_windows, ensure_account_window, restore_and_focus
 from contracts import BridgeError, resolve_app_path
 
 _ACCT_EDIT_ID = 1001
@@ -403,16 +408,21 @@ def _dismiss_disclaimer_dialog(hwnd: int) -> bool:
 _TRANSIENT_LOGIN_STATUS_KEYWORDS = ("网络", "连接", "超时", "服务器", "通信", "通讯", "重试")
 
 
-def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> None:
-    """Dismiss known startup prompts (crash report, disclaimer, safe tips) and fail fast on fatal disk errors."""
+def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> bool:
+    """Dismiss known startup prompts (crash report, disclaimer, safe tips) and fail fast on fatal disk errors.
+
+    Returns True if any startup prompt was acted on so callers can wait briefly before sending hotkeys.
+    """
     from bridges.wh6.ui_tree import DialogObservation, PopupGuard, dismiss_dialog, load_ui_map
 
+    acted = False
     guard: PopupGuard | None = None
     for hwnd, cls, title in wins:
         if cls != "#32770":
             continue
         if "免责声明及隐私政策" in title:
-            _dismiss_disclaimer_dialog(hwnd)
+            if _dismiss_disclaimer_dialog(hwnd):
+                acted = True
             continue
         if title == "提示":
             joined = "\n".join(_collect_dialog_texts(hwnd))
@@ -423,6 +433,7 @@ def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> None:
                 if cancel_btn:
                     win32gui.PostMessage(cancel_btn, win32con.BM_CLICK, 0, 0)
                     time.sleep(0.3)
+                    acted = True
                 continue
         if is_trading_login_dialog_hwnd(hwnd):
             continue
@@ -443,9 +454,12 @@ def _handle_prompt_dialogs(wins: list[tuple[int, str, str]]) -> None:
                 buttons=buttons,
                 is_modal_blocking=True,
             )
-            guard.sweep([obs], allow_expected_confirm=False)
+            decisions = guard.sweep([obs], allow_expected_confirm=False)
+            if any(dec.dismissed for dec in decisions):
+                acted = True
         except Exception:
             continue
+    return acted
 
 
 def _find_main_window(wins: list[tuple[int, str, str]]) -> int | None:
@@ -481,26 +495,96 @@ def _find_login_dialog_controls(hwnd: int) -> dict[tuple[str, int], int]:
 
 
 def _find_trading_login_dialog(wins: list[tuple[int, str, str]]) -> tuple[int | None, dict[tuple[str, int], int]]:
-    """Locate the WH6 trading account login dialog (#32770 opened via Ctrl+~)."""
+    """Locate the WH6 trading account login dialog (#32770 opened via Ctrl+~ or Alt+1)."""
     for hwnd, cls, _ in wins:
         if cls != "#32770":
             continue
+        try:
+            if win32gui.IsIconic(hwnd) and is_trading_login_dialog_hwnd(hwnd):
+                safe_show_window_restore(hwnd)
+                time.sleep(0.15)
+        except win32gui.error:
+            pass
         found = _find_login_dialog_controls(hwnd)
         if ("Edit", _PWD_EDIT_ID) in found and ("Button", _LOGIN_BTN_ID) in found:
             return hwnd, found
     return None, {}
 
 
-def _open_trading_login_dialog(main_hwnd: int) -> None:
-    restore_and_focus(main_hwnd)
-    time.sleep(0.25)
-    scan_ctrl = win32api.MapVirtualKey(win32con.VK_CONTROL, 0)
-    scan_tilde = win32api.MapVirtualKey(0xC0, 0)
-    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, 0, 0)
-    win32api.keybd_event(0xC0, scan_tilde, 0, 0)
+def _is_hwnd_pid_foreground(hwnd: int) -> bool:
+    try:
+        fg = win32gui.GetForegroundWindow()
+        if not fg:
+            return False
+        if fg == hwnd:
+            return True
+        target_pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        fg_pid = win32process.GetWindowThreadProcessId(fg)[1]
+        return bool(target_pid and target_pid == fg_pid)
+    except win32gui.error:
+        return False
+
+
+def _send_key_combo(mod_vk: int | None, key_vk: int) -> None:
+    if mod_vk is not None:
+        scan_mod = win32api.MapVirtualKey(mod_vk, 0)
+        win32api.keybd_event(mod_vk, scan_mod, 0, 0)
+        time.sleep(0.02)
+    scan_key = win32api.MapVirtualKey(key_vk, 0)
+    win32api.keybd_event(key_vk, scan_key, 0, 0)
     time.sleep(0.05)
-    win32api.keybd_event(0xC0, scan_tilde, win32con.KEYEVENTF_KEYUP, 0)
-    win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(key_vk, scan_key, win32con.KEYEVENTF_KEYUP, 0)
+    if mod_vk is not None:
+        time.sleep(0.02)
+        scan_mod = win32api.MapVirtualKey(mod_vk, 0)
+        win32api.keybd_event(mod_vk, scan_mod, win32con.KEYEVENTF_KEYUP, 0)
+
+
+def _release_stale_modifiers() -> None:
+    for vk in (win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_SHIFT):
+        try:
+            if win32api.GetAsyncKeyState(vk) & 0x8000:
+                scan = win32api.MapVirtualKey(vk, 0)
+                win32api.keybd_event(vk, scan, win32con.KEYEVENTF_KEYUP, 0)
+        except Exception:
+            pass
+
+
+def _ensure_main_window_foreground(main_hwnd: int) -> bool:
+    if not is_window_responsive(main_hwnd, timeout_ms=1000):
+        return False
+    for _ in range(2):
+        restore_and_focus(main_hwnd)
+        time.sleep(0.2)
+        if _is_hwnd_pid_foreground(main_hwnd):
+            return True
+    return _is_hwnd_pid_foreground(main_hwnd)
+
+
+def _open_trading_login_dialog(main_hwnd: int, *, attempt: int = 0) -> bool:
+    """Bring verified WH6 main window to foreground and summon its trading login dialog.
+
+    Returns True if a summon hotkey was actually delivered to the foreground WH6 window,
+    False if the window was not ready/foregrounded yet (so caller retries promptly).
+    """
+    if not _ensure_main_window_foreground(main_hwnd):
+        return False
+    _release_stale_modifiers()
+    if attempt >= 1:
+        # Clear any active WH6 search box, keyboard wizard, or dropdown that may swallow Ctrl+~.
+        _send_key_combo(None, win32con.VK_ESCAPE)
+        time.sleep(0.15)
+        if not _is_hwnd_pid_foreground(main_hwnd):
+            restore_and_focus(main_hwnd)
+            time.sleep(0.15)
+    # Primary verified hotkey is Ctrl+~ (ACCOUNT_WINDOW); on retries alternate with Alt+1
+    # (ORDER_SMALL_WINDOW, verified in wh6-ui-tree.md) which also opens the trading login dialog
+    # when logged out and is immune to Chinese IME interception of '~' (0xC0).
+    if attempt >= 2 and attempt % 2 == 1:
+        _send_key_combo(win32con.VK_MENU, ord("1"))
+    else:
+        _send_key_combo(win32con.VK_CONTROL, 0xC0)
+    return True
 
 
 def _fill_win32_edit(edit_hwnd: int, text: str) -> None:
@@ -510,6 +594,16 @@ def _fill_win32_edit(edit_hwnd: int, text: str) -> None:
     _send_message_timeout(edit_hwnd, win32con.WM_CLEAR, 0, 0, timeout_ms=2000)
     for ch in text:
         _send_message_timeout(edit_hwnd, win32con.WM_CHAR, ord(ch), 0, timeout_ms=2000)
+
+
+def _ensure_post_login_account_window(info: WH6ProcessInfo) -> None:
+    """After login succeeds (especially if summoned via Alt+1), close any stray '下单小窗口' and open '账户大窗口'."""
+    try:
+        close_order_small_windows(info.pid, wait_timeout=0.6)
+        ensure_account_window(info.pid, open_if_missing=True, timeout=4.0)
+    except Exception:
+        # Never turn a verified successful login into a hard failure; Bridge/Recovery will retry opening the window.
+        pass
 
 
 def launch_and_login_wh6(
@@ -527,7 +621,9 @@ def launch_and_login_wh6(
 
     expected_acct = creds.wh6_account if creds is not None else None
     try:
-        return verify_simulation_process(pid, expected_account=expected_acct)
+        verified_existing = verify_simulation_process(pid, expected_account=expected_acct)
+        _ensure_post_login_account_window(verified_existing)
+        return verified_existing
     except WH6SafetyError as exc:
         if exc.code == "E_WH6_ACCOUNT_MISMATCH":
             raise BridgeError(str(exc), code="E_WH6_ACCOUNT_MISMATCH") from exc
@@ -568,6 +664,8 @@ def launch_and_login_wh6(
     login_submitted_at = 0.0
     login_dlg_absent_since = 0.0
     last_hotkey_at = 0.0
+    next_hotkey_wait = 0.0
+    hotkey_attempt = 0
     last_wins: list[tuple[int, str, str]] = []
 
     while time.monotonic() < deadline:
@@ -591,18 +689,25 @@ def launch_and_login_wh6(
         verify_pid = target_pid if target_pid is not None else (pids[0] if len(pids) == 1 else None)
         if verify_pid is not None:
             try:
-                return verify_simulation_process(verify_pid, expected_account=expected_acct)
+                verified = verify_simulation_process(verify_pid, expected_account=expected_acct)
+                _ensure_post_login_account_window(verified)
+                return verified
             except WH6SafetyError as exc:
                 if exc.code == "E_WH6_ACCOUNT_MISMATCH":
                     raise BridgeError(str(exc), code="E_WH6_ACCOUNT_MISMATCH") from exc
 
         wins = _enum_visible_windows(pids)
         last_wins = wins
-        _handle_prompt_dialogs(wins)
+        if _handle_prompt_dialogs(wins):
+            # Give newly dismissed startup modal dialogs a moment to close before sending hotkeys.
+            time.sleep(0.35)
+            continue
 
         dlg_hwnd, ctrls = _find_trading_login_dialog(wins)
         if dlg_hwnd is not None:
             login_dlg_absent_since = 0.0
+            hotkey_attempt = 0
+            next_hotkey_wait = 0.0
             if ("Edit", _CAPTCHA_EDIT_ID) in ctrls or ("Static", _CAPTCHA_LABEL_ID) in ctrls:
                 raise BridgeError(
                     "WH6 登录界面出现验证码，请手动完成登录后重试",
@@ -641,9 +746,14 @@ def launch_and_login_wh6(
                 login_dlg_absent_since = 0.0
         else:
             main_hwnd = _find_main_window(wins)
-            if main_hwnd is not None and (now_mono - last_hotkey_at) >= 4.0:
-                _open_trading_login_dialog(main_hwnd)
+            if main_hwnd is not None and (now_mono - last_hotkey_at) >= next_hotkey_wait:
+                sent = _open_trading_login_dialog(main_hwnd, attempt=hotkey_attempt)
                 last_hotkey_at = time.monotonic()
+                if sent:
+                    hotkey_attempt += 1
+                    next_hotkey_wait = 2.5
+                else:
+                    next_hotkey_wait = 0.8
 
         time.sleep(0.4)
 

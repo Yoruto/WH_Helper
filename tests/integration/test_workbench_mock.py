@@ -657,6 +657,61 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 win_wh6.close()
                 app.processEvents()
 
+    def test_transient_positions_unavailable_suppressed_and_persistent_consolidated(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtWidgets import QApplication
+            from workbench import StrategyWorkbench
+        except ImportError:
+            self.skipTest("PySide6 is not installed")
+            return
+
+        app = QApplication.instance() or QApplication([])
+        win = StrategyWorkbench(
+            config_path=Path(__file__).resolve().parents[2] / "config" / "runtime.json",
+            bridge_name="mock",
+            auto_refresh_ms=0,
+        )
+        try:
+            logged: list[str] = []
+            win.append_log = logged.append  # type: ignore[method-assign]
+
+            def _ev(cid: str, warns: list[str]) -> dict:
+                return {
+                    "contract_id": cid,
+                    "outcome": {"decision": {"action": "HOLD", "reason": "NO_SIGNAL"}, "warnings": warns},
+                    "strategy_state": {},
+                }
+
+            cids = ["DCE.y2705", "DCE.p2705", "CZCE.OI705", "SHFE.ru2705"]
+
+            # 1) Single transient batch with POSITIONS_UNAVAILABLE across 4 symbols -> zero log spam
+            win._on_tick_events([_ev(c, ["POSITIONS_UNAVAILABLE"]) for c in cids])
+            self.assertEqual([m for m in logged if "W123" in m], [])
+            self.assertEqual(win._latest_warnings["DCE.y2705"], ["POSITIONS_UNAVAILABLE"])
+
+            # Recovers on next batch -> still zero spam
+            win._on_tick_events([_ev(c, []) for c in cids])
+            self.assertEqual([m for m in logged if "W123" in m], [])
+
+            # 2) Two consecutive batches with POSITIONS_UNAVAILABLE -> exactly ONE consolidated [WARN]
+            win._on_tick_events([_ev(c, ["POSITIONS_UNAVAILABLE"]) for c in cids])
+            win._on_tick_events([_ev(c, ["POSITIONS_UNAVAILABLE"]) for c in cids])
+            w123_logs = [m for m in logged if "W123" in m]
+            self.assertEqual(len(w123_logs), 1)
+            self.assertIn("共 4 个合约", w123_logs[0])
+
+            # Third consecutive batch stays deduplicated (still 1 warning)
+            win._on_tick_events([_ev(c, ["POSITIONS_UNAVAILABLE"]) for c in cids])
+            self.assertEqual(len([m for m in logged if "W123" in m]), 1)
+
+            # Recovery emits one [INFO] restored line
+            win._on_tick_events([_ev(c, []) for c in cids])
+            self.assertTrue(any("持仓表读取已恢复正常" in m for m in logged))
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

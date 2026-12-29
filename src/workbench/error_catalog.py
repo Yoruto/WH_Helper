@@ -177,7 +177,7 @@ ERROR_CODES: dict[str, ErrorInfo] = {
         "E627", "弹窗包含交易/风控/认证关键词", "为防止误触下单或认证流程，已硬拦截自动关闭。"
     ),
     "E_DIALOG_BUTTON_NOT_ALLOWED": ErrorInfo(
-        "E628", "目标按钮不在安全关闭白名单内", "禁止自动点击「确定/是」等确认类按钮。"
+        "E628", "目标弹窗按钮不允许自动点击", "按钮不存在或命中交易/风控/认证动作关键词，已硬拦截。"
     ),
     "E_DIALOG_METHOD_INVALID": ErrorInfo("E629", "不支持的弹窗关闭方式", "仅允许 click_button 或 wm_close。"),
     "E_DIALOG_DISMISS_FAILED": ErrorInfo("E630", "安全关闭弹窗后窗口仍存在", "请人工核对或等待下一轮诊断。"),
@@ -195,6 +195,40 @@ ERROR_CODES: dict[str, ErrorInfo] = {
     "E_BACKUP_NOT_FOUND": ErrorInfo("E636", "未找到可回滚的配置备份", "当前暂无 AI 自动变更备份记录。"),
     "E_BACKUP_RESTORE_FAILED": ErrorInfo("E637", "配置备份回滚失败", "备份校验未通过或路径越界，请检查本地备份目录。"),
     "E_WATCHLIST_UNAVAILABLE": ErrorInfo("E638", "当前通道不支持自选列表同步", "仅 WH6 模拟通道支持同步自选合约列表。"),
+    "E_STATE_REPAIR_INVALID_ACTION": ErrorInfo(
+        "E639", "不支持的策略状态修复动作", "仅允许调用白名单内的受控单写者状态修复动作。"
+    ),
+    "E_STATE_SNAPSHOT_REQUIRED": ErrorInfo(
+        "E640", "缺少新鲜完整的账户快照，拒绝修改状态", "请先恢复 WH6 账户快照读取后再执行受控状态修复。"
+    ),
+    "E_STATE_CONTRACT_NOT_FOUND": ErrorInfo("E641", "状态文件中未找到目标合约", "请核对合约代码后再执行状态修复。"),
+    "E_STATE_REAL_ORDER_BOUND": ErrorInfo(
+        "E642", "挂单已绑定真实委托号，严禁跳过", "请通过正常撤单与对账流程推进该笔委托至终态。"
+    ),
+    "E_STATE_ACTIVE_ORDER_EXISTS": ErrorInfo(
+        "E643", "账户快照中仍存在活动委托，禁止覆盖状态", "请等待或撤销账户中的活动委托后再同步状态。"
+    ),
+    "E_STATE_PENDING_TOO_FRESH": ErrorInfo(
+        "E644", "挂单待确认时间未满安全阈值，暂不允许归档", "请等待对账窗口充分确认后再决定是否归档。"
+    ),
+    "E_STATE_PENDING_PRESENT": ErrorInfo(
+        "E645", "目标合约仍存在在途挂单，暂不允许重置持仓", "请先完成挂单对账或归档后再同步持仓状态。"
+    ),
+    "E_STATE_AMBIGUOUS_POSITION": ErrorInfo(
+        "E646", "账户同时存在双向持仓，拒绝自动覆写状态", "请人工核对 WH6 持仓方向后再处理。"
+    ),
+    "E_STATE_NO_BACKUP_OR_SNAPSHOT": ErrorInfo(
+        "E647", "无可用状态备份且缺少完整账户快照，拒绝重建", "为防止丢失真实持仓跟踪，已阻止空初始化 state.json。"
+    ),
+    "E_STATE_CORRUPTED": ErrorInfo(
+        "E648", "状态文件损坏无法加载", "请先执行 restore_corrupted_state 从备份或新鲜快照恢复。"
+    ),
+    "E_ENGINE_NOT_RUNNING": ErrorInfo("E649", "策略引擎当前未在运行", "请使用停机模式状态修复或在启动引擎后重试。"),
+    "E_TIMEOUT": ErrorInfo("E650", "受控状态修复执行超时", "策略线程当前较忙，请稍后重试并检查运行日志。"),
+    "E_ENGINE_STOPPED": ErrorInfo("E651", "策略引擎已退出，状态修复未执行", "可在停机状态下重新发起状态修复。"),
+    "E_RUNBOOK_TOPIC_INVALID": ErrorInfo(
+        "E652", "未知的排障手册主题", "仅支持 popup/ctp/wh6_ui/state/config/crash/modules 主题查询。"
+    ),
 }
 
 EXEC_REASON_MESSAGES: dict[str, str] = {

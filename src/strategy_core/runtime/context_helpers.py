@@ -40,6 +40,7 @@ def build_market_context(
     wall_reads: dict[str, str] | None = None,
     morning_open_price: str | None = None,
     days_to_expiry: int | None = None,
+    open_min_order_qty: int | None = None,
 ) -> dict[str, Any]:
     """Combine normalized AccountSnapshot with live tick into a dsv_core market dict."""
     ctx: dict[str, Any] = {
@@ -65,6 +66,8 @@ def build_market_context(
         ctx["morning_open_price"] = str(morning_open_price)
     if days_to_expiry is not None:
         ctx["days_to_expiry"] = int(days_to_expiry)
+    if open_min_order_qty is not None and int(open_min_order_qty) > 1:
+        ctx["open_min_order_qty"] = int(open_min_order_qty)
     return ctx
 
 
@@ -317,6 +320,7 @@ def _roll_day_if_needed(
     state["continuation_stopped"] = False
     state["night_had_open_fill"] = False
     state["night_reference"] = None
+    state["learned_min_open_qty"] = None
     if is_live_roll:
         # Process rolled live into a brand-new trading day; never backfill stale broker trades into it.
         state["startup_inferred_day"] = trading_day

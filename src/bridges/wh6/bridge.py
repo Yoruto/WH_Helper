@@ -25,7 +25,7 @@ from bridges.wh6.guard import (
 )
 from bridges.wh6.launcher import launch_and_login_wh6
 from bridges.wh6.reader import AccountSnapshot as WH6AccountSnapshot, read_account_snapshot
-from bridges.wh6.recovery import RecoveryConfig, WH6RecoveryManager, _MANUAL_AUTH_ERROR_CODES
+from bridges.wh6.recovery import RecoveryConfig, TerminalPhase, WH6RecoveryManager, _MANUAL_AUTH_ERROR_CODES
 from bridges.wh6.rpa_actor import UiPriority, WH6UiActor
 from bridges.wh6.status import parse_row_filled_qty, parse_wh6_nonneg_int, parse_wh6_order_status
 from bridges.wh6.watchdog import WH6Watchdog
@@ -494,7 +494,14 @@ class WH6Bridge:
                 st.last_action = "NONE"
             if self._auto_start_watchdog and self._recovery_config.enabled and not st.auth_blocked:
                 self._watchdog.start()
-        elif not (st.reconcile_required or st.in_flight_uncertain or st.read_degraded or st.snapshot_pending):
+        elif not (
+            st.reconcile_required
+            or st.in_flight_uncertain
+            or st.read_degraded
+            or st.snapshot_pending
+            or st.phase == TerminalPhase.DEGRADED_POPUP
+            or st.last_action in {"UNKNOWN_POPUP_OBSERVED", "UNEXPECTED_CONFIRM_OBSERVED", "SAFE_DISMISS_FAILED"}
+        ):
             st.auto_recovering = False
 
     def notify_core_reconciled(
@@ -695,6 +702,14 @@ class WH6Bridge:
             remaining = self._recovery._collect_dialogs(pid)
             still_present = any(int(d.hwnd) == target_hwnd for d in remaining)
             final_ok = dismissed_ok and not still_present
+            if final_ok and not remaining:
+                st_rec = self._recovery.state
+                if st_rec.phase == TerminalPhase.DEGRADED_POPUP or st_rec.last_action in {
+                    "UNKNOWN_POPUP_OBSERVED",
+                    "UNEXPECTED_CONFIRM_OBSERVED",
+                    "SAFE_DISMISS_FAILED",
+                }:
+                    self._recovery.mark_terminal_verified_ready(action="HEALTHY")
             return {
                 "ok": final_ok,
                 "dismissed": final_ok,
@@ -1751,7 +1766,12 @@ class WH6Bridge:
         st.read_degraded = False
         if positions is not None and orders is not None:
             st.snapshot_pending = False
-            if not st.auth_blocked and not st.reconcile_required:
+            popup_blocked = st.phase == TerminalPhase.DEGRADED_POPUP or st.last_action in {
+                "UNKNOWN_POPUP_OBSERVED",
+                "UNEXPECTED_CONFIRM_OBSERVED",
+                "SAFE_DISMISS_FAILED",
+            }
+            if not st.auth_blocked and not st.reconcile_required and not popup_blocked:
                 st.auto_recovering = False
         # Merely reading lists does NOT clear reconcile_required / in_flight_uncertain;
         # Core automatic reconciliation invokes notify_core_reconciled() after verifying outcomes.

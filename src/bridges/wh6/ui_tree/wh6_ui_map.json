@@ -51,7 +51,7 @@
       "tab_name": "损盈单"
     },
     "ORDER_SMALL_WINDOW": {
-      "title_contains": ["下单"],
+      "title_contains": ["下单小窗口"],
       "class_name": "#32770",
       "parent": "MAIN_WINDOW",
       "controls": {
@@ -121,6 +121,14 @@
       "name": "safe_cpu_status_report",
       "category": "SAFE_DISMISS",
       "title_keywords": ["CPU状态报告"],
+      "body_keywords": [],
+      "dismiss_buttons": [],
+      "allow_wm_close": true
+    },
+    {
+      "name": "safe_network_status_report",
+      "category": "SAFE_DISMISS",
+      "title_keywords": ["网络状况报告"],
       "body_keywords": [],
       "dismiss_buttons": [],
       "allow_wm_close": true

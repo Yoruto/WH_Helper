@@ -26,6 +26,10 @@ from workbench.services.ai_supervisor.observers import (
     append_popup_rule_suggestion,
     read_sanitized_logs,
 )
+from workbench.services.ai_supervisor.runbook import (
+    build_dynamic_sop_card,
+    lookup_troubleshooting_guide,
+)
 from workbench.services.ai_supervisor.protocol import (
     FULL_AUTONOMY_TOOLS,
     MUTATING_TOOLS,
@@ -48,14 +52,35 @@ _SEVERITY_RANK = {"ERROR": 3, "WARN": 2, "INFO": 1}
 
 _SYSTEM_PROMPT = (
     "你是 WH_Helper（文华财经 6 模拟版交易工作台）的受控自治运维代理。\n"
-    "严格遵守以下不可违背的安全边界：\n"
-    "1. 你无权也绝不能尝试下单、撤单、改策略核心参数或直接修改 state.json。\n"
+    "核心使命：在严格遵守安全边界的前提下，排除阻塞与故障，保证交易程序持续正常运行。\n"
+    "严格遵守以下安全边界：\n"
+    "1. 你无权也绝不能尝试下单、撤单、改策略核心参数；严禁绕过单写者直接改磁盘 state.json，仅在确认状态文件损坏或状态长期卡死且有最新完整账户快照佐证时，才可调用受控工具 repair_strategy_state。\n"
     "2. 只能使用已开放的白名单工具，遵循「观察(Observe) -> 诊断(Diagnose) -> 处置(Act) -> 复检验证(Verify)」闭环；同类只读工具（如 get_recent_logs）一次调用足够获取信息，避免重复调用浪费步数。\n"
-    "3. 同一故障指纹下，若先前尝试某工具未恢复，禁止盲目重复同一无效动作，应升级更合适手段或精准分流。\n"
-    "4. 遇到账号不匹配、验证码、凭证无效、磁盘空间不足、状态保存失败等无法靠重启解决的问题，必须调用 notify_operator 给出清晰的中文排障步骤，严禁重启。\n"
-    "5. 如果工作台正在自动更新、退出、或存在在途发单边界（WRITE_SEND），必须立即停止处置。\n"
-    "6. 最终中文回复首行请输出分流标签之一：[TRIAGE:SELF_HEALED]、[TRIAGE:NEEDS_OPERATOR]、[TRIAGE:NEEDS_CODE_FIX] 或 [TRIAGE:DIAGNOSED_ONLY]，随后简明总结：根因判断、已执行动作及复检结果、是否需要人工或改码。"
+    "3. 对于未知 WH6 弹窗：交易、风控、认证三类弹窗由系统物理拦截严禁操作；其余未知弹窗（包括提示、公告、断线重连、强制版本升级等）均允许你在解析标题、正文和按钮后，以「保证程序持续正常运行」为唯一目标自主选择确认或关闭按钮（或 wm_close）。\n"
+    "4. 同一故障指纹下，若先前尝试某工具未恢复，禁止盲目重复同一无效动作，应升级更合适手段或精准分流。\n"
+    "5. 遇到账号不匹配、验证码、凭证无效、磁盘空间不足、状态保存失败等无法靠重启解决的问题，必须调用 notify_operator 给出清晰的中文排障步骤，严禁重启。\n"
+    "6. 如果工作台正在自动更新、退出、或存在在途发单边界（WRITE_SEND），必须立即停止处置。\n"
+    "7. 最终中文回复首行请输出分流标签之一：[TRIAGE:SELF_HEALED]、[TRIAGE:NEEDS_OPERATOR]、[TRIAGE:NEEDS_CODE_FIX] 或 [TRIAGE:DIAGNOSED_ONLY]，随后简明总结：根因判断、已执行动作及复检结果、是否需要人工或改码。"
 )
+
+
+def is_china_futures_trading_time_beijing(now: datetime | None = None) -> bool:
+    """Return True during China futures day/night active windows (Mon-Fri day/night + Tue-Sat 00:00-02:35)."""
+    bj = (now or datetime.now(_BEIJING)).astimezone(_BEIJING)
+    wd = bj.weekday()  # Mon=0 .. Sun=6
+    hhmm = bj.hour * 100 + bj.minute
+
+    if wd == 5:
+        return hhmm <= 235
+    if wd == 6:
+        return False
+    if 850 <= hhmm <= 1135 or 1255 <= hhmm <= 1520:
+        return True
+    if hhmm >= 2050:
+        return True
+    if wd in {1, 2, 3, 4} and hhmm <= 235:
+        return True
+    return False
 
 
 def _extract_error_codes(health: dict[str, Any]) -> list[str]:
@@ -232,6 +257,7 @@ class AISupervisor:
         backup_manager: ConfigBackupManager | None = None,
         on_audit: Callable[[str], None] | None = None,
         monotonic: Callable[[], float] | None = None,
+        trading_time_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.host = host
@@ -247,6 +273,7 @@ class AISupervisor:
         self._memory = IncidentMemory()
         self._on_audit = on_audit
         self._monotonic = monotonic or time.monotonic
+        self._trading_time_fn = trading_time_fn
 
         self._stop_event = threading.Event()
         self._wakeup_event = threading.Event()
@@ -324,11 +351,29 @@ class AISupervisor:
         norm_summary = re.sub(r"\d+", "#", event.summary[:60])
         return f"{event.event_type}:{norm_summary}"
 
+    def _is_non_trading_silenced(self) -> bool:
+        if not self.config.non_trading_silent:
+            return False
+        if self._trading_time_fn is not None:
+            try:
+                return not bool(self._trading_time_fn())
+            except Exception:
+                return False
+        host_fn = getattr(self.host, "is_trading_time", None)
+        if callable(host_fn):
+            try:
+                return not bool(host_fn())
+            except Exception:
+                return False
+        return False
+
     def notify_event(self, event: SupervisorEvent) -> None:
         """Push a real-time fault event to wake the supervisor immediately (non-blocking)."""
         if not self.config.auto_monitor_enabled:
             return
         if self._shutdown_paused.is_set() or self._update_paused.is_set():
+            return
+        if self._is_non_trading_silenced():
             return
         key = self._event_dedup_key(event)
         now = self._monotonic()
@@ -538,6 +583,12 @@ class AISupervisor:
                 res = (
                     fn() if callable(fn) else {"ok": False, "code": "E_TOOL_ERROR", "message": "宿主未实现配置健康检查"}
                 )
+            elif name == "lookup_troubleshooting_guide":
+                res = lookup_troubleshooting_guide(
+                    topic=str(arguments.get("topic") or ""),
+                    error_code=str(arguments.get("error_code") or ""),
+                    keyword=str(arguments.get("keyword") or ""),
+                )
             elif name == "dismiss_non_trading_dialog":
                 fn = getattr(self.host, "dismiss_non_trading_dialog", None)
                 if not callable(fn):
@@ -631,6 +682,17 @@ class AISupervisor:
                     )
                 else:
                     res = {"ok": False, "code": "E_TOOL_ERROR", "message": "宿主未实现过期合约停用"}
+            elif name == "repair_strategy_state":
+                fn = getattr(self.host, "repair_strategy_state", None)
+                if callable(fn):
+                    res = fn(
+                        action=str(arguments.get("action") or ""),
+                        contract_id=str(arguments.get("contract_id") or ""),
+                        reason=str(arguments.get("reason") or "AI 受控状态修复"),
+                        backup_manager=self.backup_manager,
+                    )
+                else:
+                    res = {"ok": False, "code": "E_TOOL_ERROR", "message": "宿主未实现受控状态修复"}
             elif name == "cleanup_stale_local_artifacts":
                 fn = getattr(self.host, "cleanup_stale_local_artifacts", None)
                 if callable(fn):
@@ -819,10 +881,12 @@ class AISupervisor:
             prior_unresolved = self._memory.get_unresolved_count(fingerprint, now_mono)
             prior_hint = self._memory.format_prior_attempts(fingerprint, now_mono)
 
+            sop_card = build_dynamic_sop_card(trigger_reason, health, active_codes)
             prompt_parts = [
                 f"触发原因：{trigger_reason}",
                 f"故障指纹：{fingerprint}",
                 f"当前运行模式：{self.config.mode}",
+                sop_card,
                 f"脱敏健康快照：\n{redact_sensitive_text(json.dumps(health, ensure_ascii=False))}",
             ]
             if prior_hint:
@@ -1084,6 +1148,8 @@ class AISupervisor:
             return None
         if self._shutdown_paused.is_set() or self._update_paused.is_set():
             return None
+        if self._is_non_trading_silenced():
+            return None
         if self.host.is_shutting_down() or self.host.is_update_in_progress():
             return None
         ev = self._pop_next_event()
@@ -1110,6 +1176,9 @@ class AISupervisor:
             self._stall_since = None
             return None
         if self.host.is_shutting_down() or self.host.is_update_in_progress():
+            self._stall_since = None
+            return None
+        if self._is_non_trading_silenced():
             self._stall_since = None
             return None
 

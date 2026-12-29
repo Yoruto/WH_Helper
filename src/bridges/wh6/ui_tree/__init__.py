@@ -2,6 +2,7 @@
 
 from bridges.wh6.ui_tree.classifier import ScreenClassifier, VisibleWindowSnapshot
 from bridges.wh6.ui_tree.popup_guard import (
+    FORBIDDEN_DIALOG_BUTTON_KEYWORDS,
     NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS,
     SAFE_NON_TRADING_DISMISS_BUTTONS,
     DialogObservation,
@@ -30,6 +31,7 @@ from bridges.wh6.ui_tree.win32_adapter import (
 __all__ = [
     "ControlSpec",
     "DialogObservation",
+    "FORBIDDEN_DIALOG_BUTTON_KEYWORDS",
     "NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS",
     "PopupCategory",
     "PopupDecision",

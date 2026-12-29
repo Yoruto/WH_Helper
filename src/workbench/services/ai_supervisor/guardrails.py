@@ -53,6 +53,7 @@ _WRITE_SEND_SENSITIVE_TOOLS = frozenset(
         "reset_wh6_ui_focus",
         "sync_wh6_watchlist",
         "dismiss_non_trading_dialog",
+        "repair_strategy_state",
         "cleanup_hung_or_duplicate_wh6",
         "restart_wh6_terminal",
         "request_workbench_restart",
@@ -62,22 +63,25 @@ _WRITE_SEND_SENSITIVE_TOOLS = frozenset(
 
 _RESTART_TOOLS = frozenset({"restart_wh6_terminal", "request_workbench_restart"})
 
-# Mirror of non-confirming safe button whitelist for defense-in-depth local validation.
-_SAFE_NON_TRADING_BUTTONS = frozenset(
-    {
-        "关闭",
-        "取消",
-        "否",
-        "稍后",
-        "暂不",
-        "以后再说",
-        "以后提醒",
-        "跳过",
-        "我知道了",
-        "知道了",
-        "不再提醒",
-        "忽略",
-    }
+# Defense-in-depth blocklist for button labels implying trading/risk/auth actions.
+_FORBIDDEN_DIALOG_BUTTON_KEYWORDS: tuple[str, ...] = (
+    "买入",
+    "卖出",
+    "买开",
+    "卖开",
+    "买平",
+    "卖平",
+    "平仓",
+    "撤单",
+    "改单",
+    "下单",
+    "反手",
+    "清仓",
+    "强平",
+    "爆仓",
+    "实盘",
+    "登录",
+    "验证",
 )
 
 _PER_TOOL_COOLDOWN_SECONDS: dict[str, float] = {
@@ -88,6 +92,7 @@ _PER_TOOL_COOLDOWN_SECONDS: dict[str, float] = {
     "notify_operator": 300.0,
     "export_code_fix_report": 180.0,
     "dismiss_non_trading_dialog": 10.0,
+    "repair_strategy_state": 30.0,
     "switch_ctp_front": 120.0,
     "cleanup_hung_or_duplicate_wh6": 120.0,
 }
@@ -271,12 +276,19 @@ class RemediationGuardrails:
                 )
             if method == "click_button":
                 btn = str(tool_args.get("button_text") or "").strip()
-                if not btn or btn not in _SAFE_NON_TRADING_BUTTONS:
+                if not btn or len(btn) > 32:
                     return GuardrailDecision(
                         False,
                         "E_DIALOG_BUTTON_NOT_ALLOWED",
-                        f"按钮 {btn!r} 不在非确认安全按钮白名单内，已在本地护栏拦截",
+                        f"按钮文字无效: {btn!r}，已在本地护栏拦截",
                     )
+                for bad_kw in _FORBIDDEN_DIALOG_BUTTON_KEYWORDS:
+                    if bad_kw in btn:
+                        return GuardrailDecision(
+                            False,
+                            "E_DIALOG_BUTTON_NOT_ALLOWED",
+                            f"按钮 {btn!r} 包含受保护交易/风控/认证关键词 {bad_kw!r}，已在本地护栏拦截",
+                        )
 
         if tool_name in _WRITE_SEND_SENSITIVE_TOOLS and host.is_write_send_in_flight():
             return GuardrailDecision(

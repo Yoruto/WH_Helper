@@ -30,6 +30,7 @@ READ_ONLY_TOOLS = frozenset(
         "inspect_strategy_and_symbols",
         "probe_ctp_connectivity",
         "inspect_config_health",
+        "lookup_troubleshooting_guide",
     }
 )
 POPUP_TOOLS = frozenset({"dismiss_non_trading_dialog"})
@@ -50,6 +51,7 @@ L2_TOOLS = frozenset(
         "cleanup_hung_or_duplicate_wh6",
         "repair_wh6_exe_path",
         "disable_invalid_or_expired_symbols",
+        "repair_strategy_state",
         "cleanup_stale_local_artifacts",
         "rollback_last_ai_config_change",
     }
@@ -65,6 +67,7 @@ FULL_AUTONOMY_TOOLS = frozenset(
         "cleanup_hung_or_duplicate_wh6",
         "repair_wh6_exe_path",
         "disable_invalid_or_expired_symbols",
+        "repair_strategy_state",
         "cleanup_stale_local_artifacts",
         "rollback_last_ai_config_change",
     }
@@ -155,12 +158,38 @@ WHITELISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
-    # --- Domain B: Safe Non-Trading Dialog Dismissal (active_full + dual hard guardrails) ---
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_troubleshooting_guide",
+            "description": "按需查阅 WH_Helper 内置快速定位手册与全量错误码字典（零副作用；可按主题 topic、错误码 error_code 或关键字 keyword 检索，全留空则返回主题目录）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "enum": ["popup", "ctp", "wh6_ui", "state", "config", "crash", "modules"],
+                        "description": "可选：按排障主题精确查阅（弹窗/CTP行情/WH6控件/策略状态/配置/崩溃工单/源码模块表）",
+                    },
+                    "error_code": {
+                        "type": "string",
+                        "description": "可选：查询指定错误码（如 E208、E642、E_WH6_LOCK_TIMEOUT、ACCOUNT_MISMATCH）的中文释义与处理建议",
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "可选：按关键字跨手册和错误码检索（如 2411、flow、day_stop、升级、OCCLUDED）",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    # --- Domain B: Safe Non-Trading Dialog Handling (active_full + dual hard guardrails) ---
     {
         "type": "function",
         "function": {
             "name": "dismiss_non_trading_dialog",
-            "description": "安全关闭经确认属于非交易提示/公告/升级提醒的未知 WH6 弹窗（仅 active_full 模式；本地强制拦截任何交易确认、风控告警、验证码与「确定/是」按钮）。",
+            "description": "处理除交易、风控、认证三类以外的未知 WH6 弹窗（包括系统通知、公告、断线重连提示、强制版本升级弹窗等；仅 active_full 模式）。解析弹窗标题、正文与按钮后，以「保证程序持续正常运行」为目标自主选择确认或关闭按钮（或 wm_close）；交易/风控/认证弹窗及下单类按钮由本地代码强制拦截。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -168,13 +197,16 @@ WHITELISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     "method": {
                         "type": "string",
                         "enum": ["click_button", "wm_close"],
-                        "description": "优先 click_button 点击安全非确认按钮；无安全按钮的纯公告框可用 wm_close",
+                        "description": "优先 click_button 点击最有利于程序继续正常运行的可见按钮（确认或关闭）；无合适按钮时可用 wm_close",
                     },
                     "button_text": {
                         "type": "string",
-                        "description": "method=click_button 时的按钮文字（仅允许 关闭/取消/否/稍后/暂不/以后再说/跳过/我知道了/知道了/不再提醒/忽略）",
+                        "description": "method=click_button 时的可见按钮文字（如 确定/确认/是/立即更新/立即升级/关闭/取消/否/稍后/我知道了 等；严禁交易/认证动作按钮）",
                     },
-                    "reason": {"type": "string", "description": "判定该弹窗为非交易安全提示的简明依据"},
+                    "reason": {
+                        "type": "string",
+                        "description": "判定该弹窗不属于交易/风控/认证及选择该按钮以保证程序正常运行的依据",
+                    },
                     "suggested_rule": {
                         "type": "string",
                         "description": "可选：建议沉淀到 wh6_ui_map.json 的简短英文规则名",
@@ -295,6 +327,38 @@ WHITELISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     "reason": {"type": "string", "description": "停用原因"},
                 },
                 "required": ["reason"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "repair_strategy_state",
+            "description": "极端故障下经由 strategy_core 单写者通道受控修复策略状态（仅 active_full 模式；执行前自动备份 state.json 并强制核验最新完整账户快照，严禁跳过已绑定真实委托号的挂单或清除当日真实风控）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "restore_corrupted_state",
+                            "archive_stuck_pending_order",
+                            "resync_symbol_from_snapshot",
+                            "prune_orphan_or_stale_state",
+                        ],
+                        "description": "受控修复动作：restore_corrupted_state（从备份或新鲜快照恢复损坏的 state.json）、archive_stuck_pending_order（归档无真实委托号且账户无活动委托的长期卡死 pending_order）、resync_symbol_from_snapshot（按最新账户快照对齐僵死 position/close_plan）、prune_orphan_or_stale_state（清理无仓无单的孤儿合约或跨日脏状态）",
+                    },
+                    "contract_id": {
+                        "type": "string",
+                        "description": "目标合约代码（archive_stuck_pending_order / resync_symbol_from_snapshot 必填；其余可选）",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "必须修复该状态的简明技术原因与证据",
+                    },
+                },
+                "required": ["action", "reason"],
                 "additionalProperties": False,
             },
         },

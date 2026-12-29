@@ -60,6 +60,7 @@ class AISupervisorConfig:
     model: str = DEFAULT_MODEL
     reasoner_model: str = DEFAULT_REASONER_MODEL
     enable_reasoner_escalation: bool = True
+    non_trading_silent: bool = True
     api_key: str = ""
     key_source: str = ""  # "vault" | "env" | "config" | ""
     poll_interval_seconds: float = 10.0
@@ -107,6 +108,7 @@ class AISupervisorConfig:
             "model": self.model,
             "reasoner_model": self.reasoner_model,
             "enable_reasoner_escalation": self.enable_reasoner_escalation,
+            "non_trading_silent": self.non_trading_silent,
             "has_api_key": bool(self.api_key.strip()),
             "key_source": self.key_source,
             "max_incidents_per_day": self.max_incidents_per_day,
@@ -121,6 +123,7 @@ class AISupervisorConfig:
             "model": self.model,
             "reasoner_model": self.reasoner_model,
             "enable_reasoner_escalation": self.enable_reasoner_escalation,
+            "non_trading_silent": self.non_trading_silent,
             "poll_interval_seconds": self.poll_interval_seconds,
             "stall_threshold_seconds": self.stall_threshold_seconds,
             "cooldown_seconds": self.cooldown_seconds,
@@ -146,6 +149,7 @@ class AISupervisorConfig:
         model: str = DEFAULT_MODEL,
         reasoner_model: str = DEFAULT_REASONER_MODEL,
         enable_reasoner_escalation: bool = True,
+        non_trading_silent: bool = True,
         api_key: str = "",
         key_source: str = "",
         poll_interval_seconds: float = 10.0,
@@ -181,6 +185,7 @@ class AISupervisorConfig:
             model=clean_model,
             reasoner_model=clean_reasoner,
             enable_reasoner_escalation=bool(enable_reasoner_escalation),
+            non_trading_silent=bool(non_trading_silent),
             api_key=clean_key,
             key_source=clean_source if clean_key else "",
             poll_interval_seconds=max(2.0, float(poll_interval_seconds)),
@@ -286,6 +291,7 @@ class AISupervisorConfigStore:
                 model=str(raw.get("model", DEFAULT_MODEL)),
                 reasoner_model=str(raw.get("reasoner_model", DEFAULT_REASONER_MODEL)),
                 enable_reasoner_escalation=bool(raw.get("enable_reasoner_escalation", True)),
+                non_trading_silent=bool(raw.get("non_trading_silent", True)),
                 api_key=api_key,
                 key_source=key_source,
                 poll_interval_seconds=float(raw.get("poll_interval_seconds", 10.0)),

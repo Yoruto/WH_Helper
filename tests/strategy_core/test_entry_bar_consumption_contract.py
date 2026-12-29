@@ -649,5 +649,127 @@ class EntryBarConsumptionContractTests(unittest.TestCase):
         self.assertGreater(st_ext["reject_cooldown_until"], 0.0)
 
 
+class ChaseCapMinTickContractTests(unittest.TestCase):
+    """Verify cap_distance floors at max(1, tick_size, round(open_offset * ratio))."""
+
+    @staticmethod
+    def _build_cj_market(
+        last: str, bid1: str, *, include_tick_size: bool = True, tick_size: str = "5"
+    ) -> tuple[dict, dict]:
+        t = "2026-12-29T09:18:00+08:00"
+        tick = {
+            "last": last,
+            "day_high": "5015",
+            "day_low": "4935",
+            "open": "5015",
+            "bid1": bid1,
+            "ask1": str(float(bid1) + float(tick_size)),
+            "upper_limit": "5425",
+            "lower_limit": "4715",
+            "native_time": t,
+            "candle_id": "2026-12-29 09:18",
+            "quality": "VALID",
+        }
+        if include_tick_size:
+            tick["tick_size"] = tick_size
+        market = {
+            "contract_id": "CZCE.CJ705",
+            "session_open": "2026-12-29T09:00:00+08:00",
+            "session_close": "2026-12-29T15:00:00+08:00",
+            "entry_close": "2026-12-29T15:00:00+08:00",
+            "liquidation_at": "2026-12-29T15:00:00+08:00",
+            "opening_session": True,
+            "days_to_expiry": 141,
+            "morning_open_price": "5015",
+            "available": "1000000",
+            "equity": "1000000",
+            "risk_ratio": "0",
+            "margin": "0",
+            "frozen_margin": "0",
+            "pending_margin": "0",
+            "symbol_margin": "0",
+            "multiplier": "5",
+            "margin_per_lot": "3500",
+            "wall_reads": {
+                k: t
+                for k in (
+                    "opening_observation",
+                    "session",
+                    "opening",
+                    "entry_close",
+                    "quote_age",
+                    "close",
+                    "chase",
+                    "cooldown",
+                    "submit",
+                    "pending_start",
+                    "price_context",
+                )
+            },
+            "tick": tick,
+        }
+        return {"wall_time": t}, market
+
+    def test_cj705_one_tick_floor_allows_first_tick_and_blocks_second_tick(self) -> None:
+        """CJ705 (tick=5, open_offset=66, ratio=0.03): cap floors at 5 -> band 4944 allows 4945, blocks 4940."""
+        spec = {
+            "contract_id": "CZCE.CJ705",
+            "tick_size": "5",
+            "multiplier": "5",
+            "open_offset": "66",
+            "stop_offset": "25",
+            "profit_offset": "60",
+            "half_close_ratio": "0.5",
+            "hysteresis_points": "0",
+            "order_volume": 1,
+        }
+        settings = _ru_settings(entry_slip_ratio="0.03", chase_slip_ratio="0.05", chase_window_minutes="1")
+
+        # 4945 is within [4944, 4949] -> enters SHORT with cap=4944.0
+        frame, market = self._build_cj_market("4945", "4945")
+        res = ordinary_entry(default_symbol_state(), frame, market, spec, settings, active_symbols=1, open_symbols=0)
+        self.assertEqual(res["reason"], "NORMAL_ENTRY")
+        self.assertEqual(res["target"]["theory"], "4949.0")
+        self.assertEqual(res["target"]["cap"], "4944.0")
+
+        # Falls back to spec["tick_size"] when tick lacks tick_size
+        frame, market_no_tick = self._build_cj_market("4945", "4945", include_tick_size=False)
+        res_fallback = ordinary_entry(
+            default_symbol_state(), frame, market_no_tick, spec, settings, active_symbols=1, open_symbols=0
+        )
+        self.assertEqual(res_fallback["reason"], "NORMAL_ENTRY")
+        self.assertEqual(res_fallback["target"]["cap"], "4944.0")
+
+        # 4940 (< 4944) -> still blocked by CHASE_CAP_EXCEEDED
+        frame, market_deep = self._build_cj_market("4940", "4940")
+        res_deep = ordinary_entry(
+            default_symbol_state(), frame, market_deep, spec, settings, active_symbols=1, open_symbols=0
+        )
+        self.assertEqual(res_deep["reason"], "CHASE_CAP_EXCEEDED")
+
+    def test_sub_unit_tick_keeps_unit_floor(self) -> None:
+        """Sub-1 tick contracts (e.g. tick_size=0.02) still keep the legacy minimum floor of 1.0."""
+        spec = {
+            "contract_id": "SHFE.au2702",
+            "tick_size": "0.02",
+            "multiplier": "1000",
+            "open_offset": "8.5",
+            "stop_offset": "2.0",
+            "profit_offset": "7.5",
+            "half_close_ratio": "0.5",
+            "hysteresis_points": "0",
+            "order_volume": 1,
+        }
+        settings = _ru_settings(entry_slip_ratio="0.03", chase_slip_ratio="0.05", chase_window_minutes="1")
+        frame, market = self._build_cj_market("5006.0", "5006.0", tick_size="0.02")
+        market["contract_id"] = "SHFE.au2702"
+        market["tick"]["day_high"] = "5015"
+        market["tick"]["day_low"] = "5005"
+        res = ordinary_entry(default_symbol_state(), frame, market, spec, settings, active_symbols=1, open_symbols=0)
+        self.assertEqual(res["reason"], "NORMAL_ENTRY")
+        self.assertEqual(res["target"]["theory"], "5006.5")
+        self.assertEqual(res["target"]["cap"], "5005.5")
+
+
 if __name__ == "__main__":
     unittest.main()

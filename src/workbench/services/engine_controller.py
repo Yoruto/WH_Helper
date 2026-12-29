@@ -21,7 +21,7 @@ from contracts import (
 )
 from strategy_core.runtime import MultiSymbolRunner, ReconcilePendingResult, reconcile_pending_orders_once
 from strategy_core.scheduling import TradingCalendar, invalid_calendar_sentinel, load_trading_calendar
-from strategy_core.state import StateStoreError
+from strategy_core.state import StateStoreError, repair_persisted_state
 from workbench.error_catalog import translate_exception
 from workbench.services.account_service import AccountService
 from workbench.services.models import ShutdownResult
@@ -87,6 +87,8 @@ class EngineWorker(QThread):
         self._runner_lock = threading.Lock()
         self._runner: MultiSymbolRunner | None = None
         self._staged_trade: dict[str, Any] | None = None
+        self._repair_lock = threading.Lock()
+        self._pending_repair: tuple[dict[str, Any], threading.Event, dict[str, Any]] | None = None
 
     def request_stop(self) -> None:
         self._stop_flag = True
@@ -94,6 +96,41 @@ class EngineWorker(QThread):
     def request_reconcile(self) -> None:
         """Ask the running EngineWorker to run an immediate Core reconciliation cycle."""
         self._reconcile_requested = True
+
+    def request_state_repair(
+        self,
+        *,
+        action: str,
+        contract_id: str = "",
+        snapshot: AccountSnapshot | None = None,
+        current_trading_day: str = "",
+        min_stuck_seconds: float = 60.0,
+        reason: str = "",
+        timeout: float = 8.0,
+    ) -> dict[str, Any]:
+        """Execute a single-writer state repair on the strategy worker thread with bounded wait."""
+        if not self.isRunning() or self._stop_flag:
+            return {"ok": False, "code": "E_ENGINE_NOT_RUNNING", "message": "策略引擎未在运行"}
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        payload = {
+            "action": action,
+            "contract_id": contract_id,
+            "snapshot": snapshot,
+            "current_trading_day": current_trading_day,
+            "min_stuck_seconds": min_stuck_seconds,
+            "reason": reason,
+        }
+        with self._repair_lock:
+            if self._pending_repair is not None:
+                return {"ok": False, "code": "E_BUSY", "message": "已有状态修复请求正在排队执行"}
+            self._pending_repair = (payload, done, box)
+        if not done.wait(timeout=max(1.0, float(timeout))):
+            with self._repair_lock:
+                if self._pending_repair is not None and self._pending_repair[1] is done:
+                    self._pending_repair = None
+            return {"ok": False, "code": "E_TIMEOUT", "message": "策略内核单写者状态修复超时"}
+        return dict(box.get("result") or {"ok": False, "code": "E_TOOL_ERROR", "message": "状态修复无返回结果"})
 
     def _ensure_bridge_prepared(self) -> None:
         """Auto-connect or launch-and-login bridge on engine start without blocking startup."""
@@ -177,6 +214,23 @@ class EngineWorker(QThread):
             last_status = 0.0
             last_bridge_warn = 0.0
             while not self._stop_flag:
+                pending_repair = None
+                with self._repair_lock:
+                    if self._pending_repair is not None:
+                        pending_repair = self._pending_repair
+                        self._pending_repair = None
+                if pending_repair is not None:
+                    repair_kwargs, repair_done, repair_box = pending_repair
+                    try:
+                        repair_box["result"] = runner.repair_state(**repair_kwargs)
+                    except Exception as repair_exc:
+                        repair_box["result"] = {
+                            "ok": False,
+                            "code": "E_TOOL_ERROR",
+                            "message": f"状态修复执行异常: {translate_exception(repair_exc)}",
+                        }
+                    finally:
+                        repair_done.set()
                 force_reconcile = self._reconcile_requested
                 if force_reconcile:
                     self._reconcile_requested = False
@@ -205,6 +259,16 @@ class EngineWorker(QThread):
             crash_fatal = isinstance(exc, StateStoreError)
             self.log_line.emit(f"[ERROR] 引擎异常退出: {crashed_reason}")
         finally:
+            with self._repair_lock:
+                if self._pending_repair is not None:
+                    _, repair_done, repair_box = self._pending_repair
+                    self._pending_repair = None
+                    repair_box["result"] = {
+                        "ok": False,
+                        "code": "E_ENGINE_STOPPED",
+                        "message": "策略引擎已退出，状态修复请求未执行",
+                    }
+                    repair_done.set()
             with self._runner_lock:
                 self._runner = None
             if runner is not None:
@@ -413,6 +477,43 @@ class WorkbenchEngineController(QObject):
                 error_message="策略引擎运行中，请通过策略内核请求即时核对",
             )
         return reconcile_pending_orders_once(state_path, snapshot, now_ts=now_ts, bridge=bridge)
+
+    def repair_state(
+        self,
+        *,
+        state_path: Path,
+        action: str,
+        contract_id: str = "",
+        snapshot: AccountSnapshot | None = None,
+        configured_contracts: tuple[str, ...] | list[str] = (),
+        symbols_by_contract: Mapping[str, Mapping[str, Any]] | None = None,
+        current_trading_day: str = "",
+        min_stuck_seconds: float = 60.0,
+        reason: str = "",
+        timeout: float = 8.0,
+    ) -> dict[str, Any]:
+        """Run a controlled single-writer state repair via the active worker or Core persisted store."""
+        if self.is_running() and self.engine_worker is not None:
+            return self.engine_worker.request_state_repair(
+                action=action,
+                contract_id=contract_id,
+                snapshot=snapshot,
+                current_trading_day=current_trading_day,
+                min_stuck_seconds=min_stuck_seconds,
+                reason=reason,
+                timeout=timeout,
+            )
+        return repair_persisted_state(
+            state_path,
+            action=action,
+            contract_id=contract_id,
+            snapshot=snapshot,
+            configured_contracts=configured_contracts,
+            symbols_by_contract=symbols_by_contract,
+            current_trading_day=current_trading_day,
+            min_stuck_seconds=min_stuck_seconds,
+            reason=reason,
+        )
 
     def update_trade_settings(self, snapshot: dict[str, Any]) -> None:
         if self.engine_worker is not None and hasattr(self.engine_worker, "update_trade_settings"):

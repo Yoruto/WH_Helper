@@ -13,6 +13,7 @@ from typing import Any, Collection, Mapping
 from uuid import uuid4
 
 from contracts import AccountSnapshot, Order, OrderStatus, is_terminal_order_status
+from contracts.instruments import parse_min_open_volume_reject
 from strategy_core.domain.values import decimal_text
 from strategy_core.execution.types import BrokerOrderState, CancelStatus, SendState
 from strategy_core.scheduling.sessions import resolve_session_window
@@ -967,6 +968,44 @@ def record_fill_from_order(
     if position_cycle_id is not None:
         row["position_cycle_id"] = position_cycle_id
     fills.append(row)
+
+
+MAX_LEARNED_MIN_OPEN_VOLUME = 10
+
+
+def maybe_learn_min_open_volume(
+    symbol_state: dict[str, Any],
+    *,
+    attempted_qty: int,
+    reason: str | None,
+    max_volume: int | None = None,
+) -> int | None:
+    """Update ``learned_min_open_qty`` when an OPEN order is rejected for being below exchange min lots.
+
+    If the broker reject text states an explicit minimum integer >= 2, jump directly to it
+    (capped by ``max_volume`` when supplied). Otherwise step up by ``+1`` above the rejected
+    quantity, strictly bounded by ``min(max_volume, MAX_LEARNED_MIN_OPEN_VOLUME)`` so an
+    unexpected message can never escalate indefinitely.
+    """
+    is_min_reject, explicit_min = parse_min_open_volume_reject(reason)
+    if not is_min_reject:
+        return None
+    current = max(1, int(symbol_state.get("learned_min_open_qty") or 1))
+    attempted = max(1, int(attempted_qty or 1))
+    if explicit_min is not None:
+        next_min = explicit_min
+        cap = max(1, int(max_volume)) if max_volume is not None else max(1, explicit_min)
+    else:
+        next_min = max(current, attempted) + 1
+        cap = (
+            max(1, min(int(max_volume), MAX_LEARNED_MIN_OPEN_VOLUME))
+            if max_volume is not None
+            else MAX_LEARNED_MIN_OPEN_VOLUME
+        )
+    if next_min <= current or next_min > cap:
+        return None
+    symbol_state["learned_min_open_qty"] = next_min
+    return next_min
 
 
 def record_open_reject(
@@ -2201,7 +2240,19 @@ def reconcile_symbol_state(
                             CancelStatus.UNKNOWN.value,
                         }
                         if not strategy_initiated_cancel:
-                            record_open_reject(symbol_state)
+                            learned_min = (
+                                maybe_learn_min_open_volume(
+                                    symbol_state,
+                                    attempted_qty=int(order.quantity or pending.get("original_qty") or 1),
+                                    reason=order.raw_status,
+                                )
+                                if order.status == OrderStatus.REJECTED
+                                else None
+                            )
+                            if learned_min is not None:
+                                warnings.append(f"MIN_OPEN_LEARNED:{learned_min}")
+                            else:
+                                record_open_reject(symbol_state)
                     if order.offset != "OPEN":
                         reduce_terminated_this_step = True
                         _finalize_reduce_full_close_if_confirmed(
