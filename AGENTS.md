@@ -93,6 +93,10 @@ python -X utf8 -c "import contracts, strategy_core, bridges.mock, bridges.wh6, w
    - `_internal/bridges/wh6/ui_tree/wh6_ui_map.json` 与 `_internal/build_info.json` 齐全；
    - 生成 `dist/WH_Helper_v<version>-win64.zip` 与 `.sha256` 校验文件。
 3. **可选 Inno Setup 安装器（保留备选，非默认交付）**：若确需安装器，通过 `release/WH_Helper.iss` 生成 `dist/WH_Helper_v<version>_Setup.exe`，同样仅允许内置 `.local/wh6_credentials_release.json`（保留 `onlyifdoesntexist`，升级时不覆盖用户已修改的账号）。
+4. **极狐（`jihulab.com`）`app-green` 轻载荷热更新发布**：
+   - 构建：`python -X utf8 release/build_green.py --tag v<version> --update-payload-only`；
+   - 上传：通过 `python -X utf8 release/publish_update.py --host jihulab.com --project-id 389806 --version <version> --archive dist/WH_Helper_v<version>-app-green.zip --ref main --token-file .local/jihulab_publish_token.txt --publish`；
+   - 本机发布写令牌仅保存在已被 `.gitignore` 忽略的 `.local/jihulab_publish_token.txt`（单行纯文本，仅限本项目本机使用），严禁写入受跟踪文件、严禁打印明文、严禁打入任何发布包或安装器。
 
 ---
 

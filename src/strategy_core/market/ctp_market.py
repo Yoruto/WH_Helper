@@ -399,6 +399,8 @@ class SubprocessCtpMarketClient:
         python_executable: str | None = None,
         worker_command_override: list[str] | None = None,
         worker_env_override: dict[str, str] | None = None,
+        fallback_front_urls: Iterable[str] = (),
+        connect_timeout_seconds: float = 15.0,
         clock_mono_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         self.config = config
@@ -407,6 +409,15 @@ class SubprocessCtpMarketClient:
         self._command_override = list(worker_command_override) if worker_command_override else None
         self._env_override = dict(worker_env_override) if worker_env_override is not None else None
         self._clock_mono_ns = clock_mono_ns
+        front_candidates: list[str] = []
+        for raw_url in (config.front_url, *fallback_front_urls):
+            clean = str(raw_url or "").strip()
+            if clean and clean not in front_candidates:
+                front_candidates.append(clean)
+        self._front_urls: list[str] = front_candidates or ([config.front_url] if config.front_url else [])
+        self._current_front_index: int = 0
+        self._connect_timeout_seconds: float = max(0.0, float(connect_timeout_seconds))
+        self._connect_started_mono_ns: int = 0
         self._mailbox = LatestSlotMailbox(max_contracts=min(512, max(64, config.max_queue_size)))
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
@@ -572,6 +583,21 @@ class SubprocessCtpMarketClient:
             old_handle = self._spawn_worker_locked()
         self._reap_worker(old_handle, timeout_seconds=0.5, graceful=False)
 
+    def _active_front_url_locked(self) -> str:
+        if self._front_urls:
+            idx = self._current_front_index % len(self._front_urls)
+            return self._front_urls[idx]
+        return self.config.front_url
+
+    def _advance_front_locked(self) -> tuple[str, str]:
+        old_front = self._active_front_url_locked()
+        if len(self._front_urls) > 1:
+            self._current_front_index = (self._current_front_index + 1) % len(self._front_urls)
+            new_front = self._front_urls[self._current_front_index]
+            self.config = replace(self.config, front_url=new_front)
+            return old_front, new_front
+        return old_front, old_front
+
     def _spawn_worker_locked(self) -> _WorkerHandle | None:
         old_handle = self._detach_worker_locked(send_stop=False)
         cmd = (
@@ -579,9 +605,11 @@ class SubprocessCtpMarketClient:
             if self._command_override is not None
             else resolve_ctp_worker_command(self._python_override)
         )
+        now_ns = self._clock_mono_ns()
         self._worker_epoch += 1
         self._state = "CONNECTING"
-        self._last_worker_activity_mono_ns = self._clock_mono_ns()
+        self._last_worker_activity_mono_ns = now_ns
+        self._connect_started_mono_ns = now_ns
         self._worker_heartbeat_seen = False
         self._reason = None
         self._received_valid_quote = False
@@ -620,7 +648,7 @@ class SubprocessCtpMarketClient:
                 "boot_id": self.boot_id,
                 "worker_epoch": epoch,
                 "front_profile_id": self.config.front_profile_id,
-                "front_url": self.config.front_url,
+                "front_url": self._active_front_url_locked(),
                 "broker_id": self.config.broker_id,
                 "contracts": sorted(self._contracts),
             }
@@ -849,6 +877,8 @@ class SubprocessCtpMarketClient:
                     self._last_worker_activity_mono_ns = self._clock_mono_ns()
                     self._state = next_state
                     self._reason = next_reason
+                    if next_state in {"SUBSCRIBING", "WAITING_FIRST_QUOTE", "READY"}:
+                        self._connect_started_mono_ns = 0
                     if next_state == "DEGRADED":
                         if isinstance(next_reason, str) and next_reason.startswith("CTP_MD_LOGIN_FAILED:"):
                             # Pre-open / transient login failure (e.g. ErrorID=7) keeps TCP up without
@@ -948,7 +978,11 @@ class SubprocessCtpMarketClient:
                         self._clear_sub_failure_for_inst_locked(bare_inst)
             self._mailbox.publish(snap)
 
-    def _schedule_reconnect_locked(self, reason: str) -> None:
+    def _schedule_reconnect_locked(self, reason: str, *, rotate_front: bool = False) -> None:
+        if rotate_front and len(self._front_urls) > 1:
+            self._advance_front_locked()
+        elif self._reconnect_attempts >= 2 and len(self._front_urls) > 1:
+            self._advance_front_locked()
         backoff = self.config.reconnect_backoff_seconds or (1.0,)
         delay_s = backoff[min(self._reconnect_attempts, len(backoff) - 1)]
         self._reconnect_attempts += 1
@@ -961,6 +995,19 @@ class SubprocessCtpMarketClient:
         old_handle: _WorkerHandle | None = None
         with self._lock:
             if (
+                not self._stopped
+                and self._proc is not None
+                and self._proc.poll() is None
+                and self._state == "CONNECTING"
+                and self._connect_timeout_seconds > 0
+                and self._connect_started_mono_ns > 0
+                and (now_ns - self._connect_started_mono_ns) >= int(self._connect_timeout_seconds * 1_000_000_000)
+            ):
+                old_front = self._active_front_url_locked()
+                self._schedule_reconnect_locked(f"CTP_CONNECT_TIMEOUT:{old_front}", rotate_front=True)
+                self._next_reconnect_mono_ns = None
+                old_handle = self._spawn_worker_locked()
+            elif (
                 not self._stopped
                 and self._worker_heartbeat_seen
                 and self._proc is not None
@@ -1060,7 +1107,13 @@ class SubprocessCtpMarketClient:
                     "message": "行情客户端已停止或未启用",
                 }
             if front_url and str(front_url).strip():
-                self.config = replace(self.config, front_url=str(front_url).strip())
+                clean_front = str(front_url).strip()
+                if clean_front in self._front_urls:
+                    self._current_front_index = self._front_urls.index(clean_front)
+                else:
+                    self._front_urls.insert(0, clean_front)
+                    self._current_front_index = 0
+                self.config = replace(self.config, front_url=clean_front)
             self._reconnect_attempts = 0
             self._next_reconnect_mono_ns = None
             old_handle = self._detach_worker_locked(send_stop=True)

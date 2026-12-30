@@ -182,6 +182,7 @@ class EngineWorker(QThread):
             active_bridge_name = self.bridge.get_status().bridge_name
             runner = MultiSymbolRunner(
                 ctp_front=self.config.get("ctp_front", "tcp://182.254.243.31:30011"),
+                ctp_front_fallbacks=tuple(self.config.get("ctp_front_fallbacks") or ()),
                 symbols=self.config["symbols"],
                 settings=initial_trade,
                 bridge=self.bridge,

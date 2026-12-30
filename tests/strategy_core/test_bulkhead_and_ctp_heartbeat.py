@@ -251,6 +251,94 @@ class TestCoreAndUpdaterResilience(unittest.TestCase):
             self.assertNotIn("--auto-start", invoked_cmds[2])
             self.assertIn("--bridge", invoked_cmds[2])
 
+    def test_ctp_connecting_timeout_rotates_fallback_front_even_with_heartbeats(self) -> None:
+        clock_ns = {"t": 1_000_000_000}
+        client = SubprocessCtpMarketClient(
+            CtpFeedConfig(
+                enabled=True,
+                front_url="tcp://182.254.243.31:30011",
+                reconnect_backoff_seconds=(1.0,),
+            ),
+            boot_id="boot-failover",
+            fallback_front_urls=(
+                "tcp://182.254.243.31:30011",
+                "tcp://182.254.243.31:30012",
+                "tcp://182.254.243.31:30013",
+            ),
+            connect_timeout_seconds=15.0,
+            clock_mono_ns=lambda: clock_ns["t"],
+        )
+        self.assertEqual(
+            client._front_urls,
+            [
+                "tcp://182.254.243.31:30011",
+                "tcp://182.254.243.31:30012",
+                "tcp://182.254.243.31:30013",
+            ],
+        )
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        client._proc = fake_proc
+        client._worker_epoch = 1
+        client._state = "CONNECTING"
+        client._connect_started_mono_ns = clock_ns["t"]
+
+        # Worker sends HEARTBEAT frames continuously while 30011 hangs before OnFrontConnected
+        clock_ns["t"] += 10_000_000_000
+        client._handle_worker_line(
+            json.dumps(
+                {
+                    "protocol": _IPC_PROTOCOL_VERSION,
+                    "kind": "HEARTBEAT",
+                    "boot_id": "boot-failover",
+                    "worker_epoch": 1,
+                }
+            ),
+            1,
+        )
+        client.poll_supervision()
+        self.assertEqual(client.config.front_url, "tcp://182.254.243.31:30011")
+
+        # After 15s total in CONNECTING, must rotate to 30012 and respawn worker
+        from unittest.mock import patch
+
+        clock_ns["t"] += 6_000_000_000
+        with patch.object(client, "_spawn_worker_locked", return_value=None) as spawn_mock:
+            client.poll_supervision()
+        spawn_mock.assert_called_once()
+        self.assertEqual(client.config.front_url, "tcp://182.254.243.31:30012")
+
+        # Once protocol handshake succeeds (WAITING_FIRST_QUOTE), connect timer is cleared
+        client._worker_epoch = 2
+        client._connect_started_mono_ns = clock_ns["t"]
+        client._handle_worker_line(
+            json.dumps(
+                {
+                    "protocol": _IPC_PROTOCOL_VERSION,
+                    "kind": "STATE",
+                    "boot_id": "boot-failover",
+                    "worker_epoch": 2,
+                    "state": "WAITING_FIRST_QUOTE",
+                }
+            ),
+            2,
+        )
+        self.assertEqual(client._connect_started_mono_ns, 0)
+
+    def test_supervisor_detects_persistent_connecting_and_reconnecting_feed(self) -> None:
+        from workbench.services.ai_supervisor.supervisor import _detect_persistent_stall_reason
+
+        for bad_state in ("ERROR", "DISCONNECTED", "CONNECTING", "RECONNECTING"):
+            reason = _detect_persistent_stall_reason({"engine_running": True, "feed_state": bad_state, "healthy": True})
+            self.assertIsNotNone(reason)
+            self.assertIn(bad_state, str(reason))
+        self.assertIsNone(
+            _detect_persistent_stall_reason({"engine_running": True, "feed_state": "READY", "healthy": True})
+        )
+        self.assertIsNone(
+            _detect_persistent_stall_reason({"engine_running": False, "feed_state": "CONNECTING", "healthy": True})
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

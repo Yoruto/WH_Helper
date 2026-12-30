@@ -120,7 +120,12 @@ def _detect_persistent_stall_reason(health: dict[str, Any]) -> str | None:
         return f"策略引擎异常退出 ({health.get('engine_error') or 'ENGINE_CRASHED'})"
     if health.get("blocking_popup_detected"):
         return "检测到持续阻断弹窗"
-    if health.get("engine_running") and str(health.get("feed_state") or "").upper() in {"ERROR", "DISCONNECTED"}:
+    if health.get("engine_running") and str(health.get("feed_state") or "").upper() in {
+        "ERROR",
+        "DISCONNECTED",
+        "CONNECTING",
+        "RECONNECTING",
+    }:
         return f"CTP 行情持续异常 ({health.get('feed_state')})"
     if health.get("read_degraded") and not health.get("healthy", True):
         return "终端账户读取持续降级"
@@ -172,7 +177,7 @@ def _is_complex_trigger(trigger_reason: str, health: dict[str, Any]) -> bool:
             bool(health.get("blocking_popup_detected")),
             bool(health.get("read_degraded")),
             bool(health.get("launch_exhausted")),
-            str(health.get("feed_state") or "").upper() in {"ERROR", "DISCONNECTED"},
+            str(health.get("feed_state") or "").upper() in {"ERROR", "DISCONNECTED", "CONNECTING", "RECONNECTING"},
         )
         if cond
     )

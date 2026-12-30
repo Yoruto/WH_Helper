@@ -2253,12 +2253,14 @@ class MultiSymbolRunner:
         market_feed: MarketFeed | None = None,
         calendar: TradingCalendar | None = None,
         ctp_front: str = "tcp://182.254.243.31:30011",
+        ctp_front_fallbacks: tuple[str, ...] | list[str] = (),
         broker_id: str = "9999",
         state_path: str | Path = ".local/wh6-bridge/state.json",
         check_execution_allowed: Callable[[], tuple[bool, str]] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.ctp_front = ctp_front
+        self.ctp_front_fallbacks = tuple(str(x).strip() for x in ctp_front_fallbacks if str(x).strip())
         self.broker_id = broker_id
         self.settings = settings
         self.bridge = bridge
@@ -2289,6 +2291,7 @@ class MultiSymbolRunner:
         self._pending_settings: dict[str, Any] | None = None
         self.client: MarketFeed = market_feed or create_ctp_market_client(
             ctp_front,
+            fallback_front_urls=self.ctp_front_fallbacks,
             broker_id=broker_id,
         )
 

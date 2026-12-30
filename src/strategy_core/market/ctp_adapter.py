@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import importlib.util
 import os
 from pathlib import Path
@@ -38,6 +39,8 @@ def resolve_ctp_python(preferred: str | Path | None = None) -> str:
 def create_ctp_market_client(
     front_url: str,
     *,
+    fallback_front_urls: Iterable[str] = (),
+    connect_timeout_seconds: float = 15.0,
     broker_id: str | None = None,
     front_profile_id: str | None = None,
     credential_reference: str | None = None,
@@ -61,6 +64,8 @@ def create_ctp_market_client(
             boot_id=boot_id,
             worker_command_override=worker_cmd,
             worker_env_override=worker_env,
+            fallback_front_urls=fallback_front_urls,
+            connect_timeout_seconds=connect_timeout_seconds,
         )
 
     py_exe = resolve_ctp_python(python_executable)
@@ -78,6 +83,8 @@ def create_ctp_market_client(
         python_executable=py_exe,
         worker_command_override=worker_cmd,
         worker_env_override=worker_env,
+        fallback_front_urls=fallback_front_urls,
+        connect_timeout_seconds=connect_timeout_seconds,
     )
 
 
