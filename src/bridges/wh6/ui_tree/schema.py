@@ -39,12 +39,27 @@ class ScreenNode:
 
 
 @dataclass(frozen=True)
+class TransitionAction:
+    """One concrete UI action (menu/mouse/hotkey/close) used to traverse a transition."""
+
+    action_type: str
+    action: str
+
+
+@dataclass(frozen=True)
 class UITransition:
     source: str
     target: str
     action_type: str
     action: str
     cost: int = 1
+    fallbacks: tuple[TransitionAction, ...] = ()
+    auto_routable: bool = True
+
+    @property
+    def actions(self) -> tuple[TransitionAction, ...]:
+        """Ordered action chain: primary action followed by fallback actions."""
+        return (TransitionAction(self.action_type, self.action), *self.fallbacks)
 
 
 @dataclass(frozen=True)
@@ -125,6 +140,11 @@ def load_ui_map(path: str | Path | None = None) -> WH6UIMap:
             action_type=t["action_type"],
             action=t["action"],
             cost=int(t.get("cost", 1)),
+            fallbacks=tuple(
+                TransitionAction(action_type=fb["action_type"], action=fb["action"])
+                for fb in (t.get("fallbacks") or ())
+            ),
+            auto_routable=bool(t.get("auto_routable", True)),
         )
         for t in (raw.get("transitions") or ())
     )

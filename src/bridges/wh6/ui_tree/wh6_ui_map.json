@@ -9,6 +9,19 @@
         "order_toolbar": {"description": "主窗内嵌下单工具条"}
       }
     },
+    "LOGIN_DIALOG": {
+      "title_contains": [],
+      "class_name": "#32770",
+      "parent": "MAIN_WINDOW",
+      "controls": {
+        "account_edit": {"automation_id": "1001", "control_type": "Edit"},
+        "password_edit": {"automation_id": "1967", "control_type": "Edit"},
+        "captcha_edit": {"automation_id": "3824", "control_type": "Edit"},
+        "captcha_label": {"automation_id": "3825", "control_type": "Text"},
+        "login_btn": {"automation_id": "1970", "control_type": "Button"},
+        "status_label": {"automation_id": "2069", "control_type": "Text"}
+      }
+    },
     "ACCOUNT_WINDOW": {
       "title_contains": ["模拟", "账户"],
       "class_name": "#32770",
@@ -75,7 +88,8 @@
     }
   },
   "transitions": [
-    {"source": "MAIN_WINDOW", "target": "ACCOUNT_WINDOW", "action_type": "hotkey", "action": "CTRL+~", "cost": 1},
+    {"source": "MAIN_WINDOW", "target": "LOGIN_DIALOG", "action_type": "menu_command", "action": "账户>登录交易账户", "fallbacks": [{"action_type": "hotkey", "action": "CTRL+~"}], "cost": 1},
+    {"source": "MAIN_WINDOW", "target": "ACCOUNT_WINDOW", "action_type": "menu_command", "action": "账户>期货账户>账户大窗口", "fallbacks": [{"action_type": "hotkey", "action": "CTRL+~"}], "cost": 1},
     {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_POSITIONS", "action_type": "click_tab", "action": "持仓", "cost": 1},
     {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_TRADES", "action_type": "click_tab", "action": "成交", "cost": 1},
     {"source": "ACCOUNT_WINDOW", "target": "ACCOUNT_WINDOW:TAB_PRE_ORDER", "action_type": "click_tab", "action": "预备单", "cost": 1},
@@ -89,9 +103,9 @@
     {"source": "ACCOUNT_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
     {"source": "ACCOUNT_WINDOW:TAB_POSITIONS", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
     {"source": "ACCOUNT_WINDOW:TAB_TRADES", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
-    {"source": "MAIN_WINDOW", "target": "ORDER_SMALL_WINDOW", "action_type": "hotkey", "action": "ALT+1", "cost": 1},
+    {"source": "MAIN_WINDOW", "target": "ORDER_SMALL_WINDOW", "action_type": "hotkey", "action": "ALT+1", "cost": 99, "auto_routable": false},
     {"source": "ORDER_SMALL_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
-    {"source": "MAIN_WINDOW", "target": "ORDER_LARGE_WINDOW", "action_type": "hotkey", "action": "SPACE", "cost": 1},
+    {"source": "MAIN_WINDOW", "target": "ORDER_LARGE_WINDOW", "action_type": "menu_command", "action": "账户>期货账户>下单大窗口", "fallbacks": [{"action_type": "hotkey", "action": "SPACE"}], "cost": 1},
     {"source": "ORDER_LARGE_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1},
     {"source": "REVIEW_WINDOW", "target": "MAIN_WINDOW", "action_type": "close_window", "action": "WM_CLOSE", "cost": 1}
   ],

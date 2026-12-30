@@ -191,6 +191,121 @@ class WH6UITreeTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "E_UI_BLOCKING_POPUP")
 
+    def test_menu_command_fallbacks_and_non_routable_order_small_window(self) -> None:
+        from unittest.mock import patch
+
+        from bridges.wh6.ui_tree import TransitionAction, win32_adapter
+
+        by_edge = {(t.source, t.target): t for t in self.ui_map.transitions}
+        self.assertIn("LOGIN_DIALOG", self.ui_map.nodes)
+        login_tr = by_edge[("MAIN_WINDOW", "LOGIN_DIALOG")]
+        self.assertEqual(
+            login_tr.actions,
+            (
+                TransitionAction("menu_command", "账户>登录交易账户"),
+                TransitionAction("hotkey", "CTRL+~"),
+            ),
+        )
+        acct_tr = by_edge[("MAIN_WINDOW", "ACCOUNT_WINDOW")]
+        self.assertEqual(
+            acct_tr.actions,
+            (
+                TransitionAction("menu_command", "账户>期货账户>账户大窗口"),
+                TransitionAction("hotkey", "CTRL+~"),
+            ),
+        )
+        large_tr = by_edge[("MAIN_WINDOW", "ORDER_LARGE_WINDOW")]
+        self.assertEqual(
+            large_tr.actions,
+            (
+                TransitionAction("menu_command", "账户>期货账户>下单大窗口"),
+                TransitionAction("hotkey", "SPACE"),
+            ),
+        )
+
+        # ORDER_SMALL_WINDOW must NOT be auto-routable from MAIN_WINDOW via BFS.
+        small_tr = by_edge[("MAIN_WINDOW", "ORDER_SMALL_WINDOW")]
+        self.assertFalse(small_tr.auto_routable)
+        router = UIRouter(self.ui_map)
+        with self.assertRaises(BridgeError) as ctx:
+            router.plan_path("MAIN_WINDOW", "ORDER_SMALL_WINDOW")
+        self.assertEqual(ctx.exception.code, "E_UI_NO_PATH")
+
+        # execute_ui_transition uses menu_command first and skips hotkey when menu succeeds.
+        main_win = VisibleWindowSnapshot(hwnd=1, title="WH6 模拟", class_name="Afx:Main", is_foreground=True)
+        hotkeys: list[str] = []
+        menus: list[str] = []
+        with (
+            patch.object(win32_adapter, "collect_visible_windows", return_value=[main_win]),
+            patch.object(win32_adapter, "restore_and_focus"),
+            patch.object(
+                win32_adapter,
+                "invoke_menu_command",
+                side_effect=lambda _h, path: menus.append(path) or True,
+            ),
+            patch.object(win32_adapter, "_send_hotkey", side_effect=lambda a: hotkeys.append(a)),
+            patch.object(win32_adapter.time, "sleep"),
+        ):
+            win32_adapter.execute_ui_transition(4242, self.ui_map, acct_tr, main_hwnd=1)
+        self.assertEqual(menus, ["账户>期货账户>账户大窗口"])
+        self.assertEqual(hotkeys, [])
+
+        # When menu_command returns False, execute_ui_transition automatically falls back to hotkey.
+        menus.clear()
+        with (
+            patch.object(win32_adapter, "collect_visible_windows", return_value=[main_win]),
+            patch.object(win32_adapter, "restore_and_focus"),
+            patch.object(
+                win32_adapter,
+                "invoke_menu_command",
+                side_effect=lambda _h, path: menus.append(path) or False,
+            ),
+            patch.object(win32_adapter, "_send_hotkey", side_effect=lambda a: hotkeys.append(a)),
+            patch.object(win32_adapter.time, "sleep"),
+        ):
+            win32_adapter.execute_ui_transition(4242, self.ui_map, acct_tr, main_hwnd=1)
+        self.assertEqual(menus, ["账户>期货账户>账户大窗口"])
+        self.assertEqual(hotkeys, ["CTRL+~"])
+
+    def test_ensure_account_window_prefers_menu_command_over_ctrl_tilde(self) -> None:
+        from unittest.mock import patch
+
+        from bridges.wh6 import window as wh6_win
+        from bridges.wh6.guard import WH6ProcessInfo
+
+        info = WH6ProcessInfo(
+            pid=5001,
+            exe_path="D:\\wh6\\mytrader_wh.exe",
+            main_hwnd=1001,
+            wh6_version="6.8.977",
+            masked_account="131*****959",
+            caption="WH6模拟 131*****959",
+        )
+        opened = [False]
+        clock = [100.0]
+        hotkeys: list[int] = []
+        menu_calls: list[int] = []
+
+        def _fake_menu(h: int) -> bool:
+            menu_calls.append(h)
+            opened[0] = True
+            return True
+
+        with (
+            patch.object(wh6_win, "verify_simulation_process", return_value=info),
+            patch.object(wh6_win, "find_account_window", side_effect=lambda _pid: 7777 if opened[0] else None),
+            patch.object(wh6_win, "close_order_small_windows", return_value=0),
+            patch.object(wh6_win, "restore_and_focus"),
+            patch.object(wh6_win, "_open_account_window_via_menu", side_effect=_fake_menu),
+            patch.object(wh6_win, "_send_ctrl_tilde", side_effect=lambda: hotkeys.append(1)),
+            patch.object(wh6_win.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(wh6_win.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)),
+        ):
+            hwnd = wh6_win.ensure_account_window(5001, open_if_missing=True, timeout=4.0)
+        self.assertEqual(hwnd, 7777)
+        self.assertEqual(menu_calls, [1001])
+        self.assertEqual(hotkeys, [])
+
 
 if __name__ == "__main__":
     unittest.main()

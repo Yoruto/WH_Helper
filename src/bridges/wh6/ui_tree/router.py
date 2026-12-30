@@ -26,6 +26,8 @@ class UIRouter:
         self.popup_guard = popup_guard or PopupGuard(ui_map)
         self._adj: dict[str, list[UITransition]] = {}
         for tr in ui_map.transitions:
+            if not tr.auto_routable:
+                continue
             self._adj.setdefault(tr.source, []).append(tr)
 
     def plan_path(self, source: str, target: str) -> list[UITransition]:

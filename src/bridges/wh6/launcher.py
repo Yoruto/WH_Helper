@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass
 import json
 import os
@@ -36,6 +35,7 @@ from bridges.wh6.rpa_preflight import (
     safe_show_window_restore,
     send_message_timeout,
 )
+from bridges.wh6.ui_tree import invoke_menu_command
 from bridges.wh6.window import close_order_small_windows, ensure_account_window, restore_and_focus
 from contracts import BridgeError, resolve_app_path
 
@@ -568,263 +568,9 @@ def _ensure_main_window_foreground(main_hwnd: int) -> bool:
     return _is_hwnd_pid_foreground(main_hwnd)
 
 
-_WM_USER = 0x0400
-_TB_GETBUTTON = _WM_USER + 23
-_TB_BUTTONCOUNT = _WM_USER + 24
-_TB_GETITEMRECT = _WM_USER + 29
-_TB_GETBUTTONTEXTW = _WM_USER + 75
-_MN_GETHMENU = 0x01E1
-_PROCESS_VM_OPS = 0x0008 | 0x0010 | 0x0020
-_MEM_COMMIT_RESERVE = 0x1000 | 0x2000
-_MEM_RELEASE = 0x8000
-_PAGE_READWRITE = 0x04
-_MF_GRAYED_OR_DISABLED = 0x0001 | 0x0002
-
-
-def _make_tbbutton_struct() -> type[ctypes.Structure]:
-    if ctypes.sizeof(ctypes.c_void_p) == 8:
-
-        class _TBBUTTON64(ctypes.Structure):
-            _fields_ = [
-                ("iBitmap", ctypes.c_int),
-                ("idCommand", ctypes.c_int),
-                ("fsState", ctypes.c_ubyte),
-                ("fsStyle", ctypes.c_ubyte),
-                ("bReserved", ctypes.c_ubyte * 6),
-                ("dwData", ctypes.c_uint64),
-                ("iString", ctypes.c_int64),
-            ]
-
-        return _TBBUTTON64
-
-    class _TBBUTTON32(ctypes.Structure):
-        _fields_ = [
-            ("iBitmap", ctypes.c_int),
-            ("idCommand", ctypes.c_int),
-            ("fsState", ctypes.c_ubyte),
-            ("fsStyle", ctypes.c_ubyte),
-            ("bReserved", ctypes.c_ubyte * 2),
-            ("dwData", ctypes.c_uint32),
-            ("iString", ctypes.c_int32),
-        ]
-
-    return _TBBUTTON32
-
-
-class _WIN32_RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
-
-
-def _find_toolbar_button_rect(main_hwnd: int, label: str) -> tuple[int, tuple[int, int, int, int]] | None:
-    """Locate a visible Win32 ToolbarWindow32 button matching ``label`` and return (tb_hwnd, client_rect)."""
-    tbs: list[int] = []
-
-    def _ccb(ch: int, _: Any) -> bool:
-        try:
-            if win32gui.GetClassName(ch) == "ToolbarWindow32" and win32gui.IsWindowVisible(ch):
-                tbs.append(ch)
-        except win32gui.error:
-            pass
-        return True
-
-    try:
-        win32gui.EnumChildWindows(main_hwnd, _ccb, None)
-    except win32gui.error:
-        return None
-    if not tbs:
-        return None
-
-    try:
-        target_pid = win32process.GetWindowThreadProcessId(main_hwnd)[1]
-    except win32gui.error:
-        return None
-    if not target_pid:
-        return None
-
-    kernel32 = ctypes.windll.kernel32
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    kernel32.VirtualAllocEx.restype = ctypes.c_void_p
-    kernel32.VirtualAllocEx.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-    ]
-    kernel32.VirtualFreeEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
-    kernel32.ReadProcessMemory.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-
-    hproc = kernel32.OpenProcess(_PROCESS_VM_OPS, 0, target_pid)
-    if not hproc:
-        return None
-    remote = kernel32.VirtualAllocEx(hproc, None, 1024, _MEM_COMMIT_RESERVE, _PAGE_READWRITE)
-    if not remote:
-        kernel32.CloseHandle(hproc)
-        return None
-
-    tbbutton_cls = _make_tbbutton_struct()
-    try:
-        remote_addr = int(remote)
-        for tb in tbs:
-            ok_cnt, cnt = send_message_timeout(tb, _TB_BUTTONCOUNT, 0, 0, timeout_ms=1000)
-            if not ok_cnt or cnt <= 0 or cnt > 64:
-                continue
-            for idx in range(int(cnt)):
-                ok_btn, _ = send_message_timeout(tb, _TB_GETBUTTON, idx, remote_addr, timeout_ms=1000)
-                if not ok_btn:
-                    continue
-                tbb = tbbutton_cls()
-                read_bytes = ctypes.c_size_t(0)
-                if not kernel32.ReadProcessMemory(
-                    hproc, ctypes.c_void_p(remote_addr), ctypes.byref(tbb), ctypes.sizeof(tbb), ctypes.byref(read_bytes)
-                ):
-                    continue
-                ok_txt, tlen = send_message_timeout(
-                    tb, _TB_GETBUTTONTEXTW, int(tbb.idCommand), remote_addr + 512, timeout_ms=1000
-                )
-                if not ok_txt or tlen <= 0 or tlen > 128:
-                    continue
-                buf = (ctypes.c_wchar * (int(tlen) + 1))()
-                if not kernel32.ReadProcessMemory(
-                    hproc,
-                    ctypes.c_void_p(remote_addr + 512),
-                    buf,
-                    (int(tlen) + 1) * ctypes.sizeof(ctypes.c_wchar),
-                    ctypes.byref(read_bytes),
-                ):
-                    continue
-                if buf.value.strip() != label:
-                    continue
-                ok_rc, _ = send_message_timeout(tb, _TB_GETITEMRECT, idx, remote_addr + 256, timeout_ms=1000)
-                if not ok_rc:
-                    continue
-                rc = _WIN32_RECT()
-                if not kernel32.ReadProcessMemory(
-                    hproc,
-                    ctypes.c_void_p(remote_addr + 256),
-                    ctypes.byref(rc),
-                    ctypes.sizeof(rc),
-                    ctypes.byref(read_bytes),
-                ):
-                    continue
-                if rc.right > rc.left and rc.bottom > rc.top:
-                    return tb, (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
-        return None
-    finally:
-        kernel32.VirtualFreeEx(hproc, remote, 0, _MEM_RELEASE)
-        kernel32.CloseHandle(hproc)
-
-
-def _find_popup_menu_hwnd(pid: int) -> int | None:
-    """Locate a visible Win32 popup menu (#32768) owned by ``pid``."""
-    found: list[int] = []
-
-    def _mcb(hwnd: int, _: Any) -> bool:
-        try:
-            if (
-                win32process.GetWindowThreadProcessId(hwnd)[1] == pid
-                and win32gui.IsWindowVisible(hwnd)
-                and win32gui.GetClassName(hwnd) == "#32768"
-            ):
-                found.append(hwnd)
-        except win32gui.error:
-            pass
-        return True
-
-    try:
-        win32gui.EnumWindows(_mcb, None)
-    except win32gui.error:
-        return None
-    return found[0] if found else None
-
-
-def _read_menu_command_id(menu_hwnd: int, text_contains: str) -> int | None:
-    """Read the command ID of an enabled menu item matching ``text_contains`` via MN_GETHMENU."""
-    ok_hm, hmenu = send_message_timeout(menu_hwnd, _MN_GETHMENU, 0, 0, timeout_ms=1000)
-    if not ok_hm or not hmenu:
-        return None
-    user32 = ctypes.windll.user32
-    cnt = int(user32.GetMenuItemCount(ctypes.c_void_p(int(hmenu))))
-    if cnt <= 0:
-        return None
-    for idx in range(cnt):
-        buf = ctypes.create_unicode_buffer(128)
-        user32.GetMenuStringW(ctypes.c_void_p(int(hmenu)), idx, buf, 128, win32con.MF_BYPOSITION)
-        if text_contains not in buf.value:
-            continue
-        state = int(user32.GetMenuState(ctypes.c_void_p(int(hmenu)), idx, win32con.MF_BYPOSITION))
-        if state == -1 or (state & _MF_GRAYED_OR_DISABLED):
-            return None
-        cmd_id = int(user32.GetMenuItemID(ctypes.c_void_p(int(hmenu)), idx))
-        return cmd_id if cmd_id > 0 else None
-    return None
-
-
-def _dismiss_popup_menu(main_hwnd: int, menu_hwnd: int | None) -> None:
-    try:
-        win32gui.PostMessage(main_hwnd, win32con.WM_CANCELMODE, 0, 0)
-    except win32gui.error:
-        pass
-    if menu_hwnd is not None:
-        try:
-            if win32gui.IsWindow(menu_hwnd):
-                win32gui.PostMessage(menu_hwnd, win32con.WM_KEYDOWN, win32con.VK_ESCAPE, 0)
-                win32gui.PostMessage(menu_hwnd, win32con.WM_KEYUP, win32con.VK_ESCAPE, 0)
-        except win32gui.error:
-            pass
-
-
 def _summon_login_dialog_via_account_menu(main_hwnd: int, *, wait_timeout: float = 1.0) -> bool:
     """Open WH6's trading login dialog via top menu '账户 -> 登录交易账户' (IME/hotkey-free)."""
-    try:
-        target_pid = win32process.GetWindowThreadProcessId(main_hwnd)[1]
-        if not target_pid:
-            return False
-        hit = _find_toolbar_button_rect(main_hwnd, "账户")
-        if hit is None:
-            return False
-        tb_hwnd, rc = hit
-        cx = (rc[0] + rc[2]) // 2
-        cy = (rc[1] + rc[3]) // 2
-        lparam = win32api.MAKELONG(cx, cy)
-        win32gui.PostMessage(tb_hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
-        time.sleep(0.04)
-        win32gui.PostMessage(tb_hwnd, win32con.WM_LBUTTONUP, 0, lparam)
-
-        menu_hwnd: int | None = None
-        cmd_id: int | None = None
-        try:
-            deadline = time.monotonic() + max(0.2, float(wait_timeout))
-            while time.monotonic() < deadline and menu_hwnd is None:
-                menu_hwnd = _find_popup_menu_hwnd(target_pid)
-                if menu_hwnd is None:
-                    time.sleep(0.05)
-            if menu_hwnd is None:
-                return False
-            cmd_id = _read_menu_command_id(menu_hwnd, "登录交易账户")
-        finally:
-            if menu_hwnd is not None:
-                _dismiss_popup_menu(main_hwnd, menu_hwnd)
-                time.sleep(0.15)
-        if cmd_id is None or cmd_id <= 0:
-            return False
-        win32gui.PostMessage(main_hwnd, win32con.WM_COMMAND, cmd_id, 0)
-        return True
-    except Exception:
-        return False
+    return invoke_menu_command(main_hwnd, "账户>登录交易账户", wait_timeout=wait_timeout)
 
 
 def _open_trading_login_dialog(main_hwnd: int, *, attempt: int = 0) -> bool:
@@ -845,10 +591,10 @@ def _open_trading_login_dialog(main_hwnd: int, *, attempt: int = 0) -> bool:
         if not _is_hwnd_pid_foreground(main_hwnd):
             restore_and_focus(main_hwnd)
             time.sleep(0.15)
-    # Primary: explicit menu action '账户 -> 登录交易账户' (dynamic WM_COMMAND ID, IME-safe).
-    if _summon_login_dialog_via_account_menu(main_hwnd):
+    # Alternate between menu command (even attempts, primary) and Ctrl+~ (odd attempts, fallback).
+    # Never fall back to Alt+1 (ORDER_SMALL_WINDOW).
+    if attempt % 2 == 0 and _summon_login_dialog_via_account_menu(main_hwnd):
         return True
-    # Fallback: Ctrl+~ (ACCOUNT_WINDOW). Never fall back to Alt+1 (ORDER_SMALL_WINDOW).
     _send_key_combo(win32con.VK_CONTROL, 0xC0)
     return True
 

@@ -144,8 +144,15 @@ def _send_ctrl_tilde() -> None:
     win32api.keybd_event(win32con.VK_CONTROL, scan_ctrl, win32con.KEYEVENTF_KEYUP, 0)
 
 
+def _open_account_window_via_menu(main_hwnd: int) -> bool:
+    """Open WH6's '账户大窗口' via top menu '账户>期货账户>账户大窗口' (IME/hotkey-free)."""
+    from bridges.wh6.ui_tree import invoke_menu_command
+
+    return invoke_menu_command(main_hwnd, "账户>期货账户>账户大窗口")
+
+
 def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = False, timeout: float = 3.0) -> int:
-    """Return the account window HWND, optionally opening it via Ctrl+~ on the verified sim main window."""
+    """Return the account window HWND, opening it via menu first and falling back to Ctrl+~."""
     info = verify_simulation_process(pid)
     hwnd = find_account_window(info.pid)
     if hwnd is not None:
@@ -157,7 +164,7 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
     close_order_small_windows(info.pid, wait_timeout=0.5)
     restore_and_focus(info.main_hwnd)
     # Wait briefly for WH6 to finish auto-opening/restoring its owned account dialog
-    # (e.g. immediately after login or un-minimize) so we do not send a toggle Ctrl+~
+    # (e.g. immediately after login or un-minimize) so we do not send a toggle action
     # that would close an account window that is already appearing.
     settle_deadline = min(deadline, time.monotonic() + min(0.8, max(0.25, float(timeout) * 0.25)))
     while time.monotonic() < settle_deadline:
@@ -175,7 +182,7 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
             close_order_small_windows(info.pid, wait_timeout=0.3)
             restore_and_focus(info.main_hwnd)
             time.sleep(0.15)
-            # Clear any sub-control focus trap before retrying Ctrl+~
+            # Clear any sub-control focus trap before retrying
             scan_esc = win32api.MapVirtualKey(win32con.VK_ESCAPE, 0)
             win32api.keybd_event(win32con.VK_ESCAPE, scan_esc, 0, 0)
             time.sleep(0.04)
@@ -184,7 +191,9 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
             hwnd = find_account_window(info.pid)
             if hwnd is not None:
                 return hwnd
-        _send_ctrl_tilde()
+        # Prefer explicit menu path on attempt 0; fall back to Ctrl+~ if menu fails or didn't open the dialog.
+        if not (attempt == 0 and _open_account_window_via_menu(info.main_hwnd)):
+            _send_ctrl_tilde()
         attempt_deadline = min(deadline, time.monotonic() + retry_wait)
         while time.monotonic() < attempt_deadline:
             hwnd = find_account_window(info.pid)
@@ -199,4 +208,4 @@ def ensure_account_window(pid: int | None = None, *, open_if_missing: bool = Fal
     hwnd = find_account_window(info.pid)
     if hwnd is not None:
         return hwnd
-    raise WH6SafetyError(f"发送 Ctrl+~ 后在 {timeout}s 内未检测到“账户大窗口”")
+    raise WH6SafetyError(f"打开“账户大窗口”（菜单及 Ctrl+~）后在 {timeout}s 内未检测到窗口")

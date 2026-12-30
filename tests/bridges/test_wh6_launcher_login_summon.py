@@ -412,24 +412,26 @@ class WH6LauncherLoginSummonTests(unittest.TestCase):
             self.assertEqual(sent, [])
 
     def test_summon_via_account_menu_uses_dynamic_command_id_and_dismisses_popup(self) -> None:
+        from bridges.wh6.ui_tree import win32_adapter
+
         posted: list[tuple[int, int, int, int]] = []
         dismissed: list[tuple[int, int | None]] = []
         with (
-            patch.object(launcher.win32process, "GetWindowThreadProcessId", return_value=(1, 4242)),
-            patch.object(launcher, "_find_toolbar_button_rect", return_value=(2002, (1327, 0, 1372, 36))),
+            patch.object(win32_adapter.win32process, "GetWindowThreadProcessId", return_value=(1, 4242)),
+            patch.object(win32_adapter, "find_toolbar_button_rect", return_value=(2002, (1327, 0, 1372, 36))),
             patch.object(
-                launcher.win32gui,
+                win32_adapter.win32gui,
                 "PostMessage",
                 side_effect=lambda h, m, w, lp: posted.append((h, m, w, lp)),
             ),
-            patch.object(launcher, "_find_popup_menu_hwnd", return_value=3003),
-            patch.object(launcher, "_read_menu_command_id", return_value=36083),
+            patch.object(win32_adapter, "find_popup_menu_hwnd", return_value=3003),
+            patch.object(win32_adapter, "read_menu_command_id", return_value=36083),
             patch.object(
-                launcher,
-                "_dismiss_popup_menu",
+                win32_adapter,
+                "dismiss_popup_menu",
                 side_effect=lambda main_h, menu_h: dismissed.append((main_h, menu_h)),
             ),
-            patch.object(launcher.time, "sleep"),
+            patch.object(win32_adapter.time, "sleep"),
         ):
             self.assertTrue(launcher._summon_login_dialog_via_account_menu(1001))
             self.assertEqual(dismissed, [(1001, 3003)])
@@ -439,24 +441,26 @@ class WH6LauncherLoginSummonTests(unittest.TestCase):
             self.assertEqual(len(tb_clicks), 2)
 
     def test_summon_via_account_menu_returns_false_when_item_missing_or_disabled(self) -> None:
+        from bridges.wh6.ui_tree import win32_adapter
+
         posted: list[tuple[int, int, int, int]] = []
         dismissed: list[tuple[int, int | None]] = []
         with (
-            patch.object(launcher.win32process, "GetWindowThreadProcessId", return_value=(1, 4242)),
-            patch.object(launcher, "_find_toolbar_button_rect", return_value=(2002, (1327, 0, 1372, 36))),
+            patch.object(win32_adapter.win32process, "GetWindowThreadProcessId", return_value=(1, 4242)),
+            patch.object(win32_adapter, "find_toolbar_button_rect", return_value=(2002, (1327, 0, 1372, 36))),
             patch.object(
-                launcher.win32gui,
+                win32_adapter.win32gui,
                 "PostMessage",
                 side_effect=lambda h, m, w, lp: posted.append((h, m, w, lp)),
             ),
-            patch.object(launcher, "_find_popup_menu_hwnd", return_value=3003),
-            patch.object(launcher, "_read_menu_command_id", return_value=None),
+            patch.object(win32_adapter, "find_popup_menu_hwnd", return_value=3003),
+            patch.object(win32_adapter, "read_menu_command_id", return_value=None),
             patch.object(
-                launcher,
-                "_dismiss_popup_menu",
+                win32_adapter,
+                "dismiss_popup_menu",
                 side_effect=lambda main_h, menu_h: dismissed.append((main_h, menu_h)),
             ),
-            patch.object(launcher.time, "sleep"),
+            patch.object(win32_adapter.time, "sleep"),
         ):
             self.assertFalse(launcher._summon_login_dialog_via_account_menu(1001))
             self.assertEqual(dismissed, [(1001, 3003)])
