@@ -41,6 +41,7 @@ L1_TOOLS = frozenset(
         "refresh_account_snapshot",
         "restart_ctp_worker",
         "reset_wh6_ui_focus",
+        "close_order_small_windows",
         "sync_wh6_watchlist",
     }
 )
@@ -64,6 +65,7 @@ NOTIFY_TOOLS = frozenset({"notify_operator", "export_code_fix_report"})
 FULL_AUTONOMY_TOOLS = frozenset(
     {
         "dismiss_non_trading_dialog",
+        "close_order_small_windows",
         "switch_ctp_front",
         "cleanup_hung_or_duplicate_wh6",
         "repair_wh6_exe_path",
@@ -278,6 +280,14 @@ WHITELISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "function": {
             "name": "reset_wh6_ui_focus",
             "description": "经单线程 STA Actor 还原最小化/被遮挡的 WH6 模拟交易窗口、复位交易面板焦点与持仓页签。",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_order_small_windows",
+            "description": "专用窄工具（仅 active_full 模式）：仅向已绑定 WH6 模拟进程中标题为「下单小窗口」的 #32770 窗口发送 WM_CLOSE（不点击任何按钮、不触碰确认框）。",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },

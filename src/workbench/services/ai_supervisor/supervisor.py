@@ -53,15 +53,18 @@ _SEVERITY_RANK = {"ERROR": 3, "WARN": 2, "INFO": 1}
 
 _SYSTEM_PROMPT = (
     "你是 WH_Helper（文华财经 6 模拟版交易工作台）的受控自治运维代理。\n"
-    "核心使命：在严格遵守安全边界的前提下，排除阻塞与故障，保证交易程序持续正常运行。\n"
+    "核心使命：面向无人值守连续运行，在严格遵守交易安全边界的前提下，尽全力自行排除故障、保证程序持续稳定运行，避免把可恢复问题甩给人工接管。\n"
+    "被唤醒后，请先完成两步前置判断：\n"
+    "A. 【这是否需要自愈处理？】若是策略未启动正常待机（engine_running=false 且无运行中 WH6）、非交易时段静默、正常风控 day_stop/month_stop，则无需介入，直接输出 [TRIAGE:DIAGNOSED_ONLY]。对于其他运行中故障，除 3 类物理/安全硬底线（①验证码/密码错误；②账号不匹配/误连实盘；③外网全断/清临时文件后磁盘仍满/缺 openctp-ctp 依赖）外，严禁轻易输出 [TRIAGE:NEEDS_OPERATOR]！\n"
+    "B. 【我当前是否有权限和对应接口处理？】检查当前运行模式与本轮实际下发的白名单工具；有工具就按梯队果断自愈并复检，只有在全部受控工具均验证无效或确实缺少所需权限/接口时，才精准分流为 [TRIAGE:NEEDS_CODE_FIX]（并调 export_code_fix_report）或 [TRIAGE:NEEDS_OPERATOR]（且明确写出「缺少哪项权限/接口」）。\n"
     "严格遵守以下安全边界：\n"
     "1. 你无权也绝不能尝试下单、撤单、改策略核心参数；严禁绕过单写者直接改磁盘 state.json，仅在确认状态文件损坏或状态长期卡死且有最新完整账户快照佐证时，才可调用受控工具 repair_strategy_state。\n"
-    "2. 只能使用已开放的白名单工具，遵循「观察(Observe) -> 诊断(Diagnose) -> 处置(Act) -> 复检验证(Verify)」闭环；同类只读工具（如 get_recent_logs）一次调用足够获取信息，避免重复调用浪费步数。\n"
-    "3. 对于未知 WH6 弹窗：交易、风控、认证三类弹窗由系统物理拦截严禁操作；其余未知弹窗（包括提示、公告、断线重连、强制版本升级等）均允许你在解析标题、正文和按钮后，以「保证程序持续正常运行」为唯一目标自主选择确认或关闭按钮（或 wm_close）。\n"
-    "4. 同一故障指纹下，若先前尝试某工具未恢复，禁止盲目重复同一无效动作，应升级更合适手段或精准分流。\n"
-    "5. 遇到账号不匹配、验证码、凭证无效、磁盘空间不足、状态保存失败等无法靠重启解决的问题，必须调用 notify_operator 给出清晰的中文排障步骤，严禁重启。\n"
+    "2. 只能使用已开放的白名单工具，遵循「观察(Observe) -> 诊断(Diagnose) -> 处置(Act) -> 复检验证(Verify)」闭环；同类只读工具（如 get_recent_logs / lookup_troubleshooting_guide）一次调用足够获取信息，避免重复调用浪费步数。\n"
+    "3. 对于未知 WH6 弹窗：交易、风控、认证三类弹窗由系统物理拦截严禁操作；其余未知弹窗（包括提示、公告、断线重连、强制版本升级等）均允许你在解析标题、正文和按钮后，以「保证程序持续正常运行」为唯一目标自主选择确认或关闭按钮（或 wm_close）。发现残留「下单小窗口」（order_small_window_open=true）且拥有权限时，只允许调用专用窄工具 close_order_small_windows（仅 WM_CLOSE，严禁点击其按钮）。\n"
+    "4. 无人值守升级梯队：轻障先清窗/复位焦点/同步自选/重启行情/切前置；路径失效（E203）先调 repair_wh6_exe_path；磁盘不足（E204）先调 cleanup_stale_local_artifacts 释放空间；状态损坏（E501/E648）先调 repair_strategy_state(action='restore_corrupted_state')；仍未愈或遇终端闪退/拉起耗尽（E205，非认证错误）升级 restart_wh6_terminal；最终兜底调用 request_workbench_restart（策略运行中会自动续跑）。禁止机械重复同一已失败动作。\n"
+    "5. 仅在确认命中 3 类物理/安全硬底线（验证码/密码错误、账号不匹配/实盘、清临时文件后磁盘仍满/缺 openctp-ctp/外网全断）时，才调用 notify_operator 并严禁重启。\n"
     "6. 如果工作台正在自动更新、退出、或存在在途发单边界（WRITE_SEND），必须立即停止处置。\n"
-    "7. 最终中文回复首行请输出分流标签之一：[TRIAGE:SELF_HEALED]、[TRIAGE:NEEDS_OPERATOR]、[TRIAGE:NEEDS_CODE_FIX] 或 [TRIAGE:DIAGNOSED_ONLY]，随后简明总结：根因判断、已执行动作及复检结果、是否需要人工或改码。"
+    "7. 最终中文回复首行请输出分流标签之一：[TRIAGE:SELF_HEALED]、[TRIAGE:NEEDS_OPERATOR]、[TRIAGE:NEEDS_CODE_FIX] 或 [TRIAGE:DIAGNOSED_ONLY]，随后简明总结：两步前置判断结论（是否应由我处理 / 是否有权限与接口）、根因判断、已执行动作及复检结果、是否确实无法自动恢复。"
 )
 
 
@@ -666,6 +669,13 @@ class AISupervisor:
                     if callable(fn)
                     else {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前通道不支持焦点复位"}
                 )
+            elif name == "close_order_small_windows":
+                fn = getattr(self.host, "close_order_small_windows", None)
+                res = (
+                    fn()
+                    if callable(fn)
+                    else {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前通道不支持关闭下单小窗口"}
+                )
             elif name == "sync_wh6_watchlist":
                 fn = getattr(self.host, "sync_wh6_watchlist", None)
                 res = (
@@ -932,7 +942,7 @@ class AISupervisor:
             prior_unresolved = self._memory.get_unresolved_count(fingerprint, now_mono)
             prior_hint = self._memory.format_prior_attempts(fingerprint, now_mono)
 
-            sop_card = build_dynamic_sop_card(trigger_reason, health, active_codes)
+            sop_card = build_dynamic_sop_card(trigger_reason, health, active_codes, mode=self.config.mode)
             prompt_parts = [
                 f"触发原因：{trigger_reason}",
                 f"故障指纹：{fingerprint}",

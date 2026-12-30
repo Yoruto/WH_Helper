@@ -643,6 +643,127 @@ class M2BridgeAntiToctouTests(unittest.TestCase):
             self.assertTrue(out3.ok)
             self.assertGreater(client.calls, llm_calls_after_first)
 
+    def test_two_step_prompt_mode_aware_sop_and_narrow_small_window_tool(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from bridges.wh6.bridge import WH6Bridge
+        from workbench.app import _WorkbenchRemediationHost
+        from workbench.services.ai_supervisor.config import AISupervisorConfig
+        from workbench.services.ai_supervisor.guardrails import RemediationGuardrails
+        from workbench.services.ai_supervisor.protocol import FULL_AUTONOMY_TOOLS
+        from workbench.services.ai_supervisor.runbook import build_dynamic_sop_card
+        from workbench.services.ai_supervisor.supervisor import _SYSTEM_PROMPT
+
+        # System prompt must include the two-step self-check, unattended priority, and refined E203/E204/E501/E205 rules
+        self.assertIn("这是否需要自愈处理", _SYSTEM_PROMPT)
+        self.assertIn("是否有权限和对应接口处理", _SYSTEM_PROMPT)
+        self.assertIn("无人值守连续运行", _SYSTEM_PROMPT)
+        self.assertIn("repair_wh6_exe_path", _SYSTEM_PROMPT)
+        self.assertIn("cleanup_stale_local_artifacts", _SYSTEM_PROMPT)
+        self.assertIn("close_order_small_windows", _SYSTEM_PROMPT)
+        self.assertIn("E205", _SYSTEM_PROMPT)
+
+        # SOP card adapts to mode
+        diag_card = build_dynamic_sop_card(
+            "弹窗阻塞", {"blocking_popup_detected": True}, ["E210"], mode="diagnose_only"
+        )
+        self.assertIn("diagnose_only", diag_card)
+        safe_card = build_dynamic_sop_card("弹窗阻塞", {"blocking_popup_detected": True}, ["E210"], mode="active_safe")
+        self.assertIn("active_full", safe_card)
+        self.assertIn("close_order_small_windows", safe_card)
+        full_card = build_dynamic_sop_card("弹窗阻塞", {"blocking_popup_detected": True}, ["E210"], mode="active_full")
+        self.assertNotIn("【权限约束】", full_card)
+
+        # close_order_small_windows requires active_full
+        self.assertIn("close_order_small_windows", FULL_AUTONOMY_TOOLS)
+        with tempfile.TemporaryDirectory() as tmp:
+            gr = RemediationGuardrails(Path(tmp) / "state.json", AISupervisorConfig(mode="active_safe", api_key="k"))
+
+            class _DummyHost:
+                def is_shutting_down(self) -> bool:
+                    return False
+
+                def is_update_in_progress(self) -> bool:
+                    return False
+
+                def is_write_send_in_flight(self) -> bool:
+                    return False
+
+            dec = gr.evaluate("close_order_small_windows", host=_DummyHost())  # type: ignore[arg-type]
+            self.assertFalse(dec.allowed)
+            self.assertEqual(dec.code, "E_REQUIRES_FULL_AUTONOMY")
+
+        # Bridge narrow helper closes stray small windows via WM_CLOSE only
+        bridge = WH6Bridge(pid=1234, dry_run=True, auto_relaunch_enabled=False, auto_start_watchdog=False)
+        try:
+            seq = [[7701], []]
+            with (
+                patch(
+                    "bridges.wh6.window.find_order_small_windows",
+                    side_effect=lambda _pid: seq.pop(0) if seq else [],
+                ),
+                patch("bridges.wh6.window.close_order_small_windows", return_value=1),
+            ):
+                res = bridge.close_order_small_windows_safe()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["closed_count"], 1)
+            self.assertEqual(res["remaining_count"], 0)
+        finally:
+            bridge.disconnect(timeout=1.0)
+
+        # Host blocks unauthorized cold relaunch when strategy is not running and no process is bound
+        fake_wb = SimpleNamespace(
+            _bridge=SimpleNamespace(launch_and_login=lambda: None, pid=None, auto_relaunch_enabled=False),
+            _engine_ctrl=SimpleNamespace(is_running=lambda: False),
+            _is_write_send_in_flight=lambda: False,
+        )
+        host_adapter = _WorkbenchRemediationHost(fake_wb)
+        denied = host_adapter.restart_wh6_terminal("test")
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["code"], "E_AUTO_RELAUNCH_DISABLED")
+
+        # E205 unattended recovery: resets launch_exhausted iff not auth_blocked
+        events_reset: list[str] = []
+        fake_wb_e205 = SimpleNamespace(
+            _bridge=SimpleNamespace(
+                launch_and_login=lambda: events_reset.append("launch") or SimpleNamespace(connected=True, message="OK"),
+                pid=1234,
+                auto_relaunch_enabled=True,
+                get_watchdog_status=lambda: {"launch_exhausted": True, "auth_blocked": False},
+                reset_launch_exhaustion=lambda: events_reset.append("reset"),
+            ),
+            _engine_ctrl=SimpleNamespace(is_running=lambda: True),
+            _is_write_send_in_flight=lambda: False,
+            _run_on_main_thread=lambda _fn, timeout=2.0: {"ok": True},
+            _account_service=SimpleNamespace(
+                fetch_snapshot=lambda **_kw: SimpleNamespace(ok=False, skipped=True, snapshot=None, error="skip")
+            ),
+        )
+        host_e205 = _WorkbenchRemediationHost(fake_wb_e205)
+        res_e205 = host_e205.restart_wh6_terminal("E205 recover")
+        self.assertTrue(res_e205["ok"])
+        self.assertEqual(events_reset, ["reset", "launch"])
+
+        events_auth: list[str] = []
+        fake_wb_auth = SimpleNamespace(
+            _bridge=SimpleNamespace(
+                launch_and_login=lambda: (
+                    events_auth.append("launch") or SimpleNamespace(connected=False, message="blocked")
+                ),
+                pid=1234,
+                auto_relaunch_enabled=True,
+                get_watchdog_status=lambda: {"launch_exhausted": True, "auth_blocked": True},
+                reset_launch_exhaustion=lambda: events_auth.append("reset"),
+            ),
+            _engine_ctrl=SimpleNamespace(is_running=lambda: True),
+            _is_write_send_in_flight=lambda: False,
+            _run_on_main_thread=lambda _fn, timeout=2.0: {"ok": True},
+        )
+        host_auth = _WorkbenchRemediationHost(fake_wb_auth)
+        host_auth.restart_wh6_terminal("auth blocked")
+        self.assertEqual(events_auth, ["launch"])
+
 
 if __name__ == "__main__":
     unittest.main()

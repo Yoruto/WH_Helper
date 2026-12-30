@@ -422,6 +422,14 @@ class _WorkbenchRemediationHost:
             return dict(fn())
         return {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前 Bridge 不支持窗口焦点复位"}
 
+    def close_order_small_windows(self) -> dict[str, Any]:
+        if self.is_write_send_in_flight():
+            return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止关闭终端窗口"}
+        fn = getattr(self._wb._bridge, "close_order_small_windows_safe", None)
+        if callable(fn):
+            return dict(fn())
+        return {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前 Bridge 不支持关闭下单小窗口"}
+
     def sync_wh6_watchlist(self) -> dict[str, Any]:
         if self.is_write_send_in_flight():
             return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止同步自选列表"}
@@ -646,6 +654,22 @@ class _WorkbenchRemediationHost:
             return {"ok": False, "code": "E_LAUNCH_UNAVAILABLE", "message": "当前 Bridge 不支持重启终端"}
         if self.is_write_send_in_flight():
             return {"ok": False, "code": "E_BUSY_IN_FLIGHT", "message": "在途发单边界内禁止重启 WH6 终端"}
+        bound_pid = getattr(self._wb._bridge, "pid", None)
+        auto_relaunch = bool(getattr(self._wb._bridge, "auto_relaunch_enabled", True))
+        if not self._wb._engine_ctrl.is_running() and not auto_relaunch and bound_pid is None:
+            return {
+                "ok": False,
+                "code": "E_AUTO_RELAUNCH_DISABLED",
+                "message": "当前策略未启动（auto_relaunch_enabled=False）且未绑定 WH6 进程，禁止擅自拉起终端；请等待用户启动策略或点击「一键启动终端」",
+            }
+        # Allow unattended recovery to clear launch_exhausted latch (E205) for non-auth faults;
+        # still strictly bounded by guardrails' 15-min restart circuit breaker.
+        wd_fn = getattr(self._wb._bridge, "get_watchdog_status", None)
+        wd_state = wd_fn() if callable(wd_fn) else {}
+        if bool(wd_state.get("launch_exhausted")) and not bool(wd_state.get("auth_blocked")):
+            reset_fn = getattr(self._wb._bridge, "reset_launch_exhaustion", None)
+            if callable(reset_fn):
+                reset_fn()
         self._wb._run_on_main_thread(
             lambda: (
                 self._wb.append_log(

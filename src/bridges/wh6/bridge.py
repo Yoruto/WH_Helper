@@ -828,6 +828,48 @@ class WH6Bridge:
             "blocking_dialogs": self.get_blocking_dialog_summaries(),
         }
 
+    def close_order_small_windows_safe(self) -> dict[str, Any]:
+        """Close only stray '下单小窗口' (#32770) via WM_CLOSE inside the single STA actor."""
+        from bridges.wh6.window import close_order_small_windows, find_order_small_windows
+
+        def _op() -> dict[str, Any]:
+            pid = self.pid or self._recovery.pid
+            if pid is None:
+                return {"ok": False, "code": "E_RECOVERY_UNAVAILABLE", "message": "当前未绑定 WH6 模拟进程"}
+            before = find_order_small_windows(int(pid))
+            if not before:
+                return {
+                    "ok": True,
+                    "closed_count": 0,
+                    "remaining_count": 0,
+                    "message": "当前未发现可见的「下单小窗口」",
+                }
+            closed = int(close_order_small_windows(int(pid), wait_timeout=0.6) or 0)
+            remaining = find_order_small_windows(int(pid))
+            ok = not remaining
+            return {
+                "ok": ok,
+                "code": "OK" if ok else "E_DIALOG_DISMISS_FAILED",
+                "closed_count": closed,
+                "remaining_count": len(remaining),
+                "message": (
+                    f"已安全关闭 {closed} 个「下单小窗口」"
+                    if ok
+                    else f"已尝试关闭 {closed} 个「下单小窗口」，仍有 {len(remaining)} 个未关闭（可能无响应）"
+                ),
+            }
+
+        return self._actor.execute(
+            UiPriority.RECOVERY,
+            "close_order_small_windows_safe",
+            _op,
+            category="RECOVERY",
+            wait_timeout=min(3.0, max(1.5, self._lock_wait_timeout)),
+            on_start=self._watchdog.mark_operation_start,
+            on_end=self._watchdog.mark_operation_end,
+            raise_bridge_error=False,
+        )
+
     def reset_ui_focus_safe(self) -> dict[str, Any]:
         """Restore WH6 account window focus and reset UI panel state via the single STA actor."""
 

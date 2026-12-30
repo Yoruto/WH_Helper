@@ -352,12 +352,28 @@ def build_dynamic_sop_card(
     trigger_reason: str,
     health: Mapping[str, Any],
     active_error_codes: Iterable[str] = (),
+    *,
+    mode: str = "active_full",
 ) -> str:
     """Build a concise, fault-targeted SOP + error-code decoding card for the incident prompt."""
     codes = [str(c).strip() for c in active_error_codes if str(c).strip()]
     selected = _select_sop_topics(trigger_reason, health, codes)
+    clean_mode = str(mode or "active_full").strip().lower()
 
-    parts: list[str] = ["【快速定位手册（动态匹配 SOP）】"]
+    parts: list[str] = [f"【快速定位手册（动态匹配 SOP｜当前模式：{clean_mode}）】"]
+    if clean_mode == "diagnose_only":
+        parts.append(
+            "【权限约束】当前为 `diagnose_only` 仅诊断模式，仅允许只读观察工具，禁止任何恢复、修改或重启动作；"
+            "若问题可自动修复但缺少执行权限，请直接分流并说明需切换至 `active_safe` 或 `active_full`。"
+        )
+    elif clean_mode != "active_full":
+        parts.append(
+            f"【权限约束】当前为 `{clean_mode}` 模式，以下 `active_full` 专用工具不可用："
+            "`dismiss_non_trading_dialog`、`close_order_small_windows`、`switch_ctp_front`、"
+            "`cleanup_hung_or_duplicate_wh6`、`repair_wh6_exe_path`、`disable_invalid_or_expired_symbols`、"
+            "`repair_strategy_state`、`cleanup_stale_local_artifacts`、`rollback_last_ai_config_change`。"
+            "若问题确实需要上述工具，请勿盲目重试，直接分流并明确指出缺少的权限/接口。"
+        )
     if selected:
         for topic in selected:
             snippet = _DYNAMIC_SOP_SNIPPETS.get(topic)
