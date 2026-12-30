@@ -89,6 +89,7 @@ from bridges.wh6.ui_input import (
     ensure_english_ime,
 )
 from bridges.wh6.ui_tree import (
+    DialogObservation,
     PopupCategory,
     PopupDecision,
     PopupGuard,
@@ -333,6 +334,18 @@ class WH6Executor:
         except ValueError:
             return default
 
+    def _sweep_popups_with_dialogs(
+        self,
+        pid: int,
+        *,
+        allow_expected_confirm: bool = False,
+        exclude_hwnds: set[int] | None = None,
+    ) -> tuple[list[DialogObservation], list[PopupDecision]]:
+        dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds=exclude_hwnds)
+        if not dialogs:
+            return [], []
+        return dialogs, self.popup_guard.sweep(dialogs, allow_expected_confirm=allow_expected_confirm)
+
     def _sweep_popups(
         self,
         pid: int,
@@ -340,15 +353,17 @@ class WH6Executor:
         allow_expected_confirm: bool = False,
         exclude_hwnds: set[int] | None = None,
     ) -> list[PopupDecision]:
-        dialogs = collect_dialogs(pid, self.ui_map, exclude_hwnds=exclude_hwnds)
-        if not dialogs:
-            return []
-        return self.popup_guard.sweep(dialogs, allow_expected_confirm=allow_expected_confirm)
+        _dialogs, decisions = self._sweep_popups_with_dialogs(
+            pid,
+            allow_expected_confirm=allow_expected_confirm,
+            exclude_hwnds=exclude_hwnds,
+        )
+        return decisions
 
     def _prepare(self) -> tuple[int, int, AccountSnapshot]:
         info = verify_simulation_process(self.pid, expected_account=self.expected_account)
-        decisions = self._sweep_popups(info.pid, allow_expected_confirm=False)
-        blocking = self.popup_guard.has_blocking_alert(decisions)
+        dialogs, decisions = self._sweep_popups_with_dialogs(info.pid, allow_expected_confirm=False)
+        blocking = self.popup_guard.has_execution_blocker(dialogs, decisions)
         if blocking is not None:
             raise WH6SafetyError(blocking.reason)
 
@@ -858,8 +873,8 @@ class WH6Executor:
             return OperationStep.S01_PREPARE, None, None, "ACCOUNT_WINDOW_UNUSABLE"
         assert ctx.account_hwnd is not None
 
-        decisions = self._sweep_popups(ctx.pid, allow_expected_confirm=False)
-        blocking = self.popup_guard.has_blocking_alert(decisions)
+        dialogs, decisions = self._sweep_popups_with_dialogs(ctx.pid, allow_expected_confirm=False)
+        blocking = self.popup_guard.has_execution_blocker(dialogs, decisions)
         if blocking is not None:
             raise WH6SafetyError(blocking.reason, send_possible=False)
 

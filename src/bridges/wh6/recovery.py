@@ -524,7 +524,7 @@ class WH6RecoveryManager:
                 dialogs = self._collect_dialogs(proc.pid)
                 if dialogs:
                     decs = self.popup_guard.sweep(dialogs, allow_expected_confirm=False)
-                    if self.popup_guard.has_blocking_alert(decs) is not None:
+                    if self.popup_guard.has_execution_blocker(dialogs, decs) is not None:
                         return "MANUAL_AUTH_REQUIRED"
                 self.clear_auth_blocker()
             except WH6SafetyError:

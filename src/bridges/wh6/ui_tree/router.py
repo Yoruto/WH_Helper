@@ -63,8 +63,9 @@ class UIRouter:
         execute_transition: Callable[[UITransition], None],
     ) -> str:
         """Sweep safe popups, classify current screen, and execute shortest path to `target`."""
-        decisions = self.popup_guard.sweep(observe_dialogs())
-        alert = self.popup_guard.has_blocking_alert(decisions)
+        dialogs = observe_dialogs()
+        decisions = self.popup_guard.sweep(dialogs)
+        alert = self.popup_guard.has_execution_blocker(dialogs, decisions)
         if alert is not None:
             raise BridgeError(alert.reason, code="E_UI_BLOCKING_POPUP")
 
@@ -77,8 +78,9 @@ class UIRouter:
         path = self.plan_path(current, target)
         for step in path:
             execute_transition(step)
-            decisions = self.popup_guard.sweep(observe_dialogs())
-            alert = self.popup_guard.has_blocking_alert(decisions)
+            dialogs = observe_dialogs()
+            decisions = self.popup_guard.sweep(dialogs)
+            alert = self.popup_guard.has_execution_blocker(dialogs, decisions)
             if alert is not None:
                 raise BridgeError(alert.reason, code="E_UI_BLOCKING_POPUP")
 

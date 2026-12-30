@@ -698,7 +698,7 @@ class WH6Bridge:
                 }
 
             btn_arg = clean_btn if clean_method == "click_button" else None
-            dismissed_ok = bool(self._recovery._dismiss_dialog(live_dlg, btn_arg))
+            dismissed_ok = bool(self._recovery._dismiss(live_dlg, btn_arg))
             remaining = self._recovery._collect_dialogs(pid)
             still_present = any(int(d.hwnd) == target_hwnd for d in remaining)
             final_ok = dismissed_ok and not still_present

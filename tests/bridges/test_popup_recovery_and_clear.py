@@ -218,6 +218,78 @@ class PopupRecoveryAndClearRegressionTests(unittest.TestCase):
             found = collect_dialogs(1234, load_ui_map())
         self.assertEqual([d.hwnd for d in found], [395593])
 
+    def test_untitled_classic_order_panel_68977_filtered_while_confirms_preserved(self) -> None:
+        from unittest.mock import patch
+
+        from bridges.wh6.ui_tree.classifier import VisibleWindowSnapshot
+        from bridges.wh6.ui_tree.win32_adapter import collect_dialogs, is_embedded_order_panel_popup
+
+        # Exact button snapshot from WH6 6.8.977 AI_CODE_FIX_REPORT_20261230_130440_8ad45323da28.md
+        classic_panel_buttons = {
+            lbl: idx
+            for idx, lbl in enumerate(
+                [
+                    "平33%",
+                    "平50%",
+                    "平100%",
+                    "反手",
+                    "期货",
+                    "期权",
+                    "行权弃权",
+                    "损盈",
+                    "价格  ...",
+                    "5719.6",
+                    "5718.8",
+                    "先开先平",
+                    "<= 5",
+                    "撤单",
+                    "对价跟",
+                    "排队跟",
+                    "连续追",
+                    "自动开平",
+                    "买卖",
+                    "开平",
+                    "...",
+                    "下单（买 开仓）",
+                    "保值",
+                    "复位",
+                    "添加",
+                    "价格条件单",
+                    "时间条件单",
+                    "开盘触发条件单",
+                    "附加条件  价格",
+                ],
+                start=1,
+            )
+        }
+        self.assertTrue(is_embedded_order_panel_popup("", classic_panel_buttons))
+        # Collapsed variant without condition-order buttons still matches.
+        collapsed = {k: v for k, v in classic_panel_buttons.items() if "条件单" not in k}
+        self.assertTrue(is_embedded_order_panel_popup("", collapsed))
+        # Safety counter-examples: titled or modal-button dialogs MUST NEVER be filtered out.
+        self.assertFalse(is_embedded_order_panel_popup("下单确认", classic_panel_buttons))
+        self.assertFalse(is_embedded_order_panel_popup("", {**classic_panel_buttons, "确定": 99}))
+        self.assertFalse(is_embedded_order_panel_popup("", {**classic_panel_buttons, "取消": 99}))
+        self.assertFalse(is_embedded_order_panel_popup("", {"平33%": 1, "平50%": 2, "平100%": 3}))
+
+        fake_wins = [
+            VisibleWindowSnapshot(hwnd=330372, title="", class_name="#32770", is_foreground=True),
+            VisibleWindowSnapshot(hwnd=330373, title="平仓确认", class_name="#32770", is_foreground=False),
+        ]
+
+        def _fake_contents(hwnd: int):
+            if hwnd == 330372:
+                return ("平33%", "平50%", "平100%", "反手", "期货", "期权", "行权弃权", "损盈"), classic_panel_buttons
+            return ("确认平仓?",), {"确定": 1, "取消": 2}
+
+        with (
+            patch("bridges.wh6.ui_tree.win32_adapter.collect_visible_windows", return_value=fake_wins),
+            patch("bridges.wh6.ui_tree.win32_adapter._read_dialog_contents", side_effect=_fake_contents),
+            patch("bridges.wh6.ui_tree.win32_adapter.is_trading_login_dialog_hwnd", return_value=False),
+        ):
+            found = collect_dialogs(4604, load_ui_map())
+        self.assertEqual([d.hwnd for d in found], [330373])
+
     def test_stale_degraded_popup_cleared_when_wh6_exits_or_non_trading_silent(self) -> None:
         from datetime import datetime, timedelta, timezone
 
@@ -276,6 +348,216 @@ class PopupRecoveryAndClearRegressionTests(unittest.TestCase):
         self.assertEqual(wd_nt.probe_once(), "IDLE_NON_TRADING")
         self.assertEqual(recovery_nt.state.phase, TerminalPhase.DISCONNECTED)
         self.assertEqual(recovery_nt.state.last_action, "IDLE_NON_TRADING")
+
+    def test_passive_auto_dismiss_handles_unknown_push_popups_safely(self) -> None:
+        from bridges.wh6.ui_tree import PopupGuard
+
+        ui_map = load_ui_map()
+        dismissed: list[tuple[int, str | None]] = []
+        guard = PopupGuard(ui_map, dismiss_fn=lambda d, b: dismissed.append((d.hwnd, b)) or True)
+
+        # Unknown marketing/push dialog with zero title match, closed via passive button.
+        push_dlg = DialogObservation(
+            hwnd=9101,
+            title="全新行情功能上线",
+            class_name="#32770",
+            body_texts=("体验新版K线主题",),
+            buttons={"查看详情": 1, "我知道了": 2},
+            is_modal_blocking=False,
+        )
+        decs = guard.sweep([push_dlg])
+        self.assertEqual(decs[0].category, PopupCategory.SAFE_DISMISS)
+        self.assertEqual(decs[0].rule_name, "auto_safe_passive_dismiss")
+        self.assertEqual(dismissed, [(9101, "我知道了")])
+
+        # Safety: dialogs with trading/risk/auth keywords are NOT auto-dismissed by the generic fallback.
+        dismissed.clear()
+        trading_dlg = DialogObservation(
+            hwnd=9102,
+            title="自定义窗口",
+            class_name="#32770",
+            body_texts=("平仓手数超限",),
+            buttons={"关闭": 1},
+            is_modal_blocking=False,
+        )
+        decs_tr = guard.sweep([trading_dlg])
+        self.assertEqual(decs_tr[0].category, PopupCategory.UNKNOWN)
+        self.assertEqual(dismissed, [])
+
+        # Safety: confirm-only ('确定') unknown dialog is NOT auto-clicked (left for DeepSeek/operator).
+        ok_only = DialogObservation(
+            hwnd=9103,
+            title="未知弹窗",
+            class_name="#32770",
+            body_texts=("请确认环境信息",),
+            buttons={"确定": 1},
+            is_modal_blocking=True,
+        )
+        decs_ok = guard.sweep([ok_only])
+        self.assertEqual(decs_ok[0].category, PopupCategory.UNKNOWN)
+        self.assertEqual(dismissed, [])
+
+    def test_real_win32_modality_and_execution_blocker_policy(self) -> None:
+        from unittest.mock import patch
+
+        from bridges.wh6.ui_tree import PopupGuard
+        from bridges.wh6.ui_tree.classifier import VisibleWindowSnapshot
+        from bridges.wh6.ui_tree.win32_adapter import _is_dialog_modal_blocking
+
+        ui_map = load_ui_map()
+        dlg_win = VisibleWindowSnapshot(hwnd=500, title="", class_name="#32770", is_foreground=True)
+
+        # Both MAIN_WINDOW and ACCOUNT_WINDOW enabled -> NOT modal blocking.
+        enabled_wins = [
+            VisibleWindowSnapshot(hwnd=1, title="WH6 模拟", class_name="Afx:Main", is_enabled=True),
+            VisibleWindowSnapshot(hwnd=2, title="模拟账户", class_name="#32770", is_enabled=True),
+            dlg_win,
+        ]
+        with patch("bridges.wh6.ui_tree.win32_adapter.win32gui.GetWindow", return_value=0):
+            self.assertFalse(_is_dialog_modal_blocking(dlg_win, enabled_wins, ui_map))
+
+        # ACCOUNT_WINDOW disabled by Win32 modal -> IS modal blocking.
+        disabled_acct_wins = [
+            VisibleWindowSnapshot(hwnd=1, title="WH6 模拟", class_name="Afx:Main", is_enabled=True),
+            VisibleWindowSnapshot(hwnd=2, title="模拟账户", class_name="#32770", is_enabled=False),
+            dlg_win,
+        ]
+        with patch("bridges.wh6.ui_tree.win32_adapter.win32gui.GetWindow", return_value=0):
+            self.assertTrue(_is_dialog_modal_blocking(dlg_win, disabled_acct_wins, ui_map))
+
+        # Execution blocker policy: non-modal UNKNOWN never blocks execution;
+        # modal UNKNOWN, CRITICAL_ALERT, and unexpected EXPECTED_CONFIRM always block.
+        guard = PopupGuard(ui_map, dismiss_fn=lambda _d, _b: False)
+        non_modal_unknown = DialogObservation(
+            hwnd=501,
+            title="",
+            class_name="#32770",
+            body_texts=("未来新版本面板 平仓 反手",),
+            buttons={"查看": 1},
+            is_modal_blocking=False,
+        )
+        self.assertIsNone(guard.has_execution_blocker([non_modal_unknown], guard.sweep([non_modal_unknown])))
+
+        modal_unknown = DialogObservation(
+            hwnd=502,
+            title="强制升级提示",
+            class_name="#32770",
+            body_texts=("需要重启软件",),
+            buttons={"确定": 1},
+            is_modal_blocking=True,
+        )
+        self.assertIsNotNone(guard.has_execution_blocker([modal_unknown], guard.sweep([modal_unknown])))
+
+        non_modal_critical = DialogObservation(
+            hwnd=503,
+            title="交易回报",
+            class_name="#32770",
+            body_texts=("可用资金不足",),
+            buttons={"确定": 1},
+            is_modal_blocking=False,
+        )
+        self.assertIsNotNone(guard.has_execution_blocker([non_modal_critical], guard.sweep([non_modal_critical])))
+
+        non_modal_confirm = DialogObservation(
+            hwnd=504,
+            title="下单确认",
+            class_name="#32770",
+            body_texts=("买入1手?",),
+            buttons={"确定": 1, "取消": 2},
+            is_modal_blocking=False,
+        )
+        self.assertIsNotNone(
+            guard.has_execution_blocker(
+                [non_modal_confirm],
+                guard.sweep([non_modal_confirm], allow_expected_confirm=False),
+            )
+        )
+
+    def test_executor_prepare_ignores_non_modal_unknown_panel_so_close_proceeds(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from bridges.wh6.executor import WH6Executor
+
+        executor = WH6Executor(pid=4604)
+        fake_proc = MagicMock(pid=4604, main_hwnd=1, masked_account="151*****896")
+        fake_snap = MagicMock(positions=[])
+        non_modal_future_panel = DialogObservation(
+            hwnd=666666,
+            title="",
+            class_name="#32770",
+            body_texts=("未来某未知交易面板 下单 平仓 反手",),
+            buttons={"自定义按钮A": 1},
+            is_modal_blocking=False,
+        )
+        with (
+            patch("bridges.wh6.executor.verify_simulation_process", return_value=fake_proc),
+            patch("bridges.wh6.executor.collect_dialogs", return_value=[non_modal_future_panel]),
+            patch("bridges.wh6.executor.ensure_account_window", return_value=2222),
+            patch("bridges.wh6.executor.restore_and_focus"),
+            patch("bridges.wh6.executor.ensure_english_ime"),
+            patch("bridges.wh6.executor.read_account_snapshot", return_value=fake_snap),
+        ):
+            pid, acct_hwnd, snap = executor._prepare()
+        self.assertEqual((pid, acct_hwnd, snap), (4604, 2222, fake_snap))
+
+    def test_dismiss_non_trading_dialog_safe_calls_real_recovery_dismiss(self) -> None:
+        import threading
+
+        from bridges.wh6.bridge import WH6Bridge
+        from bridges.wh6.rpa_actor import WH6UiActor
+
+        live_dialogs: list[DialogObservation] = [
+            DialogObservation(
+                hwnd=8888,
+                title="关于",
+                class_name="#32770",
+                body_texts=("wh6期货行情交易软件", "版本号 6.8.977"),
+                buttons={"确认": 1, "账号信息": 2},
+                is_modal_blocking=True,
+            )
+        ]
+        dismissed_calls: list[tuple[int, str | None]] = []
+
+        def _fake_dismiss(dlg: DialogObservation, btn: str | None) -> bool:
+            dismissed_calls.append((dlg.hwnd, btn))
+            live_dialogs.clear()
+            return True
+
+        recovery = WH6RecoveryManager(
+            ui_map=load_ui_map(),
+            verify_fn=lambda _pid: _FakeProc(),
+            collect_dialogs_fn=lambda _pid: list(live_dialogs),
+            dismiss_fn=_fake_dismiss,
+        )
+        recovery.pid = 1234
+        recovery.state.transition(
+            TerminalPhase.DEGRADED_POPUP,
+            action="UNKNOWN_POPUP_OBSERVED",
+            error="关于弹窗",
+        )
+
+        class _FakeWatchdog:
+            def mark_operation_start(self, _cat: str = "") -> None:
+                pass
+
+            def mark_operation_end(self) -> None:
+                pass
+
+        bridge = WH6Bridge.__new__(WH6Bridge)
+        bridge.pid = 1234
+        bridge._lock_wait_timeout = 2.0
+        bridge._watchdog = _FakeWatchdog()
+        bridge._recovery = recovery
+        bridge._actor = WH6UiActor(ui_lock=threading.Lock(), thread_name="test-dismiss-real-rec")
+        try:
+            res = bridge.dismiss_non_trading_dialog_safe(8888, method="click_button", button_text="确认")
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["dismissed"])
+            self.assertEqual(res["code"], "OK")
+            self.assertEqual(dismissed_calls, [(8888, "确认")])
+            self.assertEqual(recovery.state.phase, TerminalPhase.READY)
+        finally:
+            bridge._actor.stop(timeout=1.0)
 
 
 if __name__ == "__main__":

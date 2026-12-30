@@ -29,23 +29,49 @@ _KNOWN_SCREEN_NODE_IDS = (
 _PRICE_MODE_POPUP_BUTTONS = frozenset({"排队价", "对手价", "停板价", "最新价", "超价"})
 _EMBEDDED_ORDER_PANEL_CORE_BUTTONS = frozenset({"买入", "卖出", "平仓", "撤单"})
 _EMBEDDED_ORDER_PANEL_EXTRA_BUTTONS = frozenset({"反手", "添加条件单", "对价跟", "排队跟", "连续追", "FAK", "FOK"})
+_CLASSIC_ORDER_PANEL_CORE_BUTTONS = frozenset({"平33%", "平50%", "平100%", "反手", "撤单"})
+_CLASSIC_ORDER_PANEL_EXTRA_BUTTONS = frozenset(
+    {
+        "价格条件单",
+        "时间条件单",
+        "开盘触发条件单",
+        "先开先平",
+        "自动开平",
+        "对价跟",
+        "排队跟",
+        "连续追",
+        "行权弃权",
+        "保值",
+        "复位",
+    }
+)
+_ORDER_PANEL_FORBIDDEN_MODAL_BUTTONS = frozenset(
+    {"确定", "取消", "OK", "Cancel", "我知道了", "知道了", "同意", "是", "否"}
+)
 
 
 def is_embedded_order_panel_popup(title: str, buttons: dict[str, int] | set[str] | frozenset[str]) -> bool:
-    """Return True for WH6's untitled `#32770` floating/embedded three-key order panel.
+    """Return True for WH6's untitled `#32770` floating/embedded order panels.
 
-    Observed in live WH6 sessions (`title == ""`) with buttons such as
-    `买入/卖出/平仓/反手/添加条件单/撤单/对价跟/排队跟/连续追/FAK/FOK`.
-    It is a persistent trading panel rather than a blocking alert or confirmation dialog.
+    Supports both live-observed untitled (`title == ""`) layouts:
+    1) Three-key panel: `买入/卖出/平仓/反手/添加条件单/撤单/对价跟/排队跟/连续追/FAK/FOK`.
+    2) Classic full panel (WH6 6.8.977): `平33%/平50%/平100%/反手/撤单/下单（买 开仓）/价格条件单/...`.
+    Dialogs with any title or standard modal confirm/dismiss buttons are never skipped.
     """
     if str(title or "").strip():
         return False
     labels = {str(lbl).strip() for lbl in buttons}
     if not labels:
         return False
-    core_hits = len(labels & _EMBEDDED_ORDER_PANEL_CORE_BUTTONS)
-    extra_hits = len(labels & _EMBEDDED_ORDER_PANEL_EXTRA_BUTTONS)
-    return core_hits >= 3 and extra_hits >= 2
+    if labels & _ORDER_PANEL_FORBIDDEN_MODAL_BUTTONS:
+        return False
+    three_key_match = (
+        len(labels & _EMBEDDED_ORDER_PANEL_CORE_BUTTONS) >= 3 and len(labels & _EMBEDDED_ORDER_PANEL_EXTRA_BUTTONS) >= 2
+    )
+    classic_match = (
+        len(labels & _CLASSIC_ORDER_PANEL_CORE_BUTTONS) >= 3 and len(labels & _CLASSIC_ORDER_PANEL_EXTRA_BUTTONS) >= 3
+    )
+    return three_key_match or classic_match
 
 
 def _is_known_screen_window(win: VisibleWindowSnapshot, ui_map: WH6UIMap) -> bool:
@@ -134,6 +160,33 @@ def _read_dialog_contents(hwnd: int) -> tuple[tuple[str, ...], dict[str, int]]:
     return tuple(texts), buttons
 
 
+def _is_dialog_modal_blocking(
+    win: VisibleWindowSnapshot,
+    all_windows: list[VisibleWindowSnapshot],
+    ui_map: WH6UIMap,
+) -> bool:
+    """Return True only when Win32 shows a real modal block on main/account/owner windows."""
+    # A disabled window is itself blocked underneath another modal dialog, not the active blocker.
+    if not win.is_enabled:
+        return False
+    for node_id in ("MAIN_WINDOW", "ACCOUNT_WINDOW"):
+        node = ui_map.nodes.get(node_id)
+        if node is None:
+            continue
+        for other in all_windows:
+            if other.hwnd == win.hwnd:
+                continue
+            if ScreenClassifier._matches_window(other, node.title_contains, node.class_name) and not other.is_enabled:
+                return True
+    try:
+        owner = win32gui.GetWindow(win.hwnd, win32con.GW_OWNER)
+        if owner and win32gui.IsWindow(owner) and not win32gui.IsWindowEnabled(owner):
+            return True
+    except win32gui.error:
+        pass
+    return False
+
+
 def collect_dialogs(
     pid: int,
     ui_map: WH6UIMap,
@@ -145,7 +198,8 @@ def collect_dialogs(
     """Collect visible popup `#32770` dialogs belonging to `pid`, excluding main/account screens."""
     excluded = set(exclude_hwnds or ())
     dialogs: list[DialogObservation] = []
-    for win in collect_visible_windows(pid):
+    all_windows = collect_visible_windows(pid)
+    for win in all_windows:
         if win.hwnd in excluded:
             continue
         if win.class_name != "#32770":
@@ -172,7 +226,7 @@ def collect_dialogs(
                 class_name=win.class_name,
                 body_texts=body_texts,
                 buttons=buttons,
-                is_modal_blocking=True,
+                is_modal_blocking=_is_dialog_modal_blocking(win, all_windows, ui_map),
             )
         )
     return dialogs

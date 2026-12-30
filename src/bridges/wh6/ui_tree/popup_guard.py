@@ -110,6 +110,24 @@ FORBIDDEN_DIALOG_BUTTON_KEYWORDS: tuple[str, ...] = (
     "验证",
 )
 
+# Strictly passive, non-confirming buttons safe to auto-click on unknown non-trading popups
+# (never includes confirm/update buttons like '确定'/'确认'/'是'/'同意'/'立即更新').
+_PASSIVE_DISMISS_BUTTONS: tuple[str, ...] = (
+    "关闭",
+    "我知道了",
+    "知道了",
+    "不再提醒",
+    "跳过",
+    "以后再说",
+    "以后提醒",
+    "暂不",
+    "稍后",
+    "忽略",
+    "取消",
+    "Close",
+    "Cancel",
+)
+
 # Common non-trading dialog buttons (both confirm/update and close/dismiss).
 # Trading/risk/auth dialogs are blocked upstream by PopupCategory and NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS;
 # for all other dialogs (including notices and forced version upgrades), AI may choose any visible non-forbidden button.
@@ -270,6 +288,20 @@ def classify_popup(
                     reason=f"命中可自动关闭提示弹窗规则 '{rule.name}': {title}",
                 )
 
+    # Universal fallback for unknown software push/promo/notice popups:
+    # if the dialog contains NO trading/risk/auth keywords and exposes a strictly passive
+    # non-confirming close button, dismiss it automatically without needing a title whitelist.
+    if not any(kw in combined for kw in NON_TRADING_DIALOG_BLOCKLIST_KEYWORDS):
+        passive_btn = next((b for b in _PASSIVE_DISMISS_BUTTONS if b in obs.buttons), None)
+        if passive_btn is not None:
+            return PopupDecision(
+                category=PopupCategory.SAFE_DISMISS,
+                rule_name="auto_safe_passive_dismiss",
+                action="DISMISS",
+                dismiss_button=passive_btn,
+                reason=f"非交易/非风控/非认证弹窗，命中安全关闭按钮 '{passive_btn}': {title}",
+            )
+
     return PopupDecision(
         category=PopupCategory.UNKNOWN,
         rule_name=None,
@@ -348,5 +380,25 @@ class PopupGuard:
     def has_blocking_alert(decisions: list[PopupDecision]) -> PopupDecision | None:
         for dec in decisions:
             if dec.action == "BLOCK_AND_ALERT":
+                return dec
+        return None
+
+    @staticmethod
+    def has_execution_blocker(
+        dialogs: list[DialogObservation],
+        decisions: list[PopupDecision],
+    ) -> PopupDecision | None:
+        """Return the first decision that truly blocks login/order/close execution.
+
+        Always blocks on CRITICAL_ALERT and unexpected EXPECTED_CONFIRM dialogs.
+        For UNKNOWN (or failed SAFE_DISMISS) decisions, only blocks when Win32 reports
+        the dialog is actually modal-blocking (`dlg.is_modal_blocking == True`).
+        """
+        for dlg, dec in zip(dialogs, decisions):
+            if dec.action != "BLOCK_AND_ALERT":
+                continue
+            if dec.category in {PopupCategory.CRITICAL_ALERT, PopupCategory.EXPECTED_CONFIRM}:
+                return dec
+            if dlg.is_modal_blocking:
                 return dec
         return None
