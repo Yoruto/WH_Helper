@@ -106,7 +106,7 @@ def inspect_wh6_account_connection(
 ) -> WH6AccountProbe:
     """Inspect whether WH6 is running and actively connected to a user simulation account."""
     if pid is None:
-        candidates = _find_wh6_pids()
+        candidates = collapse_wh6_child_pids(_find_wh6_pids())
         if not candidates:
             return WH6AccountProbe(
                 process_running=False,
@@ -337,6 +337,35 @@ def _find_wh6_pids() -> list[int]:
     return pids
 
 
+def collapse_wh6_child_pids(pids: list[int]) -> list[int]:
+    """Exclude WH6 child processes whose parent PID is also in `pids`.
+
+    WH6 (e.g. Ver6.8.977) can briefly spawn a short-lived same-name helper child process
+    during startup; keeping only root PIDs avoids false E_WH6_AMBIGUOUS_PROCESS alerts
+    while preserving strict rejection when two independent terminals are running.
+    """
+    if len(pids) <= 1:
+        return list(pids)
+    pid_set = {int(p) for p in pids}
+    roots: list[int] = []
+    for p in pids:
+        pid_int = int(p)
+        try:
+            ppid = int(psutil.Process(pid_int).ppid())
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
+            roots.append(pid_int)
+            continue
+        if ppid in pid_set and ppid != pid_int:
+            continue
+        roots.append(pid_int)
+    return roots if roots else list(pids)
+
+
+def find_wh6_root_pids() -> list[int]:
+    """Return running `mytrader_wh.exe` root PIDs after collapsing in-tree child helpers."""
+    return collapse_wh6_child_pids(_find_wh6_pids())
+
+
 def _masked_account_matches(masked: str, expected: str) -> bool:
     """Return True when a WH6 masked account (e.g. ``1234****78``) matches ``expected``."""
     m = masked.strip()
@@ -366,7 +395,7 @@ def verify_simulation_process(
 ) -> WH6ProcessInfo:
     """Verify the target process is a running WH6 simulation terminal and return its info."""
     if pid is None:
-        candidates = _find_wh6_pids()
+        candidates = collapse_wh6_child_pids(_find_wh6_pids())
         if not candidates:
             raise WH6SafetyError("未找到运行中的 mytrader_wh.exe 进程", code="E_WH6_NO_PROCESS")
         if len(candidates) > 1:

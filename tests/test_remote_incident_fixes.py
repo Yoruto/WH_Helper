@@ -439,6 +439,8 @@ class WorkbenchRejectLogThrottleTests(unittest.TestCase):
             _last_day_stop_state={},
             _latest_warnings={},
             _last_logged_warnings={},
+            _positions_unavailable_streak=0,
+            _positions_unavailable_warned=False,
             _record_important_event=lambda cid, msg, **_kw: recorded.append((cid, msg)),
             append_log=lambda text: logs.append(text),
             _refresh_selected_detail=lambda *_a, **_kw: None,

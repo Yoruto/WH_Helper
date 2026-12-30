@@ -33,7 +33,7 @@ class WH6LauncherLoginSummonTests(unittest.TestCase):
             self.assertFalse(launcher._open_trading_login_dialog(1001, attempt=0))
             self.assertEqual(sent, [])
 
-    def test_open_login_dialog_escalates_from_ctrl_tilde_to_esc_and_alt_1(self) -> None:
+    def test_open_login_dialog_uses_ctrl_tilde_without_alt_1_fallback(self) -> None:
         sent: list[tuple[int | None, int]] = []
         with (
             patch.object(launcher, "_ensure_main_window_foreground", return_value=True),
@@ -51,10 +51,10 @@ class WH6LauncherLoginSummonTests(unittest.TestCase):
             self.assertTrue(launcher._open_trading_login_dialog(1001, attempt=1))
             self.assertEqual(sent, [(None, win32con.VK_ESCAPE), (win32con.VK_CONTROL, 0xC0)])
 
-            # Attempt 3: ESC clear + Alt+1 (IME-immune fallback)
+            # Attempt 3: still ESC clear + Ctrl+~ (never sends Alt+1 / ORDER_SMALL_WINDOW)
             sent.clear()
             self.assertTrue(launcher._open_trading_login_dialog(1001, attempt=3))
-            self.assertEqual(sent, [(None, win32con.VK_ESCAPE), (win32con.VK_MENU, ord("1"))])
+            self.assertEqual(sent, [(None, win32con.VK_ESCAPE), (win32con.VK_CONTROL, 0xC0)])
 
     def test_launch_waits_after_prompt_dismiss_and_retries_promptly_on_focus_miss(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,6 +147,250 @@ class WH6LauncherLoginSummonTests(unittest.TestCase):
         ):
             launcher._ensure_post_login_account_window(info)
             self.assertEqual(calls, ["close:4242", "ensure:4242:True"])
+
+    def test_launch_closes_stray_order_small_window_before_sending_hotkey(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cred = Path(tmp) / "cred.json"
+            cred.write_text(json.dumps({"wh6_account": "13140000959", "wh6_password": "secret"}), encoding="utf-8")
+
+            from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError
+
+            events: list[str] = []
+            win_seq = [
+                [(1001, "Afx:00400000", "WH6模拟"), (3003, "#32770", "下单小窗口")],
+                [(1001, "Afx:00400000", "WH6模拟")],
+            ]
+            verify_count = [0]
+
+            def _fake_verify(pid=None, expected_account=None):
+                verify_count[0] += 1
+                if verify_count[0] >= 4:
+                    return WH6ProcessInfo(
+                        pid=4242,
+                        exe_path="D:\\wh6\\mytrader_wh.exe",
+                        main_hwnd=1001,
+                        wh6_version="6.8.964",
+                        masked_account="13***0959",
+                        caption="WH6模拟交易 13***0959",
+                    )
+                raise WH6SafetyError("not logged in yet")
+
+            with (
+                patch.object(launcher, "verify_simulation_process", side_effect=_fake_verify),
+                patch.object(launcher, "_find_wh6_pids", return_value=[4242]),
+                patch.object(
+                    launcher,
+                    "_enum_visible_windows",
+                    side_effect=lambda _pids: win_seq.pop(0) if win_seq else [(1001, "Afx:00400000", "WH6模拟")],
+                ),
+                patch.object(launcher, "_handle_prompt_dialogs", return_value=False),
+                patch.object(launcher, "is_trading_login_dialog_hwnd", return_value=False),
+                patch.object(
+                    launcher,
+                    "close_order_small_windows",
+                    side_effect=lambda pid, wait_timeout=0.3: events.append(f"close:{pid}") or 1,
+                ),
+                patch.object(launcher, "_find_trading_login_dialog", return_value=(None, {})),
+                patch.object(
+                    launcher,
+                    "_open_trading_login_dialog",
+                    side_effect=lambda _hwnd, attempt=0: events.append(f"hotkey:{attempt}") or True,
+                ),
+                patch.object(launcher, "_ensure_post_login_account_window"),
+                patch.object(launcher.time, "sleep"),
+            ):
+                info = launcher.launch_and_login_wh6(credentials_file=cred, pid=4242, timeout=15.0)
+                self.assertEqual(info.pid, 4242)
+                self.assertEqual(events, ["close:4242", "hotkey:0"])
+
+    def test_collapse_wh6_child_pids_filters_in_tree_helper_and_keeps_independent_roots(self) -> None:
+        from types import SimpleNamespace
+
+        from bridges.wh6 import guard
+
+        parent_map = {3124: 16700, 4464: 3124, 9001: 1}
+        with patch.object(guard.psutil, "Process", side_effect=lambda p: SimpleNamespace(ppid=lambda: parent_map[p])):
+            self.assertEqual(guard.collapse_wh6_child_pids([3124, 4464]), [3124])
+            self.assertEqual(guard.collapse_wh6_child_pids([3124, 4464, 9001]), [3124, 9001])
+
+    def test_launch_tracks_spawned_pid_and_debounces_transient_multi_roots(self) -> None:
+        from types import SimpleNamespace
+
+        from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError
+        from contracts import BridgeError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "mytrader_wh.exe"
+            exe.write_bytes(b"MZ")
+            cred = Path(tmp) / "cred.json"
+            cred.write_text(json.dumps({"wh6_account": "13140000959", "wh6_password": "secret"}), encoding="utf-8")
+
+            clock = [100.0]
+
+            def _mono() -> float:
+                return clock[0]
+
+            def _sleep(sec: float) -> None:
+                clock[0] += sec
+
+            # Case 1: spawned root PID 3124 survives transient extra root 5555 within debounce -> succeeds.
+            pid_seq = [[], [3124], [3124, 5555], [3124]]
+            verify_n = [0]
+
+            def _verify_ok(pid=None, expected_account=None):
+                verify_n[0] += 1
+                if pid == 3124 and verify_n[0] >= 3:
+                    return WH6ProcessInfo(
+                        pid=3124,
+                        exe_path=str(exe),
+                        main_hwnd=1001,
+                        wh6_version="6.8.977",
+                        masked_account="131*****959",
+                        caption="WH6模拟 131*****959",
+                    )
+                raise WH6SafetyError("not ready")
+
+            with (
+                patch.object(launcher, "verify_simulation_process", side_effect=_verify_ok),
+                patch.object(
+                    launcher,
+                    "_find_wh6_pids",
+                    side_effect=lambda: pid_seq.pop(0) if pid_seq else [3124],
+                ),
+                patch.object(launcher, "collapse_wh6_child_pids", side_effect=lambda xs: list(xs)),
+                patch.object(launcher.subprocess, "Popen", return_value=SimpleNamespace(pid=3124)),
+                patch.object(launcher, "_enum_visible_windows", return_value=[]),
+                patch.object(launcher, "_handle_prompt_dialogs", return_value=False),
+                patch.object(launcher, "_find_trading_login_dialog", return_value=(None, {})),
+                patch.object(launcher, "_ensure_post_login_account_window"),
+                patch.object(launcher.time, "monotonic", side_effect=_mono),
+                patch.object(launcher.time, "sleep", side_effect=_sleep),
+            ):
+                info = launcher.launch_and_login_wh6(exe_path=exe, credentials_file=cred, timeout=10.0)
+                self.assertEqual(info.pid, 3124)
+
+            # Case 2: spawned PID exits and two independent roots persist >= 2.5s -> E_WH6_AMBIGUOUS_PROCESS.
+            clock[0] = 100.0
+            pid_seq2 = [[], [3124], [6001, 6002]]
+            with (
+                patch.object(launcher, "verify_simulation_process", side_effect=WH6SafetyError("not ready")),
+                patch.object(
+                    launcher,
+                    "_find_wh6_pids",
+                    side_effect=lambda: pid_seq2.pop(0) if pid_seq2 else [6001, 6002],
+                ),
+                patch.object(launcher, "collapse_wh6_child_pids", side_effect=lambda xs: list(xs)),
+                patch.object(launcher.subprocess, "Popen", return_value=SimpleNamespace(pid=3124)),
+                patch.object(launcher, "_enum_visible_windows", return_value=[]),
+                patch.object(launcher.time, "monotonic", side_effect=_mono),
+                patch.object(launcher.time, "sleep", side_effect=_sleep),
+            ):
+                with self.assertRaises(BridgeError) as ctx:
+                    launcher.launch_and_login_wh6(exe_path=exe, credentials_file=cred, timeout=10.0)
+                self.assertEqual(ctx.exception.code, "E_WH6_AMBIGUOUS_PROCESS")
+                self.assertGreaterEqual(clock[0] - 100.0, 2.5)
+
+    def test_launch_relaunches_on_startup_crash_up_to_limit(self) -> None:
+        from types import SimpleNamespace
+
+        from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError
+        from contracts import BridgeError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "mytrader_wh.exe"
+            exe.write_bytes(b"MZ")
+            cred = Path(tmp) / "cred.json"
+            cred.write_text(json.dumps({"wh6_account": "13140000959", "wh6_password": "secret"}), encoding="utf-8")
+
+            # Case 1: first two spawned processes crash with 0xC0000374 / 0xC0000005, third succeeds.
+            spawned_procs = [
+                SimpleNamespace(pid=101, poll=lambda: 0xC0000374),
+                SimpleNamespace(pid=102, poll=lambda: 0xC0000005),
+                SimpleNamespace(pid=103, poll=lambda: None),
+            ]
+            popen_calls = [0]
+
+            def _fake_popen(*_args, **_kwargs):
+                p = spawned_procs[popen_calls[0]]
+                popen_calls[0] += 1
+                return p
+
+            pid_seq = [[], [], [], [103]]
+
+            def _verify(pid=None, expected_account=None):
+                if pid == 103:
+                    return WH6ProcessInfo(
+                        pid=103,
+                        exe_path=str(exe),
+                        main_hwnd=1001,
+                        wh6_version="6.8.977",
+                        masked_account="131*****959",
+                        caption="WH6模拟 131*****959",
+                    )
+                raise WH6SafetyError("not ready")
+
+            with (
+                patch.object(launcher, "verify_simulation_process", side_effect=_verify),
+                patch.object(launcher, "_find_wh6_pids", side_effect=lambda: pid_seq.pop(0) if pid_seq else [103]),
+                patch.object(launcher, "collapse_wh6_child_pids", side_effect=lambda xs: list(xs)),
+                patch.object(launcher.subprocess, "Popen", side_effect=_fake_popen),
+                patch.object(launcher, "_enum_visible_windows", return_value=[]),
+                patch.object(launcher, "_handle_prompt_dialogs", return_value=False),
+                patch.object(launcher, "_find_trading_login_dialog", return_value=(None, {})),
+                patch.object(launcher, "_ensure_post_login_account_window"),
+                patch.object(launcher.time, "sleep"),
+            ):
+                info = launcher.launch_and_login_wh6(exe_path=exe, credentials_file=cred, timeout=15.0)
+                self.assertEqual(info.pid, 103)
+                self.assertEqual(popen_calls[0], 3)
+
+            # Case 2: crashes continuously -> caps at 1 initial + 3 relaunches = 4 total Popen calls.
+            clock = [100.0]
+            all_crash_calls = [0]
+
+            def _fake_crash_popen(*_args, **_kwargs):
+                all_crash_calls[0] += 1
+                return SimpleNamespace(pid=200 + all_crash_calls[0], poll=lambda: 0xC0000374)
+
+            with (
+                patch.object(launcher, "verify_simulation_process", side_effect=WH6SafetyError("not ready")),
+                patch.object(launcher, "_find_wh6_pids", return_value=[]),
+                patch.object(launcher, "collapse_wh6_child_pids", side_effect=lambda xs: list(xs)),
+                patch.object(launcher.subprocess, "Popen", side_effect=_fake_crash_popen),
+                patch.object(launcher, "_enum_visible_windows", return_value=[]),
+                patch.object(launcher, "_handle_prompt_dialogs", return_value=False),
+                patch.object(launcher, "_find_trading_login_dialog", return_value=(None, {})),
+                patch.object(launcher.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(launcher.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)),
+            ):
+                with self.assertRaises(BridgeError) as ctx:
+                    launcher.launch_and_login_wh6(exe_path=exe, credentials_file=cred, timeout=10.0)
+                self.assertEqual(ctx.exception.code, "E_WH6_LOGIN_TIMEOUT")
+                self.assertEqual(all_crash_calls[0], 4)
+
+            # Case 3: exit code 0 (normal upgrade restart) does NOT trigger immediate relaunch.
+            clock[0] = 100.0
+            zero_calls = [0]
+
+            def _fake_zero_popen(*_args, **_kwargs):
+                zero_calls[0] += 1
+                return SimpleNamespace(pid=300 + zero_calls[0], poll=lambda: 0)
+
+            with (
+                patch.object(launcher, "verify_simulation_process", side_effect=WH6SafetyError("not ready")),
+                patch.object(launcher, "_find_wh6_pids", return_value=[]),
+                patch.object(launcher, "collapse_wh6_child_pids", side_effect=lambda xs: list(xs)),
+                patch.object(launcher.subprocess, "Popen", side_effect=_fake_zero_popen),
+                patch.object(launcher, "_enum_visible_windows", return_value=[]),
+                patch.object(launcher, "_handle_prompt_dialogs", return_value=False),
+                patch.object(launcher, "_find_trading_login_dialog", return_value=(None, {})),
+                patch.object(launcher.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(launcher.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)),
+            ):
+                with self.assertRaises(BridgeError) as ctx:
+                    launcher.launch_and_login_wh6(exe_path=exe, credentials_file=cred, timeout=8.0)
+                self.assertEqual(ctx.exception.code, "E_WH6_LOGIN_TIMEOUT")
+                self.assertEqual(zero_calls[0], 1)
 
 
 if __name__ == "__main__":

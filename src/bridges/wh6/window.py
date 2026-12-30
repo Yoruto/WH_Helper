@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import time
 from typing import Any
 
@@ -58,6 +59,13 @@ def find_order_small_windows(pid: int) -> list[int]:
     return targets
 
 
+def _is_hung_window(hwnd: int) -> bool:
+    try:
+        return bool(ctypes.windll.user32.IsHungAppWindow(int(hwnd)))
+    except Exception:
+        return False
+
+
 def close_order_small_windows(pid: int, *, wait_timeout: float = 0.6) -> int:
     """Close any stray '下单小窗口' (#32770) belonging to `pid` via WM_CLOSE."""
     targets = find_order_small_windows(pid)
@@ -66,6 +74,8 @@ def close_order_small_windows(pid: int, *, wait_timeout: float = 0.6) -> int:
 
     closed = 0
     for hwnd in targets:
+        if _is_hung_window(hwnd):
+            continue
         try:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
             closed += 1
@@ -107,13 +117,6 @@ def restore_and_focus(hwnd: int) -> None:
             flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
             win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
             win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-            win32gui.SetForegroundWindow(hwnd)
-        if win32gui.GetForegroundWindow() != hwnd:
-            # Windows Foreground Lock fallback: pulse Alt key once so SetForegroundWindow is permitted.
-            scan_alt = win32api.MapVirtualKey(win32con.VK_MENU, 0)
-            win32api.keybd_event(win32con.VK_MENU, scan_alt, 0, 0)
-            win32api.keybd_event(win32con.VK_MENU, scan_alt, win32con.KEYEVENTF_KEYUP, 0)
-            win32gui.BringWindowToTop(hwnd)
             win32gui.SetForegroundWindow(hwnd)
     except win32gui.error:
         pass

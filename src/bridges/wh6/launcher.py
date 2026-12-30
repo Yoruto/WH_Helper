@@ -22,7 +22,13 @@ try:
 except ImportError:  # pragma: no cover
     winreg = None  # type: ignore[assignment]
 
-from bridges.wh6.guard import WH6ProcessInfo, WH6SafetyError, read_window_text, verify_simulation_process
+from bridges.wh6.guard import (
+    WH6ProcessInfo,
+    WH6SafetyError,
+    collapse_wh6_child_pids,
+    read_window_text,
+    verify_simulation_process,
+)
 from bridges.wh6.rpa_preflight import (
     is_trading_login_dialog_hwnd,
     is_window_responsive,
@@ -495,7 +501,7 @@ def _find_login_dialog_controls(hwnd: int) -> dict[tuple[str, int], int]:
 
 
 def _find_trading_login_dialog(wins: list[tuple[int, str, str]]) -> tuple[int | None, dict[tuple[str, int], int]]:
-    """Locate the WH6 trading account login dialog (#32770 opened via Ctrl+~ or Alt+1)."""
+    """Locate the WH6 trading account login dialog (#32770 opened via Ctrl+~)."""
     for hwnd, cls, _ in wins:
         if cls != "#32770":
             continue
@@ -577,13 +583,9 @@ def _open_trading_login_dialog(main_hwnd: int, *, attempt: int = 0) -> bool:
         if not _is_hwnd_pid_foreground(main_hwnd):
             restore_and_focus(main_hwnd)
             time.sleep(0.15)
-    # Primary verified hotkey is Ctrl+~ (ACCOUNT_WINDOW); on retries alternate with Alt+1
-    # (ORDER_SMALL_WINDOW, verified in wh6-ui-tree.md) which also opens the trading login dialog
-    # when logged out and is immune to Chinese IME interception of '~' (0xC0).
-    if attempt >= 2 and attempt % 2 == 1:
-        _send_key_combo(win32con.VK_MENU, ord("1"))
-    else:
-        _send_key_combo(win32con.VK_CONTROL, 0xC0)
+    # Always summon the trading login dialog via Ctrl+~ (ACCOUNT_WINDOW).
+    # Do NOT fall back to Alt+1 (ORDER_SMALL_WINDOW), which opens '下单小窗口' and can block focus/UI.
+    _send_key_combo(win32con.VK_CONTROL, 0xC0)
     return True
 
 
@@ -597,13 +599,24 @@ def _fill_win32_edit(edit_hwnd: int, text: str) -> None:
 
 
 def _ensure_post_login_account_window(info: WH6ProcessInfo) -> None:
-    """After login succeeds (especially if summoned via Alt+1), close any stray '下单小窗口' and open '账户大窗口'."""
+    """After login succeeds, close any stray '下单小窗口' and open '账户大窗口'."""
     try:
         close_order_small_windows(info.pid, wait_timeout=0.6)
         ensure_account_window(info.pid, open_if_missing=True, timeout=4.0)
     except Exception:
         # Never turn a verified successful login into a hard failure; Bridge/Recovery will retry opening the window.
         pass
+
+
+_MAX_STARTUP_CRASH_RELAUNCHES = 3
+_UPGRADE_EMPTY_PID_GRACE_SECONDS = 15.0
+
+
+def _is_abnormal_exit_code(code: int | None) -> bool:
+    if not isinstance(code, int) or isinstance(code, bool):
+        return False
+    # Ignore normal exit (0). Windows NTSTATUS crash codes are unsigned 0xC0000000+ (e.g. 0xC0000374 / 0xC0000005).
+    return code != 0
 
 
 def launch_and_login_wh6(
@@ -632,8 +645,10 @@ def launch_and_login_wh6(
         creds = load_wh6_credentials(cred_path)
     expected_acct = creds.wh6_account
 
-    existing_pids = _find_wh6_pids()
+    existing_pids = collapse_wh6_child_pids(_find_wh6_pids())
     target_pid: int | None
+    spawned_proc: Any = None
+    exe: Path | None = None
     if pid is not None and pid in existing_pids:
         # Original process is still alive (logged out / disconnected) -> operate on it, do not spawn a duplicate.
         target_pid = pid
@@ -656,13 +671,17 @@ def launch_and_login_wh6(
                     "或先手动启动文华6模拟版。" + (f" (当前配置: {exe})" if exe is not None else ""),
                     code="E_WH6_EXE_NOT_FOUND",
                 )
-            subprocess.Popen([str(exe)], cwd=str(exe.parent))
-            target_pid = None
+            spawned_proc = subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            spawned_pid = getattr(spawned_proc, "pid", None)
+            target_pid = int(spawned_pid) if isinstance(spawned_pid, int) and spawned_pid > 0 else None
 
     deadline = time.monotonic() + timeout
     login_submitted = False
     login_submitted_at = 0.0
     login_dlg_absent_since = 0.0
+    multi_pid_since = 0.0
+    no_pid_since = 0.0
+    crash_relaunch_count = 0
     last_hotkey_at = 0.0
     next_hotkey_wait = 0.0
     hotkey_attempt = 0
@@ -670,21 +689,60 @@ def launch_and_login_wh6(
 
     while time.monotonic() < deadline:
         now_mono = time.monotonic()
-        live_pids = _find_wh6_pids()
+        live_pids = collapse_wh6_child_pids(_find_wh6_pids())
         if target_pid is not None:
             if target_pid in live_pids:
                 pids = [target_pid]
+                multi_pid_since = 0.0
+                no_pid_since = 0.0
             else:
                 target_pid = None
                 pids = live_pids
         else:
             pids = live_pids
 
+        if not pids:
+            if no_pid_since <= 0.0:
+                no_pid_since = now_mono
+            poll_fn = getattr(spawned_proc, "poll", None) if spawned_proc is not None else None
+            exit_code = poll_fn() if callable(poll_fn) else None
+            crashed = _is_abnormal_exit_code(exit_code)
+            empty_long_enough = (now_mono - no_pid_since) >= _UPGRADE_EMPTY_PID_GRACE_SECONDS
+            if (
+                not login_submitted
+                and (crashed or empty_long_enough)
+                and crash_relaunch_count < _MAX_STARTUP_CRASH_RELAUNCHES
+                and (deadline - now_mono) > 2.0
+            ):
+                if exe is None:
+                    exe = resolve_wh6_exe_path(exe_path, credentials_file=cred_path)
+                if exe is not None and exe.exists():
+                    crash_relaunch_count += 1
+                    time.sleep(0.6)
+                    spawned_proc = subprocess.Popen([str(exe)], cwd=str(exe.parent))
+                    spawned_pid = getattr(spawned_proc, "pid", None)
+                    target_pid = int(spawned_pid) if isinstance(spawned_pid, int) and spawned_pid > 0 else None
+                    no_pid_since = 0.0
+                    multi_pid_since = 0.0
+                    login_dlg_absent_since = 0.0
+                    hotkey_attempt = 0
+                    next_hotkey_wait = 0.0
+                    last_hotkey_at = 0.0
+                    continue
+        else:
+            no_pid_since = 0.0
+
         if target_pid is None and len(pids) > 1:
-            raise BridgeError(
-                f"发现多个 mytrader_wh.exe 候选进程 {pids}，无法唯一确认目标终端，请人工确认",
-                code="E_WH6_AMBIGUOUS_PROCESS",
-            )
+            if multi_pid_since <= 0.0:
+                multi_pid_since = now_mono
+            if (now_mono - multi_pid_since) >= 2.5:
+                raise BridgeError(
+                    f"发现多个 mytrader_wh.exe 候选进程 {pids}，无法唯一确认目标终端，请人工确认",
+                    code="E_WH6_AMBIGUOUS_PROCESS",
+                )
+            time.sleep(0.25)
+            continue
+        multi_pid_since = 0.0
 
         verify_pid = target_pid if target_pid is not None else (pids[0] if len(pids) == 1 else None)
         if verify_pid is not None:
@@ -702,6 +760,14 @@ def launch_and_login_wh6(
             # Give newly dismissed startup modal dialogs a moment to close before sending hotkeys.
             time.sleep(0.35)
             continue
+
+        if verify_pid is not None and any(
+            cls == "#32770" and "下单小窗口" in title and not is_trading_login_dialog_hwnd(hwnd)
+            for hwnd, cls, title in wins
+        ):
+            if close_order_small_windows(verify_pid, wait_timeout=0.3) > 0:
+                time.sleep(0.15)
+                continue
 
         dlg_hwnd, ctrls = _find_trading_login_dialog(wins)
         if dlg_hwnd is not None:
