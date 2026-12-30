@@ -233,6 +233,46 @@ class GreenPackagingTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bg._validate_version_alignment("v9.9.9")
 
+    def test_green_launch_py_forwards_sys_argv_to_managed_bootstrap(self) -> None:
+        from unittest.mock import patch
+
+        bg = _load_build_green()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            (root / "versions").mkdir()
+            (root / "active.json").write_text(json.dumps({"version": bg.APP_VERSION}), encoding="utf-8")
+            captured: list[tuple[Path, list[str] | None]] = []
+            boot = runtime / "bootstrap_updater.py"
+            boot.write_text(
+                "def launch_managed(root, argv=None):\n    return 0\n",
+                encoding="utf-8",
+            )
+            launch_py = runtime / "launch_green.py"
+            launch_py.write_text(bg._render_green_launch_py(), encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("test_launch_green_mod", launch_py)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            def _capture_boot(app_dir: Path, argv: list[str] | None = None) -> int:
+                captured.append((app_dir, argv))
+                return 0
+
+            with (
+                patch.object(mod.sys, "argv", [str(launch_py), "--auto-start", "--bridge", "wh6"]),
+                patch.object(mod.importlib.util, "module_from_spec") as mock_mfs,
+                patch.object(mod.os, "chdir"),
+            ):
+                fake_boot = type("FakeBoot", (), {"launch_managed": staticmethod(_capture_boot)})()
+                fake_loader = type("FakeLoader", (), {"exec_module": lambda _self, _m: None})()
+                fake_spec = type("FakeSpec", (), {"loader": fake_loader})()
+                mock_mfs.return_value = fake_boot
+                with patch.object(mod.importlib.util, "spec_from_file_location", return_value=fake_spec):
+                    self.assertEqual(mod.main(), 0)
+            self.assertEqual(captured, [(root.resolve(), ["--auto-start", "--bridge", "wh6"])])
+
 
 if __name__ == "__main__":
     unittest.main()

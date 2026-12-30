@@ -294,6 +294,7 @@ def _ensure_writable_local_dir(app_dir: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
     app_dir = Path(__file__).resolve().parent.parent
     os.environ.setdefault("WH_HELPER_ROOT", str(app_dir))
     os.chdir(app_dir)
@@ -326,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"无法加载受控更新引导器: {managed_bootstrap}")
             boot_mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(boot_mod)
-            return int(boot_mod.launch_managed(app_dir, argv))
+            return int(boot_mod.launch_managed(app_dir, effective_argv))
         except Exception as exc:
             log_path = app_dir / ".local" / "green_launch_error.log"
             try:
@@ -347,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"无法加载启动入口: {entry_script}")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        return int(mod.main(argv))
+        return int(mod.main(effective_argv))
     except Exception as exc:
         log_path = app_dir / ".local" / "green_launch_error.log"
         try:

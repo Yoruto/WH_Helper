@@ -392,6 +392,76 @@ class WH6LauncherLoginSummonTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "E_WH6_LOGIN_TIMEOUT")
                 self.assertEqual(zero_calls[0], 1)
 
+    def test_open_login_dialog_prefers_account_menu_over_ctrl_tilde(self) -> None:
+        sent: list[tuple[int | None, int]] = []
+        menu_calls: list[int] = []
+        with (
+            patch.object(launcher, "_ensure_main_window_foreground", return_value=True),
+            patch.object(launcher, "_is_hwnd_pid_foreground", return_value=True),
+            patch.object(launcher, "_release_stale_modifiers"),
+            patch.object(
+                launcher,
+                "_summon_login_dialog_via_account_menu",
+                side_effect=lambda hwnd: menu_calls.append(hwnd) or True,
+            ),
+            patch.object(launcher, "_send_key_combo", side_effect=lambda m, k: sent.append((m, k))),
+            patch.object(launcher.time, "sleep"),
+        ):
+            self.assertTrue(launcher._open_trading_login_dialog(1001, attempt=0))
+            self.assertEqual(menu_calls, [1001])
+            self.assertEqual(sent, [])
+
+    def test_summon_via_account_menu_uses_dynamic_command_id_and_dismisses_popup(self) -> None:
+        posted: list[tuple[int, int, int, int]] = []
+        dismissed: list[tuple[int, int | None]] = []
+        with (
+            patch.object(launcher.win32process, "GetWindowThreadProcessId", return_value=(1, 4242)),
+            patch.object(launcher, "_find_toolbar_button_rect", return_value=(2002, (1327, 0, 1372, 36))),
+            patch.object(
+                launcher.win32gui,
+                "PostMessage",
+                side_effect=lambda h, m, w, lp: posted.append((h, m, w, lp)),
+            ),
+            patch.object(launcher, "_find_popup_menu_hwnd", return_value=3003),
+            patch.object(launcher, "_read_menu_command_id", return_value=36083),
+            patch.object(
+                launcher,
+                "_dismiss_popup_menu",
+                side_effect=lambda main_h, menu_h: dismissed.append((main_h, menu_h)),
+            ),
+            patch.object(launcher.time, "sleep"),
+        ):
+            self.assertTrue(launcher._summon_login_dialog_via_account_menu(1001))
+            self.assertEqual(dismissed, [(1001, 3003)])
+            wm_cmds = [p for p in posted if p[1] == win32con.WM_COMMAND]
+            self.assertEqual(wm_cmds, [(1001, win32con.WM_COMMAND, 36083, 0)])
+            tb_clicks = [p for p in posted if p[0] == 2002 and p[1] in (win32con.WM_LBUTTONDOWN, win32con.WM_LBUTTONUP)]
+            self.assertEqual(len(tb_clicks), 2)
+
+    def test_summon_via_account_menu_returns_false_when_item_missing_or_disabled(self) -> None:
+        posted: list[tuple[int, int, int, int]] = []
+        dismissed: list[tuple[int, int | None]] = []
+        with (
+            patch.object(launcher.win32process, "GetWindowThreadProcessId", return_value=(1, 4242)),
+            patch.object(launcher, "_find_toolbar_button_rect", return_value=(2002, (1327, 0, 1372, 36))),
+            patch.object(
+                launcher.win32gui,
+                "PostMessage",
+                side_effect=lambda h, m, w, lp: posted.append((h, m, w, lp)),
+            ),
+            patch.object(launcher, "_find_popup_menu_hwnd", return_value=3003),
+            patch.object(launcher, "_read_menu_command_id", return_value=None),
+            patch.object(
+                launcher,
+                "_dismiss_popup_menu",
+                side_effect=lambda main_h, menu_h: dismissed.append((main_h, menu_h)),
+            ),
+            patch.object(launcher.time, "sleep"),
+        ):
+            self.assertFalse(launcher._summon_login_dialog_via_account_menu(1001))
+            self.assertEqual(dismissed, [(1001, 3003)])
+            self.assertEqual([p for p in posted if p[1] == win32con.WM_COMMAND], [])
+
 
 if __name__ == "__main__":
     unittest.main()
