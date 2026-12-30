@@ -468,8 +468,180 @@ class M2BridgeAntiToctouTests(unittest.TestCase):
                 self.assertEqual(env["process_count"], 0)
                 self.assertFalse(env["configured_exe_set"])
                 self.assertEqual(env["blocking_dialogs"], [])
+                self.assertEqual(env["backup_versions"], [])
         finally:
             bridge.disconnect(timeout=1.0)
+
+    def test_bridge_inspect_wh6_environment_reports_ppid_small_window_and_backup_versions(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from bridges.wh6.bridge import WH6Bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "mytrader_wh.exe"
+            exe.write_bytes(b"MZ")
+            (Path(tmp) / "Update" / "6.8.964").mkdir(parents=True)
+            bridge = WH6Bridge(exe_path=str(exe), dry_run=True, auto_relaunch_enabled=False)
+            try:
+                fake_proc = SimpleNamespace(
+                    is_running=lambda: True,
+                    exe=lambda: str(exe),
+                    ppid=lambda: 16700,
+                )
+                fake_probe = SimpleNamespace(
+                    simulation_verified=True,
+                    account_logged_in=True,
+                    account_window_open=True,
+                    account_window_minimized=False,
+                    login_dialog_open=False,
+                    wh6_version="6.8.977",
+                    main_hwnd=0,
+                )
+                with (
+                    patch("bridges.wh6.guard._find_wh6_pids", return_value=[3124]),
+                    patch("psutil.Process", return_value=fake_proc),
+                    patch("bridges.wh6.guard.inspect_wh6_account_connection", return_value=fake_probe),
+                    patch("bridges.wh6.window.find_order_small_windows", return_value=[7701]),
+                    patch("bridges.wh6.launcher.discover_wh6_exe_paths", return_value=[exe]),
+                ):
+                    env = bridge.inspect_wh6_environment()
+                self.assertTrue(env["ok"])
+                self.assertEqual(env["backup_versions"], ["6.8.964"])
+                self.assertEqual(env["process_count"], 1)
+                proc_entry = env["processes"][0]
+                self.assertEqual(proc_entry["ppid"], 16700)
+                self.assertTrue(proc_entry["order_small_window_open"])
+                self.assertEqual(proc_entry["order_small_window_count"], 1)
+            finally:
+                bridge.disconnect(timeout=1.0)
+
+    def test_inspect_wh6_crash_events_parses_and_sanitizes(self) -> None:
+        from workbench.services.ai_supervisor.observers import inspect_wh6_crash_events
+        from workbench.services.ai_supervisor.protocol import READ_ONLY_TOOLS
+
+        self.assertIn("inspect_wh6_crash_events", READ_ONLY_TOOLS)
+        sample_json = json.dumps(
+            [
+                {
+                    "time": "2026-12-30T09:41:23",
+                    "app": "mytrader_wh.exe",
+                    "fault_module": "ntdll.dll",
+                    "exception_code": "0xc0000374",
+                    "fault_offset": "0x0000000000112f75",
+                    "pid_hex": "0xd2c",
+                }
+            ]
+        )
+        res = inspect_wh6_crash_events(lookback_hours=12, limit=5, runner=lambda _ps: sample_json)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["events"][0]["exception_code"], "0xc0000374")
+        self.assertEqual(res["events"][0]["fault_module"], "ntdll.dll")
+
+        empty = inspect_wh6_crash_events(runner=lambda _ps: "")
+        self.assertTrue(empty["ok"])
+        self.assertEqual(empty["events"], [])
+
+    def test_supervisor_normalizes_hwnd_suppresses_terminal_triage_and_caches_readonly_calls(self) -> None:
+        from workbench.services.ai_supervisor.client import LLMResponse, LLMToolCall
+        from workbench.services.ai_supervisor.config import AISupervisorConfig
+        from workbench.services.ai_supervisor.protocol import (
+            TRIAGE_NEEDS_CODE_FIX,
+            SupervisorEvent,
+        )
+        from workbench.services.ai_supervisor.supervisor import AISupervisor, _compute_incident_fingerprint
+
+        health = {
+            "blocking_popup_detected": True,
+            "phase": "DEGRADED_POPUP",
+            "feed_state": "RUNNING",
+            "operation_timed_out": False,
+            "auth_blocked": False,
+            "engine_crashed": False,
+            "read_degraded": False,
+        }
+        fp1 = _compute_incident_fingerprint("EVENT:BLOCKING_POPUP:{'hwnd': 134414, 'title': ''}", [], health)
+        fp2 = _compute_incident_fingerprint("EVENT:BLOCKING_POPUP:{'hwnd': 395592, 'title': ''}", [], health)
+        self.assertEqual(fp1, fp2)
+
+        ev1 = SupervisorEvent("BLOCKING_POPUP", "未知弹窗 {'hwnd': 134414}")
+        ev2 = SupervisorEvent("BLOCKING_POPUP", "未知弹窗 {'hwnd': 395592}")
+        self.assertEqual(AISupervisor._event_dedup_key(ev1), AISupervisor._event_dedup_key(ev2))
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def chat_with_tools(self, _messages, _tools, *, timeout=10.0, model=None):
+                del timeout, model
+                self.calls += 1
+                if self.calls == 1:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(
+                            LLMToolCall(
+                                call_id="c1", name="lookup_troubleshooting_guide", arguments={"topic": "popup"}
+                            ),
+                            LLMToolCall(
+                                call_id="c2", name="lookup_troubleshooting_guide", arguments={"topic": "popup"}
+                            ),
+                        ),
+                    )
+                return LLMResponse(content="[TRIAGE:NEEDS_CODE_FIX]\n需要补充识别规则", tool_calls=())
+
+        class _LocalHost:
+            def __init__(self, h: dict[str, object]) -> None:
+                self._health = h
+
+            def is_update_in_progress(self) -> bool:
+                return False
+
+            def is_shutting_down(self) -> bool:
+                return False
+
+            def is_write_send_in_flight(self) -> bool:
+                return False
+
+            def get_sanitized_health(self) -> dict[str, object]:
+                return dict(self._health)
+
+            def get_sanitized_dialogs(self) -> list[dict[str, object]]:
+                return []
+
+        host = _LocalHost(dict(health))
+        client = _FakeClient()
+        clock = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AISupervisorConfig(mode="active_full", api_key="sk-test", max_steps_per_incident=4)
+            sup = AISupervisor(
+                config=cfg,
+                host=host,
+                local_dir=Path(tmp),
+                client=client,
+                monotonic=lambda: clock[0],
+            )
+            out1 = sup.diagnose_once(trigger_reason="检测到持续阻断弹窗", respect_suppression=True)
+            self.assertEqual(out1.triage, TRIAGE_NEEDS_CODE_FIX)
+            self.assertTrue(out1.actions[1]["result"].get("cached_in_turn"))
+            incidents_after_first = sup.get_daily_usage()["incidents"]
+            llm_calls_after_first = client.calls
+
+            # Auto-triggered repeat with same fingerprint within 30 min is suppressed without consuming budget or LLM calls.
+            clock[0] = 1120.0
+            out2 = sup.diagnose_once(trigger_reason="检测到持续阻断弹窗", respect_suppression=True)
+            self.assertEqual(out2.triage, TRIAGE_NEEDS_CODE_FIX)
+            self.assertEqual(sup.get_daily_usage()["incidents"], incidents_after_first)
+            self.assertEqual(client.calls, llm_calls_after_first)
+
+            # Manual user request is never suppressed.
+            out3 = sup.diagnose_once(
+                trigger_reason="MANUAL",
+                user_question="请再帮我分析一下",
+                respect_suppression=True,
+            )
+            self.assertTrue(out3.ok)
+            self.assertGreater(client.calls, llm_calls_after_first)
 
 
 if __name__ == "__main__":

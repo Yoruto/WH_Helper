@@ -26,6 +26,25 @@ _KNOWN_SCREEN_NODE_IDS = (
     "REVIEW_WINDOW",
 )
 _PRICE_MODE_POPUP_BUTTONS = frozenset({"排队价", "对手价", "停板价", "最新价", "超价"})
+_EMBEDDED_ORDER_PANEL_CORE_BUTTONS = frozenset({"买入", "卖出", "平仓", "撤单"})
+_EMBEDDED_ORDER_PANEL_EXTRA_BUTTONS = frozenset({"反手", "添加条件单", "对价跟", "排队跟", "连续追", "FAK", "FOK"})
+
+
+def is_embedded_order_panel_popup(title: str, buttons: dict[str, int] | set[str] | frozenset[str]) -> bool:
+    """Return True for WH6's untitled `#32770` floating/embedded three-key order panel.
+
+    Observed in live WH6 sessions (`title == ""`) with buttons such as
+    `买入/卖出/平仓/反手/添加条件单/撤单/对价跟/排队跟/连续追/FAK/FOK`.
+    It is a persistent trading panel rather than a blocking alert or confirmation dialog.
+    """
+    if str(title or "").strip():
+        return False
+    labels = {str(lbl).strip() for lbl in buttons}
+    if not labels:
+        return False
+    core_hits = len(labels & _EMBEDDED_ORDER_PANEL_CORE_BUTTONS)
+    extra_hits = len(labels & _EMBEDDED_ORDER_PANEL_EXTRA_BUTTONS)
+    return core_hits >= 3 and extra_hits >= 2
 
 
 def _is_known_screen_window(win: VisibleWindowSnapshot, ui_map: WH6UIMap) -> bool:
@@ -141,6 +160,9 @@ def collect_dialogs(
         if not win.title and (not body_texts and not buttons):
             continue
         if not win.title and buttons and set(buttons).issubset(_PRICE_MODE_POPUP_BUTTONS):
+            continue
+        # Skip WH6's untitled floating/embedded order panel so PopupGuard never treats it as UNKNOWN modal.
+        if is_embedded_order_panel_popup(win.title, buttons):
             continue
         dialogs.append(
             DialogObservation(

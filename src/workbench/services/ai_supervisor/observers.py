@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import subprocess
+import sys
 import time
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
@@ -317,3 +319,108 @@ def append_popup_rule_suggestion(
         return out_path
     except OSError:
         return None
+
+
+def inspect_wh6_crash_events(
+    *,
+    lookback_hours: int = 24,
+    limit: int = 10,
+    runner: Any | None = None,
+) -> dict[str, Any]:
+    """Read-only lookup of Windows Application Error 1000 events for mytrader_wh.exe / WH_Helper.exe."""
+    clamped_hours = max(1, min(168, int(lookback_hours or 24)))
+    clamped_limit = max(1, min(30, int(limit or 10)))
+    if runner is None and sys.platform != "win32":
+        return {
+            "ok": True,
+            "supported": False,
+            "events": [],
+            "message": "非 Windows 环境，跳过应用程序事件日志查询",
+        }
+
+    ps_script = (
+        f"$since = (Get-Date).AddHours(-{clamped_hours}); "
+        "$rows = @(Get-EventLog -LogName Application -EntryType Error -After $since -Newest 200 "
+        "-ErrorAction SilentlyContinue | Where-Object { "
+        "$_.EventID -eq 1000 -and ($_.Message -match 'mytrader_wh\\.exe|WH_Helper\\.exe') "
+        f"}} | Select-Object -First {clamped_limit} | ForEach-Object {{ "
+        "$msg = [string]$_.Message; "
+        "$app = if ($msg -match 'Faulting application name:\\s*([^,\\r\\n]+)') { $Matches[1].Trim() } else { '' }; "
+        "$mod = if ($msg -match 'Faulting module name:\\s*([^,\\r\\n]+)') { $Matches[1].Trim() } else { '' }; "
+        "$exc = if ($msg -match 'Exception code:\\s*(0x[0-9a-fA-F]+)') { $Matches[1].Trim() } else { '' }; "
+        "$off = if ($msg -match 'Fault offset:\\s*(0x[0-9a-fA-F]+)') { $Matches[1].Trim() } else { '' }; "
+        "$pidh = if ($msg -match 'Faulting process id:\\s*(0x[0-9a-fA-F]+)') { $Matches[1].Trim() } else { '' }; "
+        "[PSCustomObject]@{ time=$_.TimeGenerated.ToString('s'); app=$app; fault_module=$mod; "
+        "exception_code=$exc; fault_offset=$off; pid_hex=$pidh } }); "
+        "$rows | ConvertTo-Json -Compress"
+    )
+    try:
+        if runner is not None:
+            raw_out = runner(ps_script)
+        else:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6.0,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "code": "E_CRASH_LOG_UNAVAILABLE",
+                    "events": [],
+                    "message": sanitize_observer_text(f"读取事件日志失败 (rc={proc.returncode})"),
+                }
+            raw_out = proc.stdout or ""
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "code": "E_CRASH_LOG_TIMEOUT",
+            "events": [],
+            "message": "查询 Windows 应用程序事件日志超时 (>6.0s)",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "code": "E_CRASH_LOG_UNAVAILABLE",
+            "events": [],
+            "message": sanitize_observer_text(f"查询事件日志异常: {type(exc).__name__}"),
+        }
+
+    text = str(raw_out or "").strip()
+    if not text:
+        return {"ok": True, "supported": True, "count": 0, "lookback_hours": clamped_hours, "events": []}
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return {
+            "ok": False,
+            "code": "E_CRASH_LOG_PARSE",
+            "events": [],
+            "message": "事件日志 JSON 解析失败",
+        }
+    items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    events: list[dict[str, str]] = []
+    for item in items[:clamped_limit]:
+        if not isinstance(item, Mapping):
+            continue
+        events.append(
+            {
+                "time": sanitize_observer_text(str(item.get("time") or ""))[:32],
+                "app": sanitize_observer_text(str(item.get("app") or ""))[:64],
+                "fault_module": sanitize_observer_text(str(item.get("fault_module") or ""))[:64],
+                "exception_code": sanitize_observer_text(str(item.get("exception_code") or ""))[:24],
+                "fault_offset": sanitize_observer_text(str(item.get("fault_offset") or ""))[:24],
+                "pid_hex": sanitize_observer_text(str(item.get("pid_hex") or ""))[:24],
+            }
+        )
+    return {
+        "ok": True,
+        "supported": True,
+        "lookback_hours": clamped_hours,
+        "count": len(events),
+        "events": events,
+    }

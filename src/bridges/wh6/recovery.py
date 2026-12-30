@@ -545,6 +545,11 @@ class WH6RecoveryManager:
                 self.state.auto_recovering = False
                 self.state.last_action = "LAUNCH_EXHAUSTED"
                 return "LAUNCH_EXHAUSTED"
+            # Old popup latched against a process that has exited/logged out cannot still be blocking.
+            if self.state.phase == TerminalPhase.DEGRADED_POPUP:
+                self.state.phase = (
+                    TerminalPhase.IDLE_WAIT_START if not self.auto_relaunch_enabled else TerminalPhase.DISCONNECTED
+                )
             if not self.auto_relaunch_enabled:
                 self.state.healthy = False
                 self.state.auto_recovering = False

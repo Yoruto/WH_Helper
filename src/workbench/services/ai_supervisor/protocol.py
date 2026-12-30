@@ -27,6 +27,7 @@ READ_ONLY_TOOLS = frozenset(
         "get_recent_logs",
         "get_blocking_dialogs",
         "inspect_wh6_environment",
+        "inspect_wh6_crash_events",
         "inspect_strategy_and_symbols",
         "probe_ctp_connectivity",
         "inspect_config_health",
@@ -130,8 +131,29 @@ WHITELISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "type": "function",
         "function": {
             "name": "inspect_wh6_environment",
-            "description": "只读巡检本机 WH6 模拟进程列表（PID/存活/是否无响应/是否已绑定）、主窗口可见/最小化状态、可执行文件探测结果与当前阶段。",
+            "description": "只读巡检本机 WH6 模拟进程列表（PID/PPID/存活/是否无响应/是否已绑定/下单小窗口状态）、主窗口可见/最小化状态、版本及 Update 备份目录与当前阶段。",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_wh6_crash_events",
+            "description": "只读查询 Windows 应用程序事件日志（EventID 1000）中最近 mytrader_wh.exe 或 WH_Helper.exe 的崩溃记录（时间、模块、异常码、偏移），用于识别终端闪退/版本兼容性崩溃。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lookback_hours": {
+                        "type": "integer",
+                        "description": "回溯小时数（1-168，默认 24）",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回最大条数（1-30，默认 10）",
+                    },
+                },
+                "additionalProperties": False,
+            },
         },
     },
     {

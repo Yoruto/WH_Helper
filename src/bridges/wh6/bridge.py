@@ -745,6 +745,7 @@ class WH6Bridge:
 
         from bridges.wh6.guard import _find_wh6_pids, inspect_wh6_account_connection
         from bridges.wh6.launcher import discover_wh6_exe_paths
+        from bridges.wh6.window import find_order_small_windows
 
         bound_pid = self.pid or self._recovery.pid
         pids = _find_wh6_pids()
@@ -753,15 +754,28 @@ class WH6Bridge:
         for p in pids:
             entry: dict[str, Any] = {
                 "pid": int(p),
+                "ppid": None,
                 "is_bound": bool(bound_pid is not None and int(p) == int(bound_pid)),
                 "alive": False,
                 "hung": False,
                 "exe_name": "",
+                "order_small_window_open": False,
+                "order_small_window_count": 0,
             }
             try:
                 proc = psutil.Process(int(p))
                 entry["alive"] = bool(proc.is_running())
                 entry["exe_name"] = Path(proc.exe()).name
+                try:
+                    entry["ppid"] = int(proc.ppid())
+                except Exception:
+                    entry["ppid"] = None
+                try:
+                    small_wins = find_order_small_windows(int(p))
+                    entry["order_small_window_count"] = len(small_wins)
+                    entry["order_small_window_open"] = bool(small_wins)
+                except Exception:
+                    pass
                 probe_p = inspect_wh6_account_connection(
                     int(p),
                     expected_account=self._resolve_expected_account(),
@@ -783,6 +797,22 @@ class WH6Bridge:
 
         configured_exe = str(self.exe_path or "").strip()
         discovered = [str(p) for p in discover_wh6_exe_paths()[:5]]
+        backup_versions: list[str] = []
+        base_exe_str = (
+            configured_exe
+            if (configured_exe and Path(configured_exe).is_file())
+            else (discovered[0] if discovered else "")
+        )
+        if base_exe_str:
+            update_dir = Path(base_exe_str).parent / "Update"
+            if update_dir.is_dir():
+                try:
+                    backup_versions = sorted(
+                        (d.name for d in update_dir.iterdir() if d.is_dir()),
+                        reverse=True,
+                    )[:5]
+                except OSError:
+                    backup_versions = []
         rec_state = self._recovery.state
         return {
             "ok": True,
@@ -794,6 +824,7 @@ class WH6Bridge:
             "configured_exe_exists": bool(configured_exe and Path(configured_exe).is_file()),
             "discovered_exe_count": len(discovered),
             "discovered_exe_names": [Path(p).name for p in discovered],
+            "backup_versions": backup_versions,
             "blocking_dialogs": self.get_blocking_dialog_summaries(),
         }
 

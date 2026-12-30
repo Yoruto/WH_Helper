@@ -167,6 +167,116 @@ class PopupRecoveryAndClearRegressionTests(unittest.TestCase):
         self.assertIsNone(recovery.state.last_error)
         self.assertIn(res, {"HEALTHY", "SNAPSHOT_RECOVERED"})
 
+    def test_untitled_embedded_order_panel_filtered_while_confirms_preserved(self) -> None:
+        from unittest.mock import patch
+
+        from bridges.wh6.ui_tree.classifier import VisibleWindowSnapshot
+        from bridges.wh6.ui_tree.win32_adapter import collect_dialogs, is_embedded_order_panel_popup
+
+        live_panel_buttons = {
+            lbl: idx
+            for idx, lbl in enumerate(
+                [
+                    "价格  ...",
+                    "买入",
+                    "卖出",
+                    "平仓",
+                    "反手",
+                    "添加条件单",
+                    "撤单",
+                    "对价跟",
+                    "排队跟",
+                    "连续追",
+                    "FAK",
+                    "FOK",
+                ],
+                start=1,
+            )
+        }
+        self.assertTrue(is_embedded_order_panel_popup("", live_panel_buttons))
+        # Safety counter-examples: real confirmation dialogs MUST NEVER be filtered out.
+        self.assertFalse(is_embedded_order_panel_popup("下单确认", live_panel_buttons))
+        self.assertFalse(is_embedded_order_panel_popup("", {"确定": 1, "取消": 2}))
+        self.assertFalse(is_embedded_order_panel_popup("", {"买入": 1, "取消": 2}))
+        self.assertFalse(is_embedded_order_panel_popup("操作确认", {"确定": 1, "取消": 2}))
+
+        fake_wins = [
+            VisibleWindowSnapshot(hwnd=395592, title="", class_name="#32770", is_foreground=True),
+            VisibleWindowSnapshot(hwnd=395593, title="操作确认", class_name="#32770", is_foreground=False),
+        ]
+
+        def _fake_contents(hwnd: int):
+            if hwnd == 395592:
+                return ("List1", "手数", "Spin1", "价格  ..."), live_panel_buttons
+            return ("确认买入1手?",), {"确定": 1, "取消": 2}
+
+        with (
+            patch("bridges.wh6.ui_tree.win32_adapter.collect_visible_windows", return_value=fake_wins),
+            patch("bridges.wh6.ui_tree.win32_adapter._read_dialog_contents", side_effect=_fake_contents),
+            patch("bridges.wh6.ui_tree.win32_adapter.is_trading_login_dialog_hwnd", return_value=False),
+        ):
+            found = collect_dialogs(1234, load_ui_map())
+        self.assertEqual([d.hwnd for d in found], [395593])
+
+    def test_stale_degraded_popup_cleared_when_wh6_exits_or_non_trading_silent(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from bridges.wh6.guard import WH6SafetyError
+
+        bj = timezone(timedelta(hours=8))
+
+        # Case 1: auto_relaunch_enabled=False and process exited
+        recovery = WH6RecoveryManager(
+            ui_map=load_ui_map(),
+            config=RecoveryConfig(enabled=True, check_interval_seconds=0.1, non_trading_silent=False),
+            verify_fn=lambda _pid: (_ for _ in ()).throw(WH6SafetyError("no process")),
+            auto_relaunch_enabled=False,
+        )
+        recovery.state.transition(
+            TerminalPhase.DEGRADED_POPUP,
+            action="UNKNOWN_POPUP_OBSERVED",
+            error="未知弹窗阻塞: 旧句柄",
+        )
+        wd = WH6Watchdog(
+            recovery=recovery,
+            run_serialized=lambda fn, timeout=None: fn(),
+            verify_fn=lambda _pid: (_ for _ in ()).throw(WH6SafetyError("no process")),
+        )
+        self.assertEqual(wd.probe_once(), "IDLE_WAIT_STRATEGY_START")
+        self.assertEqual(recovery.state.phase, TerminalPhase.IDLE_WAIT_START)
+        self.assertEqual(recovery.state.last_action, "IDLE_WAIT_STRATEGY_START")
+
+        recovery.state.transition(
+            TerminalPhase.DEGRADED_POPUP,
+            action="UNKNOWN_POPUP_OBSERVED",
+            error="未知弹窗阻塞: 旧句柄",
+        )
+        self.assertEqual(recovery.recover_step(), "IDLE_WAIT_STRATEGY_START")
+        self.assertEqual(recovery.state.phase, TerminalPhase.IDLE_WAIT_START)
+
+        # Case 2: non-trading silent window and process exited
+        non_trading_dt = datetime(2026, 12, 30, 16, 0, 0, tzinfo=bj)
+        recovery_nt = WH6RecoveryManager(
+            ui_map=load_ui_map(),
+            config=RecoveryConfig(enabled=True, check_interval_seconds=0.1, non_trading_silent=True),
+            verify_fn=lambda _pid: (_ for _ in ()).throw(WH6SafetyError("no process")),
+            now_fn=lambda: non_trading_dt,
+            auto_relaunch_enabled=True,
+        )
+        recovery_nt.state.transition(
+            TerminalPhase.DEGRADED_POPUP,
+            action="UNKNOWN_POPUP_OBSERVED",
+            error="未知弹窗阻塞: 旧句柄",
+        )
+        wd_nt = WH6Watchdog(
+            recovery=recovery_nt,
+            run_serialized=lambda fn, timeout=None: fn(),
+            verify_fn=lambda _pid: (_ for _ in ()).throw(WH6SafetyError("no process")),
+        )
+        self.assertEqual(wd_nt.probe_once(), "IDLE_NON_TRADING")
+        self.assertEqual(recovery_nt.state.phase, TerminalPhase.DISCONNECTED)
+        self.assertEqual(recovery_nt.state.last_action, "IDLE_NON_TRADING")
+
 
 if __name__ == "__main__":
     unittest.main()

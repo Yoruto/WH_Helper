@@ -24,6 +24,7 @@ from workbench.services.ai_supervisor.guardrails import (
 )
 from workbench.services.ai_supervisor.observers import (
     append_popup_rule_suggestion,
+    inspect_wh6_crash_events,
     read_sanitized_logs,
 )
 from workbench.services.ai_supervisor.runbook import (
@@ -123,13 +124,18 @@ def _detect_persistent_stall_reason(health: dict[str, Any]) -> str | None:
     return None
 
 
+def _normalize_hwnd_noise(text: str) -> str:
+    """Replace volatile numeric HWND values so popup incidents coalesce cleanly across restarts."""
+    return re.sub(r"(?i)(['\"]?hwnd['\"]?\s*[:=]\s*)\d+", r"\1#", str(text or ""))
+
+
 def _compute_incident_fingerprint(
     trigger_reason: str,
     error_codes: list[str],
     health: dict[str, Any],
 ) -> str:
     """Stable short fingerprint grouping recurring occurrences of the same root fault."""
-    norm_trigger = trigger_reason.split("(", 1)[0].strip().upper()[:64]
+    norm_trigger = _normalize_hwnd_noise(trigger_reason).split("(", 1)[0].strip().upper()[:64]
     norm_codes = sorted({c.strip().upper() for c in error_codes if c.strip()})
     flags = [
         f"timeout={bool(health.get('operation_timed_out'))}",
@@ -170,10 +176,15 @@ def _is_complex_trigger(trigger_reason: str, health: dict[str, Any]) -> bool:
     return symptom_count >= 2
 
 
+_TERMINAL_TRIAGE_SUPPRESS_SECONDS = 1800.0
+
+
 @dataclass
 class _FingerprintRecord:
     unresolved_count: int = 0
     last_seen_at: float = 0.0
+    last_triage: str = ""
+    suppressed_until: float = 0.0
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -214,6 +225,15 @@ class IncidentMemory:
                 + "\n请避免机械重复已失败的同一动作；如多路径无效请升级分析或判定是否需要人工/改码。"
             )
 
+    def get_suppression_reason(self, fingerprint: str, now: float) -> tuple[bool, str, float]:
+        """Return `(suppressed, triage, remaining_seconds)` for fingerprints already triaged for human/code fix."""
+        with self._lock:
+            self._prune_locked(now)
+            rec = self._records.get(fingerprint)
+            if rec is None or rec.suppressed_until <= now:
+                return False, "", 0.0
+            return True, rec.last_triage, round(rec.suppressed_until - now, 1)
+
     def record_outcome(
         self,
         fingerprint: str,
@@ -221,6 +241,7 @@ class IncidentMemory:
         *,
         resolved: bool,
         now: float,
+        triage: str = "",
     ) -> None:
         with self._lock:
             self._prune_locked(now)
@@ -230,6 +251,9 @@ class IncidentMemory:
             rec = self._records.setdefault(fingerprint, _FingerprintRecord())
             rec.last_seen_at = now
             rec.unresolved_count += 1
+            if triage in {TRIAGE_NEEDS_OPERATOR, TRIAGE_NEEDS_CODE_FIX}:
+                rec.last_triage = triage
+                rec.suppressed_until = now + _TERMINAL_TRIAGE_SUPPRESS_SECONDS
             for act in actions:
                 res = act.get("result") if isinstance(act.get("result"), dict) else {}
                 rec.attempts.append(
@@ -346,9 +370,9 @@ class AISupervisor:
     @staticmethod
     def _event_dedup_key(event: SupervisorEvent) -> str:
         if event.fingerprint.strip():
-            return f"{event.event_type}:{event.fingerprint.strip()}"
-        # Strip fluctuating numbers (e.g., "连续 3 次" vs "连续 4 次") so counters cannot defeat dedup.
-        norm_summary = re.sub(r"\d+", "#", event.summary[:60])
+            return f"{event.event_type}:{_normalize_hwnd_noise(event.fingerprint.strip())}"
+        # Strip fluctuating numbers (e.g., "连续 3 次", "hwnd: 134414") so counters/handles cannot defeat dedup.
+        norm_summary = re.sub(r"\d+", "#", _normalize_hwnd_noise(event.summary[:80]))
         return f"{event.event_type}:{norm_summary}"
 
     def _is_non_trading_silenced(self) -> bool:
@@ -564,6 +588,11 @@ class AISupervisor:
             elif name == "inspect_wh6_environment":
                 fn = getattr(self.host, "inspect_wh6_environment", None)
                 res = fn() if callable(fn) else {"ok": False, "code": "E_TOOL_ERROR", "message": "宿主未实现环境巡检"}
+            elif name == "inspect_wh6_crash_events":
+                res = inspect_wh6_crash_events(
+                    lookback_hours=int(arguments.get("lookback_hours") or 24),
+                    limit=int(arguments.get("limit") or 10),
+                )
             elif name == "inspect_strategy_and_symbols":
                 fn = getattr(self.host, "inspect_strategy_and_symbols", None)
                 res = (
@@ -797,6 +826,7 @@ class AISupervisor:
         trigger_reason: str = "MANUAL",
         force_reasoner: bool = False,
         user_question: str = "",
+        respect_suppression: bool = False,
     ) -> RemediationOutcome:
         if self._shutdown_paused.is_set() or self.host.is_shutting_down():
             return RemediationOutcome(
@@ -872,12 +902,33 @@ class AISupervisor:
                     error="E_SHUTTING_DOWN",
                     triage=TRIAGE_DEGRADED,
                 )
-            self._guardrails.record_incident(persist=False)
             health = self.host.get_sanitized_health()
             before_stall = _detect_persistent_stall_reason(health)
             active_codes = _extract_error_codes(health)
             fingerprint = _compute_incident_fingerprint(trigger_reason, active_codes, health)
             now_mono = self._monotonic()
+            if respect_suppression and not user_question.strip():
+                suppressed, prev_triage, rem_sec = self._memory.get_suppression_reason(fingerprint, now_mono)
+                if suppressed:
+                    msg = f"同故障指纹 {fingerprint} 已判定 {prev_triage}，处于冷却抑制窗口内（剩余 {int(rem_sec)}s），跳过重复诊断"
+                    self._record_audit(
+                        {
+                            "event": "INCIDENT_SUPPRESSED",
+                            "trigger": trigger_reason,
+                            "fingerprint": fingerprint,
+                            "triage": prev_triage,
+                            "summary": msg,
+                        }
+                    )
+                    return RemediationOutcome(
+                        ok=True,
+                        mode=self.config.mode,
+                        trigger=trigger_reason,
+                        summary=msg,
+                        triage=prev_triage or TRIAGE_NEEDS_OPERATOR,
+                        fingerprint=fingerprint,
+                    )
+            self._guardrails.record_incident(persist=False)
             prior_unresolved = self._memory.get_unresolved_count(fingerprint, now_mono)
             prior_hint = self._memory.format_prior_attempts(fingerprint, now_mono)
 
@@ -910,6 +961,7 @@ class AISupervisor:
             mutating_steps = 0
             final_text = ""
             ended_on_tool_calls = False
+            read_only_turn_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
             for _step in range(self.config.max_steps_per_incident):
                 if self._shutdown_paused.is_set() or self.host.is_shutting_down():
@@ -981,13 +1033,21 @@ class AISupervisor:
                 )
                 step_mutated = False
                 for tc in resp.tool_calls:
-                    tool_result = self._dispatch_tool(
-                        tc.name,
-                        tc.arguments,
-                        active_error_codes=active_codes,
-                        fingerprint=fingerprint,
-                        prior_actions=actions,
-                    )
+                    cache_key = None
+                    if tc.name in READ_ONLY_TOOLS:
+                        cache_key = (tc.name, json.dumps(tc.arguments, ensure_ascii=False, sort_keys=True))
+                    if cache_key is not None and cache_key in read_only_turn_cache:
+                        tool_result = {**read_only_turn_cache[cache_key], "cached_in_turn": True}
+                    else:
+                        tool_result = self._dispatch_tool(
+                            tc.name,
+                            tc.arguments,
+                            active_error_codes=active_codes,
+                            fingerprint=fingerprint,
+                            prior_actions=actions,
+                        )
+                        if cache_key is not None and isinstance(tool_result, dict) and tool_result.get("ok"):
+                            read_only_turn_cache[cache_key] = tool_result
                     if tc.name in MUTATING_TOOLS:
                         step_mutated = True
                     actions.append(
@@ -1054,6 +1114,7 @@ class AISupervisor:
                     actions,
                     resolved=verified_resolved,
                     now=self._monotonic(),
+                    triage=triage,
                 )
 
             report_path = ""
@@ -1166,6 +1227,7 @@ class AISupervisor:
         return self.diagnose_once(
             trigger_reason=trigger,
             force_reasoner=(ev.severity.upper() == "ERROR" and "CRASH" in ev.event_type.upper()),
+            respect_suppression=True,
         )
 
     def poll_once(self) -> RemediationOutcome | None:
@@ -1205,7 +1267,7 @@ class AISupervisor:
         if self._last_incident_at > 0 and now - self._last_incident_at < self.config.cooldown_seconds:
             return None
         self._stall_since = None
-        return self.diagnose_once(trigger_reason=reason)
+        return self.diagnose_once(trigger_reason=reason, respect_suppression=True)
 
     def _monitor_loop(self) -> None:
         while not self._stop_event.is_set():
