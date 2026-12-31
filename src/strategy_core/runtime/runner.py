@@ -235,6 +235,10 @@ def _auto_cancel_unmatched_open_orders(
             }, None
     if attempts >= MAX_CANCEL_ATTEMPTS or (now_ts - last_cancel_at) < CANCEL_RETRY_INTERVAL_SECONDS:
         return None
+    pre_next_retry = float(rec.get("pre_cancel_next_retry_at") or 0.0)
+    if pre_next_retry > now_ts:
+        reconcile_warnings.append(f"CANCEL_PRE_SEND_BACKOFF:{order_id}")
+        return None
     if check_execution_allowed is not None:
         allowed, deny_reason = check_execution_allowed()
         if not allowed:
@@ -250,6 +254,8 @@ def _auto_cancel_unmatched_open_orders(
     prev_attempts = attempts
     prev_last = last_cancel_at
     prev_status = cur_status
+    prev_pre_failures = rec.get("pre_cancel_failures")
+    prev_pre_next = rec.get("pre_cancel_next_retry_at")
     cancel_boundary_crossed = False
 
     def _persist_before_cancel() -> None:
@@ -257,6 +263,8 @@ def _auto_cancel_unmatched_open_orders(
         rec["attempts"] = prev_attempts + 1
         rec["last_cancel_at"] = time.time()
         rec["status"] = CancelStatus.SEND_POSSIBLE.value
+        rec.pop("pre_cancel_failures", None)
+        rec.pop("pre_cancel_next_retry_at", None)
         if store is not None and all_states is not None:
             try:
                 _save_state_with_short_retry(store, all_states)
@@ -264,6 +272,10 @@ def _auto_cancel_unmatched_open_orders(
                 rec["attempts"] = prev_attempts
                 rec["last_cancel_at"] = prev_last
                 rec["status"] = prev_status
+                if prev_pre_failures is not None:
+                    rec["pre_cancel_failures"] = prev_pre_failures
+                if prev_pre_next is not None:
+                    rec["pre_cancel_next_retry_at"] = prev_pre_next
                 raise BridgeError(
                     f"撤单前状态落盘失败，已中止撤单: {exc}",
                     code="E_STATE_PERSIST_FAILED",
@@ -275,6 +287,14 @@ def _auto_cancel_unmatched_open_orders(
         rec["attempts"] = prev_attempts
         rec["last_cancel_at"] = prev_last
         rec["status"] = prev_status
+        if prev_pre_failures is None:
+            rec.pop("pre_cancel_failures", None)
+        else:
+            rec["pre_cancel_failures"] = prev_pre_failures
+        if prev_pre_next is None:
+            rec.pop("pre_cancel_next_retry_at", None)
+        else:
+            rec["pre_cancel_next_retry_at"] = prev_pre_next
 
     try:
         res = bridge.cancel_order(
@@ -329,6 +349,11 @@ def _auto_cancel_unmatched_open_orders(
         rec["status"] = prev_status
         if raw_cancel.get("error_code") == "E_STATE_PERSIST_FAILED" or (res.reason or "").startswith("INTENT_EXPIRED:"):
             _restore_pre_cancel()
+        else:
+            pre_failures = int(rec.get("pre_cancel_failures") or 0) + 1
+            backoff_s = min(30.0, CANCEL_RETRY_INTERVAL_SECONDS * (2 ** min(pre_failures - 1, 3)))
+            rec["pre_cancel_failures"] = pre_failures
+            rec["pre_cancel_next_retry_at"] = time.time() + backoff_s
     elif raw_cancel.get("cancel_state") == "CANCEL_REQUESTED" or res.reason == "CANCEL_REQUESTED":
         rec["status"] = CancelStatus.CALL_RETURNED.value
     elif res.status == OrderStatus.PARTIAL and raw_cancel.get("cancel_state") != "UNKNOWN":
@@ -828,6 +853,10 @@ def run_once(
                 cancel_recovery_tag == "CANCEL_RECOVERY_PROBE"
                 or (time.time() - last_cancel) >= CANCEL_RETRY_INTERVAL_SECONDS
             )
+            pre_cancel_next_retry = float(pending.get("pre_cancel_next_retry_at") or 0.0)
+            pre_cancel_backoff_ok = (
+                cancel_recovery_tag == "CANCEL_RECOVERY_PROBE" or time.time() >= pre_cancel_next_retry
+            )
             if (
                 order_id
                 and (age_sec >= ttl_sec or force_cancel_open_for_exit)
@@ -835,6 +864,17 @@ def run_once(
                 and not broker_zero_cancelable
                 and cancel_attempt_allowed
                 and cancel_interval_ok
+                and not pre_cancel_backoff_ok
+            ):
+                reconcile_warnings.append(f"CANCEL_PRE_SEND_BACKOFF:{order_id}")
+            if (
+                order_id
+                and (age_sec >= ttl_sec or force_cancel_open_for_exit)
+                and can_cancel
+                and not broker_zero_cancelable
+                and cancel_attempt_allowed
+                and cancel_interval_ok
+                and pre_cancel_backoff_ok
             ):
                 # FIX-R03: Auto-cancel respects stop-strategy execution permission
                 if eff_check_execution_allowed is not None:
@@ -853,6 +893,8 @@ def run_once(
                 prev_cancel_attempt = int(pending.get("cancel_attempt", 0))
                 prev_last_cancel_at = float(pending.get("last_cancel_at", 0.0))
                 prev_cancel_status = pending.get("cancel_status")
+                prev_pre_failures = pending.get("pre_cancel_failures")
+                prev_pre_next = pending.get("pre_cancel_next_retry_at")
                 cancel_boundary_crossed = False
 
                 def _persist_before_cancel() -> None:
@@ -861,6 +903,8 @@ def run_once(
                     pending["cancel_attempt"] = prev_cancel_attempt + 1
                     pending["last_cancel_at"] = time.time()
                     pending["cancel_status"] = CancelStatus.SEND_POSSIBLE.value
+                    pending.pop("pre_cancel_failures", None)
+                    pending.pop("pre_cancel_next_retry_at", None)
                     if store is not None and all_states is not None:
                         try:
                             _save_state_with_short_retry(store, all_states)
@@ -872,6 +916,10 @@ def run_once(
                                 pending.pop("cancel_status", None)
                             else:
                                 pending["cancel_status"] = prev_cancel_status
+                            if prev_pre_failures is not None:
+                                pending["pre_cancel_failures"] = prev_pre_failures
+                            if prev_pre_next is not None:
+                                pending["pre_cancel_next_retry_at"] = prev_pre_next
                             raise BridgeError(
                                 f"撤单前状态落盘失败，已中止撤单: {exc}",
                                 code="E_STATE_PERSIST_FAILED",
@@ -887,6 +935,14 @@ def run_once(
                         pending.pop("cancel_status", None)
                     else:
                         pending["cancel_status"] = prev_cancel_status
+                    if prev_pre_failures is None:
+                        pending.pop("pre_cancel_failures", None)
+                    else:
+                        pending["pre_cancel_failures"] = prev_pre_failures
+                    if prev_pre_next is None:
+                        pending.pop("pre_cancel_next_retry_at", None)
+                    else:
+                        pending["pre_cancel_next_retry_at"] = prev_pre_next
 
                 try:
                     res = bridge.cancel_order(
@@ -1110,6 +1166,11 @@ def run_once(
                             "INTENT_EXPIRED:"
                         ):
                             _restore_pre_cancel_fields()
+                        else:
+                            pre_failures = int(pending.get("pre_cancel_failures") or 0) + 1
+                            backoff_s = min(30.0, CANCEL_RETRY_INTERVAL_SECONDS * (2 ** min(pre_failures - 1, 3)))
+                            pending["pre_cancel_failures"] = pre_failures
+                            pending["pre_cancel_next_retry_at"] = time.time() + backoff_s
                     elif raw_cancel.get("cancel_state") == "CANCEL_REQUESTED" or res.reason == "CANCEL_REQUESTED":
                         pending["cancel_status"] = CancelStatus.CALL_RETURNED.value
                     elif res.status == OrderStatus.PARTIAL and raw_cancel.get("cancel_state") != "UNKNOWN":

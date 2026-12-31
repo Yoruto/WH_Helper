@@ -72,19 +72,39 @@ def _get_uia():
 
 
 def _find_child_by_aid(account_hwnd: int, aid: int) -> int | None:
-    found: list[int] = []
+    visible_match: int | None = None
+    hidden_match: int | None = None
 
     def _cb(hwnd: int, _: Any) -> bool:
+        nonlocal visible_match, hidden_match
         try:
             if win32gui.GetDlgCtrlID(hwnd) == aid:
-                found.append(hwnd)
-                return False
+                if win32gui.IsWindowVisible(hwnd):
+                    visible_match = hwnd
+                    return False
+                if hidden_match is None:
+                    hidden_match = hwnd
         except win32gui.error:
             pass
         return True
 
     win32gui.EnumChildWindows(account_hwnd, _cb, None)
-    return found[0] if found else None
+    return visible_match if visible_match is not None else hidden_match
+
+
+def _resolve_table_hwnd(table: Any, account_hwnd: int, table_aid: int, pid: int) -> int | None:
+    """Resolve the visible Win32 SysListView32 HWND matching a UIA table element (handles duplicate IDs)."""
+    try:
+        nh = int(getattr(table, "CurrentNativeWindowHandle", 0) or 0)
+        if nh > 0 and _is_window_usable(nh):
+            if win32process.GetWindowThreadProcessId(nh)[1] == pid:
+                return nh
+    except Exception:
+        pass
+    fallback = _find_child_by_aid(account_hwnd, table_aid)
+    if fallback is not None and _is_window_usable(fallback):
+        return fallback
+    return None
 
 
 def ensure_english_ime(hwnd: int) -> None:
@@ -154,8 +174,7 @@ def _ensure_input_focus(pid: int, account_hwnd: int, target_hwnd: int) -> bool:
             return False
         if not _foreground_belongs_to_pid(pid):
             return False
-    _focus_child_by_click(target_hwnd)
-    return _foreground_belongs_to_pid(pid)
+    return bool(_focus_child_by_click(target_hwnd) and _foreground_belongs_to_pid(pid))
 
 
 def _send_escape_if_focused(pid: int | None) -> None:
@@ -174,7 +193,7 @@ def _get_clipboard_sequence_number() -> int | None:
 
 def _point_belongs_to_pid(x: int, y: int, pid: int) -> bool:
     try:
-        hit = win32gui.WindowFromPoint((x, y))
+        hit = win32gui.WindowFromPoint((int(x), int(y)))
         if not hit:
             return False
         return win32process.GetWindowThreadProcessId(hit)[1] == pid
@@ -182,8 +201,45 @@ def _point_belongs_to_pid(x: int, y: int, pid: int) -> bool:
         return False
 
 
-def _focus_child_by_click(hwnd: int) -> None:
+def _is_point_inside_hwnd(x: int, y: int, target_hwnd: int, expected_pid: int) -> bool:
+    """Verify (x, y) resolves directly to `target_hwnd` (or its child) owned by `expected_pid`."""
+    try:
+        hit = win32gui.WindowFromPoint((int(x), int(y)))
+        if not hit:
+            return False
+        if win32process.GetWindowThreadProcessId(hit)[1] != expected_pid:
+            return False
+        return bool(hit == target_hwnd or win32gui.IsChild(target_hwnd, hit))
+    except Exception:
+        return False
+
+
+def _get_listview_safe_client_rect(table_hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return the visible interior screen rect of a SysListView32, excluding scrollbars and header."""
+    try:
+        c_left, c_top, c_right, c_bottom = win32gui.GetClientRect(table_hwnd)
+        s_left, s_top = win32gui.ClientToScreen(table_hwnd, (int(c_left), int(c_top)))
+        s_right, s_bottom = win32gui.ClientToScreen(table_hwnd, (int(c_right), int(c_bottom)))
+    except Exception:
+        return None
+    # LVM_GETHEADER = 0x101F (integer-only cross-process safe message)
+    try:
+        hdr_hwnd = _send_message_timeout(table_hwnd, 0x101F, 0, 0)
+        if hdr_hwnd and win32gui.IsWindow(hdr_hwnd) and win32gui.IsWindowVisible(hdr_hwnd):
+            _hl, _ht, _hr, hdr_bottom = win32gui.GetWindowRect(hdr_hwnd)
+            if hdr_bottom > s_top:
+                s_top = int(hdr_bottom)
+    except Exception:
+        pass
+    if s_right <= s_left or s_bottom <= s_top:
+        return None
+    return int(s_left), int(s_top), int(s_right), int(s_bottom)
+
+
+def _focus_child_by_click(hwnd: int) -> bool:
     left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    if right <= left or bottom <= top:
+        return False
     cx = (left + right) // 2
     cy = (top + bottom) // 2
     try:
@@ -196,6 +252,8 @@ def _focus_child_by_click(hwnd: int) -> None:
             restore_and_focus(root_hwnd)
             time.sleep(0.06)
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            if right <= left or bottom <= top:
+                return False
             cx = (left + right) // 2
             cy = (top + bottom) // 2
         except Exception:
@@ -205,15 +263,18 @@ def _focus_child_by_click(hwnd: int) -> None:
             if win32gui.GetClassName(hwnd) == "Button":
                 _click_hwnd(hwnd)
                 time.sleep(0.05)
-                return
+                return True
         except Exception:
             pass
+        # Never fall through and click an occluding window/taskbar on non-Button controls.
+        return False
     win32api.SetCursorPos((cx, cy))
     time.sleep(0.03)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     time.sleep(0.05)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
     time.sleep(0.05)
+    return True
 
 
 def _set_via_uia_value(
@@ -335,12 +396,39 @@ def _read_dialog_texts(dialog_hwnd: int) -> tuple[list[str], dict[str, int]]:
     return texts, buttons
 
 
+def _read_uia_item_row(uia: Any, client: Any, item: Any, headers: list[str]) -> dict[str, str] | None:
+    children = item.FindAll(
+        uia.TreeScope_Children,
+        client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
+    )
+    cells = [(children.GetElement(j).CurrentName or "").strip() for j in range(children.Length)] if children else []
+    if not cells or any(c == "合计" for c in cells[:2]):
+        return None
+    return dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
+
+
+def _try_uia_select_item(uia: Any, item: Any) -> bool:
+    try:
+        sel_pat = item.GetCurrentPattern(uia.UIA_SelectionItemPatternId)
+        if not sel_pat:
+            return False
+        sel_pat.QueryInterface(uia.IUIAutomationSelectionItemPattern).Select()
+        time.sleep(0.08)
+        return True
+    except Exception:
+        return False
+
+
 def _select_list_row(pid: int, account_hwnd: int, table_aid: int, predicate) -> bool:
+    """Safely scroll to and select a WH6 SysListView32 row without ever clicking outside the table."""
     uia, client = _get_uia()
     root = client.ElementFromHandle(account_hwnd)
     cond = client.CreatePropertyCondition(uia.UIA_AutomationIdPropertyId, str(table_aid))
     table = root.FindFirst(uia.TreeScope_Descendants, cond)
     if not table:
+        return False
+    table_hwnd = _resolve_table_hwnd(table, account_hwnd, table_aid, pid)
+    if table_hwnd is None:
         return False
     items = table.FindAll(
         uia.TreeScope_Children,
@@ -357,23 +445,73 @@ def _select_list_row(pid: int, account_hwnd: int, table_aid: int, predicate) -> 
     )
     for i in range(items.Length):
         item = items.GetElement(i)
-        children = item.FindAll(
-            uia.TreeScope_Children,
-            client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
-        )
-        cells = [(children.GetElement(j).CurrentName or "").strip() for j in range(children.Length)] if children else []
-        if not cells or any(c == "合计" for c in cells[:2]):
+        row = _read_uia_item_row(uia, client, item, headers)
+        if row is None or not predicate(row):
             continue
-        row = dict(zip(headers, cells)) if headers and len(cells) == len(headers) else {}
-        if predicate(row):
-            rect = item.CurrentBoundingRectangle
-            cx = (rect.left + rect.right) // 2
-            cy = (rect.top + rect.bottom) // 2
+
+        # 1) Scroll target row into view via UIA ScrollItemPattern first, then integer-only LVM_ENSUREVISIBLE.
+        scrolled = False
+        try:
+            scroll_pat = item.GetCurrentPattern(uia.UIA_ScrollItemPatternId)
+            if scroll_pat:
+                scroll_pat.QueryInterface(uia.IUIAutomationScrollItemPattern).ScrollIntoView()
+                scrolled = True
+                time.sleep(0.05)
+        except Exception:
+            pass
+
+        def _compute_safe_click_pt(row_item: Any) -> tuple[int, int] | None:
+            try:
+                if bool(row_item.CurrentIsOffscreen):
+                    return None
+                rect = row_item.CurrentBoundingRectangle
+            except Exception:
+                return None
+            safe_rect = _get_listview_safe_client_rect(table_hwnd)
+            if safe_rect is None:
+                return None
+            ix1 = max(int(rect.left), safe_rect[0])
+            iy1 = max(int(rect.top), safe_rect[1])
+            ix2 = min(int(rect.right), safe_rect[2])
+            iy2 = min(int(rect.bottom), safe_rect[3])
+            if ix2 <= ix1 or iy2 <= iy1:
+                return None
+            cx = (ix1 + ix2) // 2
+            cy = (iy1 + iy2) // 2
+            if not _is_point_inside_hwnd(cx, cy, table_hwnd, pid):
+                return None
+            return cx, cy
+
+        click_pt = _compute_safe_click_pt(item)
+        if click_pt is None:
+            # LVM_GETITEMCOUNT = 0x1004, LVM_ENSUREVISIBLE = 0x1013 (both integer-only, zero pointer risk).
+            try:
+                lvm_count = _send_message_timeout(table_hwnd, 0x1004, 0, 0)
+                if lvm_count == items.Length:
+                    _send_message_timeout(table_hwnd, 0x1013, i, 0)
+                    scrolled = True
+                    time.sleep(0.05)
+                    click_pt = _compute_safe_click_pt(item)
+            except Exception:
+                pass
+
+        # 2) Re-verify row identity after scrolling to prevent selecting a shifted row during live fills.
+        if scrolled:
+            recheck_row = _read_uia_item_row(uia, client, item, headers)
+            if recheck_row is None or not predicate(recheck_row):
+                return False
+
+        # 3) Bounded click strictly inside safe client rect & verified owned by table_hwnd/pid.
+        if click_pt is not None:
+            cx, cy = click_pt
             win32api.SetCursorPos((cx, cy))
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, cx, cy, 0, 0)
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, cx, cy, 0, 0)
             time.sleep(0.1)
             return True
+
+        # 4) Fallback: strictly in-process UIA SelectionItemPattern.Select() (no cursor move / no blind click).
+        return _try_uia_select_item(uia, item)
     return False
 
 
@@ -430,7 +568,7 @@ def _read_selected_list_row(pid: int, account_hwnd: int, table_aid: int) -> dict
                 return row
 
         # Targeted Win32 SysListView32 fallback: LVM_GETNEXTITEM (0x100C) + LVNI_SELECTED (0x0002)
-        table_hwnd = _find_child_by_aid(account_hwnd, table_aid)
+        table_hwnd = _resolve_table_hwnd(table, account_hwnd, table_aid, pid)
         if table_hwnd is not None:
             sel_idx = _send_message_timeout(table_hwnd, 0x100C, -1, 0x0002)
             if 0 <= sel_idx < items.Length:

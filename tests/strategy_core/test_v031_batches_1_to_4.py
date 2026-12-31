@@ -222,6 +222,7 @@ class Batch3FilterSwitchBaselineAndReconcileTests(unittest.TestCase):
             patch.object(reader, "_open_orders_context_menu", return_value=(999, 5001)),
             patch.object(reader, "_read_popup_menu_entries", return_value=(777, entries)),
             patch.object(reader.win32gui, "GetWindowRect", return_value=(100, 100, 260, 260)),
+            patch.object(reader, "_is_point_owned_by_pid", return_value=True),
             patch.object(ctypes, "windll", SimpleNamespace(user32=fake_user32)),
             patch.object(reader.win32api, "SetCursorPos") as mock_pos,
             patch.object(reader.win32api, "mouse_event") as mock_click,

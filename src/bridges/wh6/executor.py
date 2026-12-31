@@ -12,6 +12,7 @@ from uuid import uuid4
 import win32api
 import win32con
 import win32gui
+import win32process
 
 try:
     ctypes.WinDLL("user32", use_last_error=True).SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -74,6 +75,7 @@ from bridges.wh6.ui_input import (
     _foreground_belongs_to_pid,
     _get_clipboard_sequence_number,
     _get_uia,
+    _is_point_inside_hwnd,
     _is_window_usable,
     _point_belongs_to_pid,
     _read_control_text,
@@ -550,6 +552,14 @@ class WH6Executor:
                 raise WH6SafetyError("切换限价输入前焦点不在 WH6 窗口")
             left, top, right, _ = win32gui.GetWindowRect(edit_hwnd)
             sx, sy = right + 10, top + 6
+            eff_pid = pid
+            if eff_pid is None:
+                try:
+                    eff_pid = win32process.GetWindowThreadProcessId(acct_hwnd)[1]
+                except Exception:
+                    eff_pid = 0
+            if not eff_pid or not _is_point_inside_hwnd(sx, sy, acct_hwnd, eff_pid):
+                raise WH6SafetyError("限价切换点击坐标被遮挡或不属于 WH6 账户窗口，已中止点击")
             win32api.SetCursorPos((sx, sy))
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, sx, sy, 0, 0)
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, sx, sy, 0, 0)

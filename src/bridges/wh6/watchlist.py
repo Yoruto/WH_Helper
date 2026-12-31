@@ -60,19 +60,35 @@ def _find_keyboard_wizard(pid: int) -> int | None:
     return found[0] if found else None
 
 
-def _press_vk(vk: int) -> None:
+def _is_pid_foreground(pid: int) -> bool:
+    try:
+        fg = win32gui.GetForegroundWindow()
+        if not fg:
+            return False
+        return win32process.GetWindowThreadProcessId(fg)[1] == pid
+    except Exception:
+        return False
+
+
+def _press_vk(vk: int, *, expected_pid: int | None = None) -> bool:
+    if expected_pid is not None and not _is_pid_foreground(expected_pid):
+        return False
     win32api.keybd_event(vk, 0, 0, 0)
     time.sleep(0.03)
     win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+    return True
 
 
-def _press_alt_key(ch: str) -> None:
+def _press_alt_key(ch: str, *, expected_pid: int | None = None) -> bool:
+    if expected_pid is not None and not _is_pid_foreground(expected_pid):
+        return False
     vk = ord(ch.upper())
     win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
     win32api.keybd_event(vk, 0, 0, 0)
     time.sleep(0.03)
     win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
     win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+    return True
 
 
 def sync_wh6_watchlist(
@@ -99,8 +115,17 @@ def sync_wh6_watchlist(
     skipped: list[str] = []
     failed: dict[str, str] = {}
 
+    if not _is_pid_foreground(info.pid):
+        return WatchlistSyncResult(
+            ok=False,
+            added=[],
+            skipped=[],
+            failed={c: "FOCUS_LOST" for c in contracts},
+            message="WH6 watchlist sync aborted: WH6 main window lost foreground focus",
+        )
+
     # Switch to watchlist view first so existing items can be read back and skipped
-    _press_vk(win32con.VK_F6)
+    _press_vk(win32con.VK_F6, expected_pid=info.pid)
     time.sleep(0.25)
     existing_codes = _read_watchlist_codes(info.main_hwnd)
 
@@ -112,15 +137,27 @@ def sync_wh6_watchlist(
         if existing_codes and wh6_code.upper() in existing_codes:
             skipped.append(contract)
             continue
+        if not _is_pid_foreground(info.pid):
+            failed[contract] = "FOCUS_LOST"
+            continue
 
         # Clear any leftover wizard
         if _find_keyboard_wizard(info.pid) is not None:
-            _press_vk(win32con.VK_ESCAPE)
+            if not _press_vk(win32con.VK_ESCAPE, expected_pid=info.pid):
+                failed[contract] = "FOCUS_LOST"
+                continue
             time.sleep(0.15)
 
+        focus_lost = False
         for ch in wh6_code:
+            if not _is_pid_foreground(info.pid):
+                focus_lost = True
+                break
             _send_unicode_char(info.main_hwnd, ch)
             time.sleep(0.03)
+        if focus_lost:
+            failed[contract] = "FOCUS_LOST"
+            continue
         time.sleep(0.25)
 
         wizard = _find_keyboard_wizard(info.pid)
@@ -129,17 +166,21 @@ def sync_wh6_watchlist(
             continue
 
         # Enter jumps to intraday/kline chart for the matched contract
-        _press_vk(win32con.VK_RETURN)
+        if not _press_vk(win32con.VK_RETURN, expected_pid=info.pid):
+            failed[contract] = "FOCUS_LOST"
+            continue
         time.sleep(0.35)
 
         # Alt+S ("复制到自选") adds the active contract to WH6 watchlist
-        _press_alt_key("S")
+        if not _press_alt_key("S", expected_pid=info.pid):
+            failed[contract] = "FOCUS_LOST"
+            continue
         time.sleep(0.35)
 
         added.append(contract)
 
     # Switch to watchlist view (F6) and verify synced contracts via readback when available
-    _press_vk(win32con.VK_F6)
+    _press_vk(win32con.VK_F6, expected_pid=info.pid)
     time.sleep(0.3)
     verified_added: list[str] = []
     final_codes = _read_watchlist_codes(info.main_hwnd)

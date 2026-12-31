@@ -338,9 +338,32 @@ def _click_tab_by_name(acct_hwnd: int, tab_name: str) -> bool:
                     return True
             except comtypes.COMError:
                 pass
-            rect = item.CurrentBoundingRectangle
-            cx = (rect.left + rect.right) // 2
-            cy = (rect.top + rect.bottom) // 2
+            try:
+                if bool(item.CurrentIsOffscreen):
+                    return False
+                rect = item.CurrentBoundingRectangle
+                a_left, a_top, a_right, a_bottom = win32gui.GetWindowRect(acct_hwnd)
+                acct_pid = win32process.GetWindowThreadProcessId(acct_hwnd)[1]
+            except Exception:
+                return False
+            ix1 = max(int(rect.left), int(a_left))
+            iy1 = max(int(rect.top), int(a_top))
+            ix2 = min(int(rect.right), int(a_right))
+            iy2 = min(int(rect.bottom), int(a_bottom))
+            if ix2 <= ix1 or iy2 <= iy1 or not acct_pid:
+                return False
+            cx = (ix1 + ix2) // 2
+            cy = (iy1 + iy2) // 2
+            try:
+                hit = win32gui.WindowFromPoint((cx, cy))
+                if not hit:
+                    return False
+                if win32process.GetWindowThreadProcessId(hit)[1] != acct_pid:
+                    return False
+                if hit != acct_hwnd and not win32gui.IsChild(acct_hwnd, hit):
+                    return False
+            except Exception:
+                return False
             win32api.SetCursorPos((cx, cy))
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, cx, cy, 0, 0)
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, cx, cy, 0, 0)

@@ -378,6 +378,35 @@ def _capture_user_focus_and_cursor() -> tuple[int | None, tuple[int, int] | None
     return prev_fg, prev_cursor
 
 
+_NON_RESTORABLE_FG_CLASSES = frozenset(
+    {
+        "WindowsWidgets",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "TopLevelWindowForOverflowXamlIsland",
+        "TaskListThumbnailWnd",
+        "NotifyIconOverflowWindow",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+    }
+)
+
+
+def _is_non_restorable_shell_window(hwnd: int) -> bool:
+    """Return True for transient Windows shell/Widgets overlays that must not steal focus back."""
+    try:
+        cls = win32gui.GetClassName(hwnd)
+        if cls in _NON_RESTORABLE_FG_CLASSES:
+            return True
+        if cls == "Windows.UI.Core.CoreWindow":
+            title = read_window_text(hwnd).strip()
+            if title in {"小组件", "Widgets"}:
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _restore_user_focus_and_cursor(
     prev_fg: int | None,
     prev_cursor: tuple[int, int] | None,
@@ -389,7 +418,11 @@ def _restore_user_focus_and_cursor(
             pass
     if prev_fg is not None:
         try:
-            if win32gui.IsWindow(prev_fg) and win32gui.IsWindowVisible(prev_fg):
+            if (
+                win32gui.IsWindow(prev_fg)
+                and win32gui.IsWindowVisible(prev_fg)
+                and not _is_non_restorable_shell_window(prev_fg)
+            ):
                 cur_fg = int(win32gui.GetForegroundWindow() or 0)
                 if cur_fg != prev_fg:
                     restore_and_focus(prev_fg)
@@ -453,12 +486,18 @@ def _open_orders_context_menu(
         return None, None
     fg = acct_hwnd or win32gui.GetParent(orders_hwnd)
     if fg:
+        prev_fg_before_focus = 0
+        try:
+            prev_fg_before_focus = int(win32gui.GetForegroundWindow() or 0)
+        except Exception:
+            prev_fg_before_focus = 0
         try:
             restore_and_focus(fg)
         except Exception:
             _set_filter_probe_reason("FOREGROUND_BLOCKED")
             return None, None
-        time.sleep(0.06)
+        # Allow shell overlays (e.g. Windows 11 Widgets slide-out ~130-170ms) to finish closing.
+        time.sleep(0.18 if prev_fg_before_focus != fg else 0.06)
     try:
         cur_fg = int(win32gui.GetForegroundWindow() or 0)
         if cur_fg:
@@ -588,6 +627,9 @@ def ensure_orders_filter_all(
             return current_mode, False
         cx = (rect.left + rect.right) // 2
         cy = (rect.top + rect.bottom) // 2
+        if owner_pid is not None and not _is_point_owned_by_pid(cx, cy, owner_pid):
+            _set_filter_probe_reason("OCCLUDED")
+            return current_mode, False
         win32api.SetCursorPos((cx, cy))
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, cx, cy, 0, 0)
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, cx, cy, 0, 0)
